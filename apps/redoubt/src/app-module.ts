@@ -123,7 +123,10 @@ async function runBackupNow(): Promise<void> {
 // ── daemon refresh ──
 
 async function refreshAll(): Promise<void> {
-  if (!client.connected) { store.daemonConnected = false; store.notify(); return; }
+  if (!client.connected) {
+    if (store.daemonConnected) { store.daemonConnected = false; store.notify(); }
+    return;
+  }
   try {
     const [status, plans, repositories, targets, syncs, jobs] = await Promise.all([
       client.status(),
@@ -178,9 +181,21 @@ export const appModule: AppModule = {
     const saved = downdraft.settings?.get<string>("ui.page", "overview");
     if (PAGES.some((p) => p.id === saved)) store.page = saved as PageId;
 
+    let respawnAt = 0;
     client.onConnection((connected) => {
+      const changed = store.daemonConnected !== connected;
       store.daemonConnected = connected;
-      if (connected) void refreshAll(); else store.notify();
+      if (connected) { respawnAt = 0; void refreshAll(); return; }
+      // A dropped socket with nothing listening reconnect-loops forever —
+      // each close event used to notify() and rebuild the DOM, destroying
+      // input focus every ~1.5s. Only re-render on the transition, and
+      // re-run the autospawn probe (throttled) so a crashed daemon revives.
+      if (changed) store.notify();
+      const now = Date.now();
+      if (now > respawnAt) {
+        respawnAt = now + 30_000;
+        void ensureDaemon(client);
+      }
     });
     client.onEvent((method, params) => {
       if (method.startsWith("job.")) void refreshAll();
@@ -230,9 +245,16 @@ export const appModule: AppModule = {
             { id: "app", rect: { x: 0, y: 0, w: 1, h: 1 }, fit: true },
           );
 
+          // DOM focus dies with every setInnerHtml. Track the focused
+          // editable's id (focus/blur events pass through bindKit's
+          // onEvent) and restore it after the swap — daemon events and
+          // the reconnect loop re-render often enough to eat keystrokes.
+          let focusedId: string | null = null;
           refresh = () => {
+            const sel = focusedId ? `[id="${focusedId}"]` : null;
             doc.setInnerHtml("#rd-root", shellHtml());
             doc.setInnerHtml("#rd-toasts", toastStack(toasts));
+            if (sel) doc.focus(sel);
           };
           store.subscribe(refresh);
 
@@ -250,6 +272,10 @@ export const appModule: AppModule = {
                 return;
               }
               handleVerb(verb, data);
+            },
+            onEvent(ev) {
+              if (ev.t === "focus") focusedId = ev.g === "input" || ev.g === "textarea" ? ev.id ?? null : null;
+              else if (ev.t === "blur") focusedId = null;
             },
             onChange(id, kind, value) {
               if (kind === "input" || kind === "number") store.form[id] = String(value);
