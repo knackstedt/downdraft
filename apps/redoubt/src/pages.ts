@@ -8,26 +8,78 @@
 import * as kit from "@downdraft/engine/libraries/html-ui-kit";
 import { PAGES, store, type PageId, type SunNode } from "./store";
 
+// Anableps-derived design system: deep-ink dark, teal accent, mono stat
+// chrome. KIT_CSS supplies --dd-* tokens; we re-map them here so the kit
+// widgets (tables, inputs, dropdowns, modals, toasts) pick up the palette
+// without per-widget overrides.
 export const APP_CSS = `
-  .rd-shell { display:flex; flex-direction:row; width:100%; height:100%; }
-  .rd-side { width:196px; flex:0 0 196px; display:flex; flex-direction:column;
-    border-right:1px solid var(--dd-line); padding:12px 8px; gap:2px; }
-  .rd-logo { font-size:15px; font-weight:700; padding:4px 8px 10px 8px; }
-  .rd-nav { padding:5px 8px; border-radius:6px; cursor:pointer; font-size:12px; }
-  .rd-nav:hover { background:var(--dd-hover, rgba(255,255,255,.06)); }
-  .rd-nav[data-on="true"] { background:var(--dd-accent-dim, rgba(90,140,255,.18)); color:var(--dd-accent, #8ab4ff); }
-  .rd-sidefoot { margin-top:auto; padding:8px; font-size:10px; color:var(--dd-dim); }
+  :root {
+    --dd-bg: #0b0e14;      --dd-panel: #10151e;   --dd-panel2: #161d28;
+    --dd-sink: #090c11;    --dd-line: #1d2632;    --dd-line2: #2a3646;
+    --dd-text: #e8edf4;    --dd-dim: #93a0b4;     --dd-faint: #5d6b80;
+    --dd-accent: #5adbc8;  --dd-accent-bg: #14333a;
+    --dd-good: #7ddf9e;    --dd-warn: #f0b45c;    --dd-bad: #f2708a;
+    --dd-blue: #7aa8f0;    --rd-mono: "UbuntuMono", "Hack", monospace;
+  }
+  body { font-family: "UbuntuSans", sans-serif; font-size: 13px;
+    background: var(--dd-bg); color: var(--dd-text); }
+
+  /* ── shell: rail + main ── */
+  .rd-shell { display:flex; width:100%; height:100%; background:var(--dd-bg); }
+  .rd-side { width:200px; min-width:200px; background:#0d1119;
+    border-right:1px solid var(--dd-line); display:flex; flex-direction:column; }
+  .rd-brand { padding:20px 18px 14px; border-bottom:1px solid var(--dd-line); }
+  .rd-brand-name { font-size:15px; font-weight:bold; letter-spacing:0.4px; }
+  .rd-brand-sub { font-size:10px; color:var(--dd-faint); letter-spacing:1.6px;
+    text-transform:uppercase; margin-top:2px; }
+  .rd-navwrap { padding:10px 8px; display:flex; flex-direction:column; gap:2px; }
+  .rd-nav { display:flex; align-items:center; gap:10px; padding:8px 10px;
+    border-radius:7px; color:var(--dd-dim); font-size:13px; }
+  .rd-nav:hover { background:var(--dd-panel); color:var(--dd-text); }
+  .rd-nav[data-on="true"] { background:var(--dd-accent-bg); color:var(--dd-accent); }
+  .rd-navicon { width:18px; text-align:center; font-size:13px; font-family:var(--rd-mono); }
+  .rd-sidefoot { margin-top:auto; padding:12px 14px; border-top:1px solid var(--dd-line); }
+  .rd-stat { display:flex; justify-content:space-between; font-size:11px;
+    color:var(--dd-dim); padding:2px 0; font-family:var(--rd-mono); }
+  .rd-stat b { color:var(--dd-text); font-weight:normal; }
+  .rd-stat[data-s="ok"] b { color:var(--dd-good); }
+  .rd-stat[data-s="bad"] b { color:var(--dd-bad); }
   .rd-main { flex:1; display:flex; flex-direction:column; min-width:0; }
-  .rd-content { flex:1; overflow:hidden; padding:16px; }
-  .rd-h { font-size:14px; font-weight:600; margin-bottom:10px; }
-  .rd-cards { display:flex; flex-direction:row; flex-wrap:wrap; gap:10px; }
-  .rd-card { border:1px solid var(--dd-line); border-radius:8px; padding:12px;
-    min-width:230px; flex:1 1 230px; display:flex; flex-direction:column; gap:6px; }
-  .rd-card-t { font-size:12px; font-weight:600; }
-  .rd-card-m { font-size:10px; color:var(--dd-dim); }
-  .rd-empty { color:var(--dd-dim); font-size:12px; padding:24px 0; text-align:center; }
-  .rd-warn { color:#e8b458; }
-  .rd-err { color:#e06c60; }
+  .rd-topbar { display:flex; align-items:center; gap:12px; padding:12px 20px;
+    border-bottom:1px solid var(--dd-line); background:var(--dd-panel); min-height:52px; }
+  .rd-title { font-size:15px; font-weight:bold; }
+  .rd-spacer { flex:1; }
+  .rd-topstat { font-family:var(--rd-mono); font-size:12px; color:var(--dd-dim); }
+  .rd-content { flex:1; overflow-y:auto; padding:16px 20px; scrollbar-width:none; }
+
+  /* ── page chrome ── */
+  .rd-h { font-size:11px; letter-spacing:1.6px; text-transform:uppercase;
+    color:var(--dd-dim); margin-bottom:12px; font-weight:normal; }
+  .rd-cards { display:flex; flex-wrap:wrap; gap:14px; align-items:flex-start; }
+  .rd-card { background:var(--dd-panel); border:1px solid var(--dd-line);
+    border-radius:12px; padding:16px; min-width:240px; flex:1;
+    display:flex; flex-direction:column; gap:6px; }
+  .rd-card[data-alert="warn"] { border-color:#5a4420; }
+  .rd-card-t { font-size:11px; letter-spacing:1.6px; text-transform:uppercase;
+    color:var(--dd-dim); font-weight:normal; }
+  .rd-card-m { font-size:11px; color:var(--dd-dim); font-family:var(--rd-mono); }
+  .rd-empty { padding:40px 20px; text-align:center; color:var(--dd-faint); font-size:13px; }
+  .rd-warn { color:var(--dd-warn); }
+  .rd-err { color:var(--dd-bad); }
+
+  /* ── kit table: anableps density + mono numerics ── */
+  .dd-table th { font-size:10px; letter-spacing:1.2px; text-transform:uppercase;
+    color:var(--dd-faint); font-family:var(--rd-mono); font-weight:normal;
+    border-bottom:1px solid var(--dd-line); }
+  .dd-table td { font-size:12px; border-bottom:1px solid rgba(29,38,50,0.5); }
+  .dd-table tr:hover td { background:var(--dd-panel2); }
+  .dd-table tr[data-on="true"] td { background:var(--dd-accent-bg); color:var(--dd-accent); }
+  .dd-table td:last-child, .dd-table th:last-child { font-family:var(--rd-mono); }
+
+  /* ── kit overrides ── */
+  .dd-input, .dd-ddbtn { background:var(--dd-sink); border:1px solid var(--dd-line);
+    border-radius:7px; }
+  .dd-input:focus { border-color:var(--dd-accent); }
 `;
 
 function esc(s: string): string {
@@ -47,18 +99,32 @@ export function fmtTime(ms: number | null | undefined): string {
   return new Date(ms).toLocaleString();
 }
 
+const NAV_ICONS: Record<PageId, string> = {
+  overview: "▤", plans: "⧉", targets: "⌁", snapshots: "◔",
+  files: "◫", sync: "⇄", settings: "⚙",
+};
+
+const PAGE_TITLES: Record<PageId, string> = Object.fromEntries(
+  PAGES.map((p) => [p.id, p.title])
+) as Record<PageId, string>;
+
 function sidebarHtml(): string {
   const items = PAGES.map((p) =>
-    `<div class="rd-nav" data-action="nav" data-page="${p.id}" data-on="${store.page === p.id}" data-nav>${esc(p.title)}</div>`
+    `<div class="rd-nav" data-action="nav" data-page="${p.id}" data-on="${store.page === p.id}" data-nav><span class="rd-navicon">${NAV_ICONS[p.id]}</span>${esc(p.title)}</div>`
   ).join("");
-  const conn = store.daemonConnected
-    ? `<span>daemon: <b style="color:#7ec87e">connected</b></span>`
-    : `<span class="rd-err">daemon: offline</span>`;
-  const ver = store.status ? ` · v${esc(store.status.version)}` : "";
+  const s = store.status;
   return `<div class="rd-side">
-    <div class="rd-logo">Redoubt</div>
-    ${items}
-    <div class="rd-sidefoot" id="rd-conn">${conn}${ver}</div>
+    <div class="rd-brand">
+      <div class="rd-brand-name">Redoubt</div>
+      <div class="rd-brand-sub">encrypted backup</div>
+    </div>
+    <div class="rd-navwrap">${items}</div>
+    <div class="rd-sidefoot" id="rd-conn">
+      <div class="rd-stat" data-s="${store.daemonConnected ? "ok" : "bad"}"><span>daemon</span><b>${store.daemonConnected ? `pid ${s?.pid ?? "up"}` : "offline"}</b></div>
+      <div class="rd-stat"><span>repos</span><b>${s?.counts.repositories ?? store.repositories.length}</b></div>
+      <div class="rd-stat"><span>plans</span><b>${s?.counts.plans ?? store.plans.length}</b></div>
+      <div class="rd-stat"><span>syncs</span><b>${s?.counts.syncs ?? store.syncs.length}</b></div>
+    </div>
   </div>`;
 }
 
@@ -69,14 +135,14 @@ function overviewPage(): string {
   const banners = [
     ...store.passwordDue.map((id) => {
       const repo = store.repositories.find((r) => r.id === id);
-      return `<div class="rd-card" style="border-color:#c99a3a">
+      return `<div class="rd-card" data-alert="warn">
         <div class="rd-card-t">Password check due — ${esc(repo?.name ?? id.slice(0, 8))}</div>
         <div class="rd-card-m">Re-enter the passphrase to confirm you remember it.</div>
         <div class="dd-row">${kit.button({ id: `pw-verify-${id}`, label: "Verify now", action: `pw:verify:${id}` })}</div>
       </div>`;
     }),
     ...(store.storageWarn
-      ? [`<div class="rd-card" style="border-color:#c99a3a">
+      ? [`<div class="rd-card" data-alert="warn">
           <div class="rd-card-t">Storage warning</div>
           <div class="rd-card-m">${esc(store.storageWarn)}</div></div>`]
       : []),
@@ -115,7 +181,7 @@ function plansPage(): string {
     p.name,
     p.sources.map((s) => s.path).join(", "),
     store.repositories.find((r) => r.id === p.repositoryId)?.name ?? "?",
-    p.enabled ? "enabled" : "disabled",
+    p.enabled ? "on" : "off",
   ]);
   return `<div class="rd-h">Backup Plans</div>
     ${store.plans.length
@@ -259,7 +325,7 @@ function filesPage(): string {
 function syncPage(): string {
   const rows = store.syncs.map((s) => [s.name, s.localPath, s.remote,
     s.direction === "twoway" ? "two-way" : (s.remoteIsSource ? "pull ←" : "push →"),
-    s.enabled ? "enabled" : "disabled"]);
+    s.enabled ? "on" : "off"]);
   return `<div class="rd-h">Sync Jobs</div>
     ${store.syncs.length
       ? kit.dataTable({ id: "sync-table", cols: ["Name", "Local", "Remote", "Mode", "State"], rows })
@@ -302,9 +368,18 @@ export function pageInnerHtml(page: PageId): string {
 }
 
 export function shellHtml(): string {
+  const running = store.jobs.filter((j) => j.state === "running" || j.state === "queued").length;
   return `<div class="rd-shell">
     ${sidebarHtml()}
-    <div class="rd-main"><div class="dd-scroll rd-content" id="rd-page" data-kit="scroll" data-id="rd-page">${pageInnerHtml(store.page)}</div></div>
+    <div class="rd-main">
+      <div class="rd-topbar">
+        <div class="rd-title">${esc(PAGE_TITLES[store.page])}</div>
+        <div class="rd-spacer"></div>
+        ${running ? `<div class="rd-topstat" style="color:var(--dd-accent)">jobs: ${running} active</div>` : ""}
+        <div class="rd-topstat">${new Date().toLocaleDateString(undefined, { weekday: "short" })} ${new Date().toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" })}</div>
+      </div>
+      <div class="dd-scroll rd-content" id="rd-page" data-kit="scroll" data-id="rd-page">${pageInnerHtml(store.page)}</div>
+    </div>
   </div>${modalHtml()}`;
 }
 

@@ -14,6 +14,7 @@ import type { AppMenuBackend, AppMenuModel } from "@downdraft/engine/app/shared/
 import { bindKit, kitStyleTag, menuBar, toastStack, type Toast } from "@downdraft/engine/libraries/html-ui-kit";
 import { createHtmlUi } from "@downdraft/engine/modules/html-ui";
 import { AppWindow } from "@downdraft/platform-native";
+import { readFileSync } from "node:fs";
 import { DaemonClient, ensureDaemon } from "./daemon-client";
 import { APP_CSS, shellHtml } from "./pages";
 import { PAGES, store, type PageId, type SunNode } from "./store";
@@ -199,8 +200,27 @@ export const appModule: AppModule = {
     ctx.renderer.useRendererModule?.(
       createHtmlUi({
         build(ui) {
+          // Fonts as ui:// resources before mount so first layout uses them.
+          let fontCss = "";
+          const FONT_FILES: [string, string][] = [
+            ["UbuntuSans", "/usr/share/fonts/truetype/ubuntu/Ubuntu-R.ttf"],
+            ["UbuntuSans-medium", "/usr/share/fonts/truetype/ubuntu/Ubuntu-M.ttf"],
+            ["UbuntuSans-bold", "/usr/share/fonts/truetype/ubuntu/Ubuntu-B.ttf"],
+            ["UbuntuMono", "/usr/share/fonts/truetype/ubuntu/UbuntuMono-R.ttf"],
+            ["UbuntuMono-bold", "/usr/share/fonts/truetype/ubuntu/UbuntuMono-B.ttf"],
+          ];
+          FONT_FILES.forEach(([family, path]) => {
+            const url = `ui://font/${family}`;
+            try {
+              const bytes = readFileSync(path);
+              void ui.loadResource(url, bytes);
+              const weight = family.endsWith("-bold") ? "700" : family.endsWith("-medium") ? "500" : "400";
+              fontCss += `@font-face { font-family:'${family.replace(/-(medium|bold)$/, "")}'; src:url('${url}'); font-weight:${weight}; }\n`;
+              fontCss += `@font-face { font-family:'${family}'; src:url('${url}'); }\n`;
+            } catch { /* font absent on this distro */ }
+          });
           const doc = ui.mount(
-            `<html><head>${kitStyleTag()}<style>${APP_CSS}</style></head><body>
+            `<html><head>${kitStyleTag()}<style>${fontCss}${APP_CSS}</style></head><body>
               ${inWindowBar ? menuBar({ model: MENU }) : ""}
               <div id="rd-root">${shellHtml()}</div>
               <div id="rd-toasts">${toastStack(toasts)}</div>
