@@ -25,7 +25,7 @@ export const APP_CSS = `
     background: var(--dd-bg); color: var(--dd-text); }
 
   /* ── shell: rail + main ── */
-  .rd-shell { display:flex; width:100%; height:100%; background:var(--dd-bg); }
+  .rd-shell { display:flex; width:100%; height:100vh; background:var(--dd-bg); }
   .rd-side { width:200px; min-width:200px; background:#0d1119;
     border-right:1px solid var(--dd-line); display:flex; flex-direction:column; }
   .rd-brand { padding:20px 18px 14px; border-bottom:1px solid var(--dd-line); }
