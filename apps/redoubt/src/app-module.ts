@@ -16,7 +16,7 @@ import { createHtmlUi } from "@downdraft/engine/modules/html-ui";
 import { AppWindow } from "@downdraft/platform-native";
 import { readFileSync } from "node:fs";
 import { DaemonClient, ensureDaemon } from "./daemon-client";
-import { APP_CSS, shellHtml } from "./pages";
+import { APP_CSS, lastDropdown, shellHtml } from "./pages";
 import { PAGES, store, type PageId, type SunNode } from "./store";
 import type { JobInfo, Plan, Repository, SyncJob, Target } from "./protocol";
 
@@ -68,6 +68,8 @@ function toast(text: string, kind: Toast["kind"] = "info"): void {
 
 function navTo(page: PageId): void {
   store.page = page;
+  store.pop = null;
+  store.modal = null;
   downdraft.settings?.set("ui.page", page);
   refresh?.();
 }
@@ -238,30 +240,21 @@ export const appModule: AppModule = {
             onAction(verb, data) {
               if (verb === "menuitem") { handleMenu(data.mid ?? ""); return; }
               if (verb === "dismiss") return;
+              if (verb === "pop:open") { void openPopover(String(data.id ?? "")); return; }
+              if (verb === "pop:close") { store.pop = null; refresh?.(); return; }
+              if (verb === "pop:pick") {
+                const id = String(data.id ?? "");
+                store.pop = null;
+                applyDropdownChoice(id, String(data.value ?? ""), Number(data.i ?? -1));
+                refresh?.();
+                return;
+              }
               handleVerb(verb, data);
             },
             onChange(id, kind, value) {
               if (kind === "input" || kind === "number") store.form[id] = String(value);
-              else if (kind === "choice") {
-                if (id === "plan-repo") store.form["plan-repo-i"] = String(store.repositories.findIndex((r) => r.name === value));
-                if (id === "plan-sched") store.form["plan-sched-i"] = String(["manual", "hourly", "daily", "every N minutes"].indexOf(String(value)));
-                if (id === "snap-plan") {
-                  const p = store.plans.find((x) => x.name === value);
-                  if (p) { store.snapshotsPlanId = p.id; void loadSnapshots(); }
-                }
-                if (id === "remote-type") {
-                  store.form["remote-type-i"] = String(store.remoteTypes.findIndex((t) => t.label === value));
-                  store.authState = null;
-                  refresh?.();
-                }
-                if (id === "repo-prov") { store.form["repo-prov"] = String(value); refresh?.(); }
-                if (id === "repo-remote" || id === "sync-remote") {
-                  const remotes = store.targets.filter((t) => t.kind === "rclone");
-                  store.form[`${id}-i`] = String(remotes.findIndex((t) => t.name === value));
-                }
-                if (id === "sync-dir") { store.form["sync-dir"] = String(value).startsWith("two") ? "twoway" : "oneway"; refresh?.(); }
-                if (id === "sync-to") store.form["sync-to-i"] = String(value).startsWith("remote") ? "1" : "0";
-              } else if (kind === "select") {
+              else if (kind === "choice") applyDropdownChoice(id, String(value));
+              else if (kind === "select") {
                 if (id === "snap-table") store.selectedSnapIdx = Number(value);
                 if (id === "browse-table") store.selectedBrowseIdx = Number(value);
                 if (id === "sync-table") store.selectedSyncIdx = Number(value);
@@ -281,10 +274,55 @@ export const appModule: AppModule = {
             store.snapshotsLoading = false; store.notify();
           }
 
-          function openModal(kind: typeof store.modal, payload: Record<string, string> = {}): void {
-            store.modal = kind; store.modalPayload = payload; store.form = {}; store.formError = null; refresh?.();
+          // Dropdown picks funnel here — popover items carry data-i/data-value;
+          // the -i index fields keep the submit handlers index-based.
+          function applyDropdownChoice(id: string, value: string, i = -1): void {
+            if (id === "plan-repo") store.form["plan-repo-i"] = String(store.repositories.findIndex((r) => r.name === value));
+            if (id === "plan-sched") store.form["plan-sched-i"] = String(["manual", "hourly", "daily", "every N minutes"].indexOf(String(value)));
+            if (id === "snap-plan") {
+              const p = store.plans.find((x) => x.name === value);
+              if (p) { store.snapshotsPlanId = p.id; void loadSnapshots(); }
+            }
+            if (id === "remote-type") {
+              store.form["remote-type-i"] = String(store.remoteTypes.findIndex((t) => t.label === value));
+              store.authState = null;
+              refresh?.();
+            }
+            if (id === "repo-prov") { store.form["repo-prov"] = String(value); refresh?.(); }
+            if (id === "repo-remote" || id === "sync-remote") {
+              const remotes = store.targets.filter((t) => t.kind === "rclone");
+              store.form[`${id}-i`] = String(remotes.findIndex((t) => t.name === value));
+            }
+            if (id === "sync-dir") { store.form["sync-dir"] = String(value).startsWith("two") ? "twoway" : "oneway"; refresh?.(); }
+            if (id === "sync-to") store.form["sync-to-i"] = String(value).startsWith("remote") ? "1" : "0";
+            if (id === "rec-repo") store.form["rec-repo-i"] = String(i >= 0 ? i : 0);
+            if (id === "viz-snap") store.form["viz-snap-i"] = String(i >= 0 ? i : 0);
           }
-          function closeModal(): void { store.modal = null; store.busy = false; refresh?.(); }
+
+          // Hoist the open menu to the doc-end popover layer — the only way
+          // it stacks over the fields that follow it in DOM order.
+          async function openPopover(id: string): Promise<void> {
+            if (store.pop?.id === id) { store.pop = null; refresh?.(); return; }
+            const dd = lastDropdown(id);
+            if (!dd || dd.disabled || !dd.options.length) return;
+            const [btn, root] = await Promise.all([doc.getRect(`#${id} .dd-ddbtn`), doc.getRect("#rd-root")]);
+            if (!btn) return;
+            const menuH = dd.options.length * 30 + 10;
+            const docH = root?.h ?? 720;
+            const ox = root?.x ?? 0, oy = root?.y ?? 0;
+            const down = btn.y - oy + btn.h + menuH + 8 <= docH;
+            store.pop = {
+              id, items: dd.options, selected: dd.selected,
+              x: btn.x - ox, w: btn.w,
+              y: down ? btn.y - oy + btn.h + 4 : Math.max(4, btn.y - oy - menuH - 4),
+            };
+            refresh?.();
+          }
+
+          function openModal(kind: typeof store.modal, payload: Record<string, string> = {}): void {
+            store.modal = kind; store.modalPayload = payload; store.form = {}; store.formError = null; store.pop = null; refresh?.();
+          }
+          function closeModal(): void { store.modal = null; store.busy = false; store.pop = null; refresh?.(); }
           function formErr(msg: string): void { store.formError = msg; refresh?.(); }
 
           function snapListIndexForLabel(_label: string): number {

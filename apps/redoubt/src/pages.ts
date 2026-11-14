@@ -37,7 +37,8 @@ export const APP_CSS = `
     border-radius:7px; color:var(--dd-dim); font-size:13px; }
   .rd-nav:hover { background:var(--dd-panel); color:var(--dd-text); }
   .rd-nav[data-on="true"] { background:var(--dd-accent-bg); color:var(--dd-accent); }
-  .rd-navicon { width:18px; text-align:center; font-size:13px; font-family:var(--rd-mono); }
+  .rd-navicon { width:18px; display:flex; align-items:center; justify-content:center; }
+  .rd-navicon svg { display:block; }
   .rd-sidefoot { margin-top:auto; padding:12px 14px; border-top:1px solid var(--dd-line); }
   .rd-stat { display:flex; justify-content:space-between; font-size:11px;
     color:var(--dd-dim); padding:2px 0; font-family:var(--rd-mono); }
@@ -80,6 +81,25 @@ export const APP_CSS = `
   .dd-input, .dd-ddbtn { background:var(--dd-sink); border:1px solid var(--dd-line);
     border-radius:7px; }
   .dd-input:focus { border-color:var(--dd-accent); }
+
+  /* Section labels — same tracked-mono treatment as card titles; the kit
+     default is 1px-tracked lowercase which reads as accidental spacing. */
+  .dd-section { font-size:10px; letter-spacing:1.6px; text-transform:uppercase;
+    color:var(--dd-faint); font-family:var(--rd-mono); font-weight:normal; }
+
+  /* Dropdown popover layer. The pinned Blitz rev paints strictly in DOM
+     order — position:absolute does NOT stack above later siblings, so an
+     in-place .dd-menu gets covered by any opaque field that follows it
+     (and its own bg never paints). Fix: dropdown buttons emit no inline
+     menu; the open menu is rendered LAST in the document (.rd-popwrap)
+     positioned over the button — same convention as kit's ctxwrap/modal. */
+  .rd-popwrap { position:absolute; }
+  .rd-popback { position:absolute; left:-5000px; top:-5000px; width:11000px; height:11000px; }
+  .rd-popmenu { position:relative; background:#141b26;
+    border:1px solid var(--dd-line2); border-radius:8px; padding:4px; }
+  .rd-popi { padding:6px 10px; font-size:12px; border-radius:5px; color:var(--dd-text); }
+  .rd-popi:hover { background:var(--dd-panel2); }
+  .rd-popi[data-on="true"] { color:var(--dd-accent); background:rgba(90,219,200,0.10); }
 `;
 
 function esc(s: string): string {
@@ -99,14 +119,58 @@ export function fmtTime(ms: number | null | undefined): string {
   return new Date(ms).toLocaleString();
 }
 
+// Inline-stroke SVGs (feather-style) — font-glyph icons tofu in the Blitz
+// font chain; currentColor inherits the nav dim/accent states.
+const ICON = (paths: string): string =>
+  `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">${paths}</svg>`;
+
 const NAV_ICONS: Record<PageId, string> = {
-  overview: "▤", plans: "⧉", targets: "⌁", snapshots: "◔",
-  files: "◫", sync: "⇄", settings: "⚙",
+  overview: ICON(`<rect x="3" y="3" width="7" height="9" rx="1"/><rect x="14" y="3" width="7" height="5" rx="1"/><rect x="14" y="12" width="7" height="9" rx="1"/><rect x="3" y="16" width="7" height="5" rx="1"/>`),
+  plans: ICON(`<path d="M12 2 2 7l10 5 10-5-10-5z"/><path d="m2 17 10 5 10-5"/><path d="m2 12 10 5 10-5"/>`),
+  targets: ICON(`<circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="5"/><circle cx="12" cy="12" r="1.5"/>`),
+  snapshots: ICON(`<path d="M3 3v5h5"/><path d="M3.05 13A9 9 0 1 0 6 5.3L3 8"/><path d="M12 7v5l4 2"/>`),
+  files: ICON(`<path d="M21.21 15.89A10 10 0 1 1 8 2.83"/><path d="M22 12A10 10 0 0 0 12 2v10z"/>`),
+  sync: ICON(`<polyline points="17 1 21 5 17 9"/><path d="M3 11V9a4 4 0 0 1 4-4h14"/><polyline points="7 23 3 19 7 15"/><path d="M21 13v2a4 4 0 0 1-4 4H3"/>`),
+  settings: ICON(`<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/>`),
 };
 
 const PAGE_TITLES: Record<PageId, string> = Object.fromEntries(
   PAGES.map((p) => [p.id, p.title])
 ) as Record<PageId, string>;
+
+// ── dropdowns ──────────────────────────────────────────────────────────────
+// kit.dropdown renders its .dd-menu inline, which can't stack over later
+// siblings under Blitz's DOM-order painting. rdDropdown keeps the same button
+// but hoists the open menu to a doc-end popover layer (popoverHtml); the
+// last-rendered options registry is what pop:open looks up.
+
+export interface RdDropdownOpts {
+  id: string; options: string[]; selected?: number; placeholder?: string;
+  disabled?: boolean; width?: number;
+}
+
+const DD_LAST: Record<string, { options: string[]; selected?: number; disabled?: boolean }> = {};
+export function lastDropdown(id: string) { return DD_LAST[id]; }
+
+function rdDropdown(o: RdDropdownOpts): string {
+  DD_LAST[o.id] = { options: o.options, selected: o.selected, disabled: o.disabled };
+  const sel = o.selected !== undefined ? o.options[o.selected] : (o.placeholder ?? "Select…");
+  return `<div class="dd-dd" id="${esc(o.id)}"` +
+    `${o.width ? ` style="width:${o.width}px"` : ""}${o.disabled ? ` data-disabled="true"` : ""}>` +
+    `<div class="dd-ddbtn" data-action="kit:press" data-verb="pop:open" data-id="${esc(o.id)}">` +
+    `<span data-part="label">${esc(sel ?? "")}</span><span class="dd-caret">▾</span></div></div>`;
+}
+
+function popoverHtml(): string {
+  const p = store.pop;
+  if (!p) return "";
+  const items = p.items.map((opt, i) =>
+    `<div class="rd-popi" data-action="kit:press" data-verb="pop:pick" data-id="${esc(p.id)}" data-i="${i}"` +
+    ` data-value="${esc(opt)}"${p.selected === i ? ` data-on="true"` : ""}>${esc(opt)}</div>`).join("");
+  return `<div class="rd-popwrap" style="left:${p.x}px;top:${p.y}px;width:${p.w}px">` +
+    `<div class="rd-popback" data-action="kit:press" data-verb="pop:close"></div>` +
+    `<div class="rd-popmenu">${items}</div></div>`;
+}
 
 function sidebarHtml(): string {
   const items = PAGES.map((p) =>
@@ -243,7 +307,7 @@ function snapshotsPage(): string {
     ${store.plans.length
       ? `<div class="dd-row" style="gap:8px;align-items:center">
           ${kit.label("Plan:")}
-          ${kit.dropdown({ id: "snap-plan", options: planOpts, selected: store.snapshotsPlanId ? selIdx : undefined, placeholder: "Select plan…" })}
+          ${rdDropdown({ id: "snap-plan", options: planOpts, selected: store.snapshotsPlanId ? selIdx : undefined, placeholder: "Select plan…" })}
           ${kit.button({ id: "btn-snap-refresh", label: "Refresh", action: "snap:refresh", disabled: !store.snapshotsPlanId })}
         </div>`
       : `<div class="rd-empty">Create a plan first.</div>`}
@@ -298,7 +362,7 @@ function filesPage(): string {
   const snapOpts = snapList.map((s) => `${new Date(s.startTime).toLocaleString()} (${s.id.slice(0, 8)})`);
   const snapSection = store.snapshots.length
     ? `<div class="dd-row" style="gap:8px;align-items:center">
-        ${kit.dropdown({ id: "viz-snap", options: snapOpts, placeholder: "Pick snapshot…" })}
+        ${rdDropdown({ id: "viz-snap", options: snapOpts, placeholder: "Pick snapshot…" })}
         ${kit.button({ id: "btn-viz-snap", label: "Visualize", action: "viz:snap" })}
       </div>
       ${store.snapTree.length
@@ -380,7 +444,7 @@ export function shellHtml(): string {
       </div>
       <div class="dd-scroll rd-content" id="rd-page" data-kit="scroll" data-id="rd-page">${pageInnerHtml(store.page)}</div>
     </div>
-  </div>${modalHtml()}`;
+  </div>${modalHtml()}${popoverHtml()}`;
 }
 
 function pwInput(id: string, label: string): string {
@@ -402,12 +466,12 @@ function modalHtml(): string {
         ? kit.textInput({ id: "repo-path", label: "Folder (local dir or USB path)", value: store.form["repo-path"] ?? "", width: 280 }) +
           `<div class="dd-row">${kit.button({ id: "repo-browse", label: "Browse…", action: "repo:browse" })}</div>`
         : `<div class="dd-field"><div class="dd-lbl">Remote</div>` +
-          kit.dropdown({ id: "repo-remote", options: remoteNames, selected: Number(store.form["repo-remote-i"] ?? 0), placeholder: "pick remote" }) + `</div>` +
+          rdDropdown({ id: "repo-remote", options: remoteNames, selected: Number(store.form["repo-remote-i"] ?? 0), placeholder: "pick remote" }) + `</div>` +
           kit.textInput({ id: "repo-rpath", label: "Path on remote", value: store.form["repo-rpath"] ?? "redoubt", width: 280 });
       return kit.modal({ id: "modal", title: "New Repository", open: true, html:
         kit.textInput({ id: "repo-name", label: "Name", value: store.form["repo-name"] ?? "" }) +
         `<div class="dd-field"><div class="dd-lbl">Location</div>` +
-        kit.dropdown({ id: "repo-prov", options: ["filesystem", "rclone"], selected: prov === "rclone" ? 1 : 0 }) + `</div>` +
+        rdDropdown({ id: "repo-prov", options: ["filesystem", "rclone"], selected: prov === "rclone" ? 1 : 0 }) + `</div>` +
         locFields +
         pwInput("repo-pw", "Encryption passphrase") +
         pwInput("repo-pw2", "Confirm passphrase") + err + foot });
@@ -431,7 +495,7 @@ function modalHtml(): string {
       return kit.modal({ id: "modal", title: "Add Remote", open: true, html:
         kit.textInput({ id: "remote-name", label: "Name", value: store.form["remote-name"] ?? "" }) +
         `<div class="dd-field"><div class="dd-lbl">Type</div>` +
-        kit.dropdown({ id: "remote-type", options: types.map((t) => t.label), selected: tIdx }) + `</div>` +
+        rdDropdown({ id: "remote-type", options: types.map((t) => t.label), selected: tIdx }) + `</div>` +
         fields + oauthBlock + err + foot });
     }
     case "new-plan":
@@ -440,9 +504,9 @@ function modalHtml(): string {
         kit.textInput({ id: "plan-src", label: "Source folder", value: store.form["plan-src"] ?? "", width: 280 }) +
         `<div class="dd-row">${kit.button({ id: "src-browse", label: "Browse…", action: "src:browse" })}</div>` +
         `<div class="dd-field"><div class="dd-lbl">Repository</div>` +
-        kit.dropdown({ id: "plan-repo", options: store.repositories.map((r) => r.name), selected: Number(store.form["plan-repo-i"] ?? 0) }) + `</div>` +
+        rdDropdown({ id: "plan-repo", options: store.repositories.map((r) => r.name), selected: Number(store.form["plan-repo-i"] ?? 0) }) + `</div>` +
         `<div class="dd-field"><div class="dd-lbl">Schedule</div>` +
-        kit.dropdown({ id: "plan-sched", options: ["manual", "hourly", "daily", "every N minutes"], selected: Number(store.form["plan-sched-i"] ?? 0) }) + `</div>` +
+        rdDropdown({ id: "plan-sched", options: ["manual", "hourly", "daily", "every N minutes"], selected: Number(store.form["plan-sched-i"] ?? 0) }) + `</div>` +
         kit.numberField({ id: "plan-sched-min", label: "Run every N minutes (when 'every N' selected)", value: store.form["plan-sched-min"] ?? "60", min: 5, max: 10080 }) +
         kit.numberField({ id: "plan-min", label: "Keep at least N snapshots", value: store.form["plan-min"] ?? "3", min: 1, max: 100 }) +
         kit.numberField({ id: "plan-maxage", label: "Delete snapshots older than (days, 0 = keep)", value: store.form["plan-maxage"] ?? "0", min: 0, max: 36500 }) + err + foot });
@@ -464,13 +528,13 @@ function modalHtml(): string {
         kit.textInput({ id: "sync-local", label: "Local folder", value: store.form["sync-local"] ?? "", width: 280 }) +
         `<div class="dd-row">${kit.button({ id: "sync-browse", label: "Browse…", action: "sync:browse" })}</div>` +
         `<div class="dd-field"><div class="dd-lbl">Remote</div>` +
-        kit.dropdown({ id: "sync-remote", options: remoteNames, selected: Number(store.form["sync-remote-i"] ?? 0), placeholder: "pick remote" }) + `</div>` +
+        rdDropdown({ id: "sync-remote", options: remoteNames, selected: Number(store.form["sync-remote-i"] ?? 0), placeholder: "pick remote" }) + `</div>` +
         kit.textInput({ id: "sync-rpath", label: "Path on remote", value: store.form["sync-rpath"] ?? "sync", width: 280 }) +
         `<div class="dd-field"><div class="dd-lbl">Mode</div>` +
-        kit.dropdown({ id: "sync-dir", options: ["one-way (mirror)", "two-way (bisync)"], selected: dir === "twoway" ? 1 : 0 }) + `</div>` +
+        rdDropdown({ id: "sync-dir", options: ["one-way (mirror)", "two-way (bisync)"], selected: dir === "twoway" ? 1 : 0 }) + `</div>` +
         (dir !== "twoway"
           ? `<div class="dd-field"><div class="dd-lbl">Direction</div>` +
-            kit.dropdown({ id: "sync-to", options: ["local → remote (push)", "remote → local (pull)"], selected: Number(store.form["sync-to-i"] ?? 0) }) + `</div>`
+            rdDropdown({ id: "sync-to", options: ["local → remote (push)", "remote → local (pull)"], selected: Number(store.form["sync-to-i"] ?? 0) }) + `</div>`
           : "") + err + foot });
     }
     case "recovery": {
@@ -481,7 +545,7 @@ function modalHtml(): string {
              <div class="dd-label" style="font-size:11px">A hybrid X25519 + ML-KEM-768 recipient slot was added to the keybox. Anyone with this key can unlock the repository without the passphrase.</div>
              <pre class="dd-input" style="white-space:pre-wrap;word-break:break-all;user-select:all;max-height:140px;overflow:auto">${esc(key)}</pre></div>` + err + foot
           : `<div class="dd-field"><div class="dd-lbl">Repository</div>` +
-            kit.dropdown({ id: "rec-repo", options: store.repositories.map((r) => r.name), selected: Number(store.form["rec-repo-i"] ?? 0) }) + `</div>` +
+            rdDropdown({ id: "rec-repo", options: store.repositories.map((r) => r.name), selected: Number(store.form["rec-repo-i"] ?? 0) }) + `</div>` +
             kit.textInput({ id: "rec-label", label: "Label (e.g. 'safety deposit')", value: store.form["rec-label"] ?? "recovery" }) +
             `<div class="dd-label" style="font-size:11px">Generates a post-quantum recovery slot and shows the key once.</div>` + err + foot });
     }

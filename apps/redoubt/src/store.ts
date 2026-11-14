@@ -81,6 +81,10 @@ class UiStore {
   selectedBrowseIdx = 0;
   selectedSyncIdx = 0;
 
+  /** Open dropdown popover — rendered as an end-of-document layer (DOM order
+   *  is the only reliable stacking in this Blitz rev). */
+  pop: { id: string; x: number; y: number; w: number; items: string[]; selected?: number } | null = null;
+
   /** Latest daemon storage warning (storage.warning event), shown as a banner. */
   storageWarn: string | null = null;
   /** Repository ids whose password revalidation is due (password.due events). */
