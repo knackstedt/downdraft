@@ -350,9 +350,20 @@ fn now_ms() -> u64 {
 async fn repo_create(state: &Arc<DaemonState>, params: &Value) -> anyhow::Result<Value> {
     let name = p_str(params, "name")?.to_string();
     let passphrase = p_str(params, "passphrase")?.to_string();
-    let loc: RepoLocation = serde_json::from_value(
+    let mut loc: RepoLocation = serde_json::from_value(
         params.get("location").cloned().context("missing location")?,
     )?;
+
+    // rclone `local` backends resolve `remote:path` relative to the rclone
+    // process's cwd — a relative path silently lands under the daemon's
+    // cwd. Treat the path as an absolute filesystem path instead.
+    if let RepoLocation::Rclone { remote, path } = &mut loc {
+        if matches!(crate::rclone::remote_type(remote).await?.as_deref(), Some("local"))
+            && !path.starts_with('/')
+        {
+            *path = format!("/{path}");
+        }
+    }
 
     let repo = Repository {
         id: uuid::Uuid::new_v4().to_string(),
@@ -877,6 +888,15 @@ async fn dispatch(state: &Arc<DaemonState>, method: &str, params: &Value) -> any
             v.as_object_mut().map(|o| o.entry("id").or_insert(json!("")));
             let mut job: crate::config::SyncJob = serde_json::from_value(v)?;
             job.id = uuid::Uuid::new_v4().to_string();
+            // `local`-type remotes resolve `remote:path` relative to cwd —
+            // normalize to an absolute path like repo.create does.
+            if let Some((remote, path)) = job.remote.split_once(':') {
+                if matches!(crate::rclone::remote_type(remote).await?.as_deref(), Some("local"))
+                    && !path.starts_with('/')
+                {
+                    job.remote = format!("{remote}:/{path}");
+                }
+            }
             let mut cfg = state.config.lock().unwrap();
             cfg.syncs.push(job.clone());
             cfg.save()?;

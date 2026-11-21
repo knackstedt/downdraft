@@ -7,6 +7,18 @@ import type { DaemonStatus, JobInfo, Plan, Repository, SnapshotInfo, SyncJob, Ta
 
 export type ModalKind = "new-repo" | "new-plan" | "restore" | "unlock-repo" | "new-remote" | "browse" | "new-sync" | "recovery";
 
+/** Synthetic "local folder" target type appended to the daemon's list —
+ * submits through target.addLocal rather than rclone config create. */
+export const LOCAL_REMOTE_TYPE: RemoteTypeDef = {
+  type: "local", label: "Local folder / USB drive", oauth: false,
+  params: [{ key: "path", label: "Folder path", secret: false }],
+};
+
+/** Daemon remote types + the synthetic local-folder target. */
+export function remoteTypeOptions(): RemoteTypeDef[] {
+  return [...store.remoteTypes, LOCAL_REMOTE_TYPE];
+}
+
 export interface SunNode {
   name: string;
   path: string;
@@ -80,6 +92,9 @@ class UiStore {
   mounts: Record<string, string> = {};
   selectedBrowseIdx = 0;
   selectedSyncIdx = 0;
+  selectedTargetIdx = 0;
+  /** When the remote wizard was opened from another modal — return there. */
+  returnModal: ModalKind | null = null;
 
   /** Open dropdown popover — rendered as an end-of-document layer (DOM order
    *  is the only reliable stacking in this Blitz rev). */

@@ -6,7 +6,7 @@
 // ============================================================================
 
 import * as kit from "@downdraft/engine/libraries/html-ui-kit";
-import { PAGES, store, type PageId, type SunNode } from "./store";
+import { PAGES, remoteTypeOptions, store, type PageId, type SunNode } from "./store";
 
 // Anableps-derived design system: deep-ink dark, teal accent, mono stat
 // chrome. KIT_CSS supplies --dd-* tokens; we re-map them here so the kit
@@ -284,6 +284,7 @@ function targetsPage(): string {
     <div class="dd-row" style="gap:8px">
       ${kit.button({ id: "btn-new-target", label: "Add Remote…", kind: "accent", action: "target:new" })}
       ${kit.button({ id: "btn-import-conf", label: "Import rclone.conf", action: "target:import" })}
+      ${kit.button({ id: "btn-test-target", label: "Test", action: "target:test", disabled: !store.targets.length })}
       ${kit.button({ id: "btn-about", label: "Check free space", action: "target:about", disabled: !store.targets.length })}
     </div>`;
 }
@@ -467,6 +468,10 @@ function modalHtml(): string {
           `<div class="dd-row">${kit.button({ id: "repo-browse", label: "Browse…", action: "repo:browse" })}</div>`
         : `<div class="dd-field"><div class="dd-lbl">Remote</div>` +
           rdDropdown({ id: "repo-remote", options: remoteNames, selected: Number(store.form["repo-remote-i"] ?? 0), placeholder: "pick remote" }) + `</div>` +
+          `<div class="dd-row" style="gap:8px;align-items:center">` +
+          kit.button({ id: "repo-newremote", label: "＋ New Remote…", action: "repo:newremote" }) +
+          (remoteNames.length ? "" : `<span class="dd-label" style="font-size:10px">no remotes yet — add one for cloud storage</span>`) +
+          `</div>` +
           kit.textInput({ id: "repo-rpath", label: "Path on remote", value: store.form["repo-rpath"] ?? "redoubt", width: 280 });
       return kit.modal({ id: "modal", title: "New Repository", open: true, html:
         kit.textInput({ id: "repo-name", label: "Name", value: store.form["repo-name"] ?? "" }) +
@@ -477,7 +482,7 @@ function modalHtml(): string {
         pwInput("repo-pw2", "Confirm passphrase") + err + foot });
     }
     case "new-remote": {
-      const types = store.remoteTypes;
+      const types = remoteTypeOptions();
       const tIdx = Number(store.form["remote-type-i"] ?? 0);
       const sel = types[tIdx];
       const fields = sel ? sel.params.map((p) =>
@@ -485,6 +490,9 @@ function modalHtml(): string {
           ? pwInput(`rp-${p.key}`, p.label)
           : kit.textInput({ id: `rp-${p.key}`, label: p.label, value: store.form[`rp-${p.key}`] ?? "", width: 280 })
       ).join("") : "";
+      const browseRow = sel?.type === "local"
+        ? `<div class="dd-row">${kit.button({ id: "rp-browse", label: "Browse…", action: "rp:browse" })}</div>`
+        : "";
       const oauthBlock = sel?.oauth
         ? `<div class="dd-row" style="gap:8px;align-items:center">
             ${kit.button({ id: "btn-authorize", label: store.authState?.state === "waiting" ? "Waiting for browser auth…" : "Authorize in browser", action: "target:authorize", disabled: store.authState?.state === "waiting" })}
@@ -496,7 +504,7 @@ function modalHtml(): string {
         kit.textInput({ id: "remote-name", label: "Name", value: store.form["remote-name"] ?? "" }) +
         `<div class="dd-field"><div class="dd-lbl">Type</div>` +
         rdDropdown({ id: "remote-type", options: types.map((t) => t.label), selected: tIdx }) + `</div>` +
-        fields + oauthBlock + err + foot });
+        fields + browseRow + oauthBlock + err + foot });
     }
     case "new-plan":
       return kit.modal({ id: "modal", title: "New Backup Plan", open: true, html:
@@ -529,6 +537,10 @@ function modalHtml(): string {
         `<div class="dd-row">${kit.button({ id: "sync-browse", label: "Browse…", action: "sync:browse" })}</div>` +
         `<div class="dd-field"><div class="dd-lbl">Remote</div>` +
         rdDropdown({ id: "sync-remote", options: remoteNames, selected: Number(store.form["sync-remote-i"] ?? 0), placeholder: "pick remote" }) + `</div>` +
+        `<div class="dd-row" style="gap:8px;align-items:center">` +
+        kit.button({ id: "sync-newremote", label: "＋ New Remote…", action: "sync:newremote" }) +
+        (remoteNames.length ? "" : `<span class="dd-label" style="font-size:10px">no remotes yet — add one to sync to</span>`) +
+        `</div>` +
         kit.textInput({ id: "sync-rpath", label: "Path on remote", value: store.form["sync-rpath"] ?? "sync", width: 280 }) +
         `<div class="dd-field"><div class="dd-lbl">Mode</div>` +
         rdDropdown({ id: "sync-dir", options: ["one-way (mirror)", "two-way (bisync)"], selected: dir === "twoway" ? 1 : 0 }) + `</div>` +
