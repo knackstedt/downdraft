@@ -395,6 +395,46 @@ async fn repo_create(state: &Arc<DaemonState>, params: &Value) -> anyhow::Result
     Ok(serde_json::to_value(&repo)?)
 }
 
+async fn repo_delete(state: &Arc<DaemonState>, params: &Value) -> anyhow::Result<Value> {
+    let id = p_str(params, "id")?;
+    let delete_data = params.get("deleteData").and_then(Value::as_bool).unwrap_or(false);
+    let repo = get_repository(state, id)?;
+    {
+        let cfg = state.config.lock().unwrap();
+        let n = cfg.plans.iter().filter(|p| p.repository_id == id).count();
+        if n > 0 {
+            bail!("{n} plan(s) still use this repository — delete them first");
+        }
+    }
+    // Release a live FUSE mount and the cached key before losing the entry.
+    let mount = state.mounts.lock().unwrap().remove(id);
+    if let Some(h) = mount {
+        let _ = fusermount(&h.dir).await;
+        drop(h);
+    }
+    state.repo_keys.lock().unwrap().remove(id);
+    keybox::remove(id)?;
+
+    if delete_data {
+        match &repo.location {
+            RepoLocation::Filesystem { path } => {
+                if std::path::Path::new(path).exists() {
+                    std::fs::remove_dir_all(path)
+                        .with_context(|| format!("remove {path}"))?;
+                }
+            }
+            RepoLocation::Rclone { remote, path } => {
+                crate::rclone::purge(&format!("{remote}:{path}")).await?;
+            }
+        }
+    }
+
+    let mut cfg = state.config.lock().unwrap();
+    cfg.repositories.retain(|r| r.id != id);
+    cfg.save()?;
+    Ok(json!({ "deleted": id }))
+}
+
 async fn repo_connect(state: &Arc<DaemonState>, params: &Value) -> anyhow::Result<Value> {
     let id = p_str(params, "id")?;
     let repo = get_repository(state, id)?;
@@ -616,6 +656,7 @@ async fn dispatch(state: &Arc<DaemonState>, method: &str, params: &Value) -> any
             Ok(serde_json::to_value(&cfg.repositories)?)
         }
         "repo.create" => repo_create(state, params).await,
+        "repo.delete" => repo_delete(state, params).await,
         "repo.connect" => repo_connect(state, params).await,
         "repo.unlock" => repo_unlock(state, params).await,
         "repo.passwordVerify" => repo_password_verify(state, params).await,

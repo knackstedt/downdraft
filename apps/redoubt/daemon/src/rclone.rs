@@ -138,6 +138,15 @@ pub async fn config_delete(name: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// `rclone purge <remote>:<path>` — delete a repo dir's contents on a remote.
+pub async fn purge(remote_path: &str) -> anyhow::Result<()> {
+    let out = base_cmd()?.args(["purge", remote_path]).output().await?;
+    if !out.status.success() {
+        bail!("rclone purge: {}", String::from_utf8_lossy(&out.stderr).trim());
+    }
+    Ok(())
+}
+
 /// `rclone about <remote> --json` — `{total,used,free,usedTrash,other}` —
 /// fields are null on remotes that can't report (many cloud types).
 pub async fn about(remote: &str) -> anyhow::Result<Value> {

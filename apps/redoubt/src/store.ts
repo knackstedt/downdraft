@@ -14,9 +14,11 @@ export const LOCAL_REMOTE_TYPE: RemoteTypeDef = {
   params: [{ key: "path", label: "Folder path", secret: false }],
 };
 
-/** Daemon remote types + the synthetic local-folder target. */
-export function remoteTypeOptions(): RemoteTypeDef[] {
-  return [...store.remoteTypes, LOCAL_REMOTE_TYPE];
+/** Daemon remote types + the synthetic local-folder target. Local-folder
+ *  targets are named paths, not rclone.conf remotes — exclude them where the
+ *  result must be usable as an rclone remote (repo/sync remote pickers). */
+export function remoteTypeOptions(includeLocal = true): RemoteTypeDef[] {
+  return includeLocal ? [...store.remoteTypes, LOCAL_REMOTE_TYPE] : store.remoteTypes;
 }
 
 export interface SunNode {
@@ -93,9 +95,6 @@ class UiStore {
   selectedBrowseIdx = 0;
   selectedSyncIdx = 0;
   selectedTargetIdx = 0;
-  /** When the remote wizard was opened from another modal — return there. */
-  returnModal: ModalKind | null = null;
-
   /** Open dropdown popover — rendered as an end-of-document layer (DOM order
    *  is the only reliable stacking in this Blitz rev). */
   pop: { id: string; x: number; y: number; w: number; items: string[]; selected?: number } | null = null;

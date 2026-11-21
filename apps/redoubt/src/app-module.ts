@@ -152,6 +152,9 @@ async function refreshAll(): Promise<void> {
 }
 
 let refresh: (() => void) | undefined;
+/** Doc action dispatcher — set inside build() so MCP automation can drive
+ *  the same verb path real clicks take. */
+let uiAction: ((verb: string, data: Record<string, string>) => void) | undefined;
 
 export const appModule: AppModule = {
   // 2D, zero viewports, damage-driven — the window idles at ~0 GPU while the
@@ -258,21 +261,23 @@ export const appModule: AppModule = {
           };
           store.subscribe(refresh);
 
+          const docAction = (verb: string, data: Record<string, string>): void => {
+            if (verb === "menuitem") { handleMenu(data.mid ?? ""); return; }
+            if (verb === "dismiss") return;
+            if (verb === "pop:open") { void openPopover(String(data.id ?? "")); return; }
+            if (verb === "pop:close") { store.pop = null; refresh?.(); return; }
+            if (verb === "pop:pick") {
+              const id = String(data.id ?? "");
+              store.pop = null;
+              applyDropdownChoice(id, String(data.value ?? ""), Number(data.i ?? -1));
+              refresh?.();
+              return;
+            }
+            void handleVerb(verb, data);
+          };
+          uiAction = docAction;
           bindKit(doc, {
-            onAction(verb, data) {
-              if (verb === "menuitem") { handleMenu(data.mid ?? ""); return; }
-              if (verb === "dismiss") return;
-              if (verb === "pop:open") { void openPopover(String(data.id ?? "")); return; }
-              if (verb === "pop:close") { store.pop = null; refresh?.(); return; }
-              if (verb === "pop:pick") {
-                const id = String(data.id ?? "");
-                store.pop = null;
-                applyDropdownChoice(id, String(data.value ?? ""), Number(data.i ?? -1));
-                refresh?.();
-                return;
-              }
-              handleVerb(verb, data);
-            },
+            onAction(verb, data) { docAction(verb, data); },
             onEvent(ev) {
               if (ev.t === "focus") focusedId = ev.g === "input" || ev.g === "textarea" ? ev.id ?? null : null;
               else if (ev.t === "blur") focusedId = null;
@@ -317,8 +322,12 @@ export const appModule: AppModule = {
             }
             if (id === "repo-prov") { store.form["repo-prov"] = String(value); refresh?.(); }
             if (id === "repo-remote" || id === "sync-remote") {
+              // i is the option index — the "+ New remote…" sentinel sits at
+              // remotes.length, which the modal renders as the inline form.
               const remotes = store.targets.filter((t) => t.kind === "rclone");
-              store.form[`${id}-i`] = String(remotes.findIndex((t) => t.name === value));
+              const idx = i >= 0 ? i : remotes.findIndex((t) => t.name === value);
+              store.form[`${id}-i`] = String(idx);
+              refresh?.();
             }
             if (id === "sync-dir") { store.form["sync-dir"] = String(value).startsWith("two") ? "twoway" : "oneway"; refresh?.(); }
             if (id === "sync-to") store.form["sync-to-i"] = String(value).startsWith("remote") ? "1" : "0";
@@ -349,7 +358,7 @@ export const appModule: AppModule = {
           function openModal(kind: typeof store.modal, payload: Record<string, string> = {}): void {
             store.modal = kind; store.modalPayload = payload; store.form = {}; store.formError = null; store.pop = null; refresh?.();
           }
-          function closeModal(): void { store.modal = null; store.busy = false; store.pop = null; refresh?.(); }
+          function closeModal(): void { store.modal = null; store.busy = false; store.pop = null; store.formError = null; refresh?.(); }
           function formErr(msg: string): void { store.formError = msg; refresh?.(); }
 
           function snapListIndexForLabel(_label: string): number {
@@ -389,65 +398,78 @@ export const appModule: AppModule = {
             if (p?.[0]) { store.form[field] = p[0]; refresh?.(); }
           }
 
+          /** Creates the remote described by the inline remote fields
+           *  (remote-name / remote-type-i / rp-*). forRclone restricts the
+           *  type list to real rclone types (repo/sync remote pickers).
+           *  Returns the remote name, or null after showing a form error. */
+          async function submitRemoteFields(f: Record<string, string>, forRclone = false): Promise<string | null> {
+            if (!f["remote-name"]) { formErr("remote name required"); return null; }
+            const sel = remoteTypeOptions(!forRclone)[Number(f["remote-type-i"] ?? 0)];
+            if (!sel) { formErr("pick a remote type"); return null; }
+            if (sel.type === "local") {
+              if (!f["rp-path"]) { formErr("folder path required"); return null; }
+              await client.rpc("target.addLocal", { name: f["remote-name"], path: f["rp-path"] });
+            } else if (sel.oauth) {
+              if (store.authState?.state !== "done" || !store.authState.token) {
+                formErr("finish browser authorization first"); return null;
+              }
+              await client.rpc("target.authorizeFinish", { name: f["remote-name"], type: sel.type, token: store.authState.token });
+            } else {
+              const params: Record<string, string> = {};
+              sel.params.forEach((p) => { const v = f[`rp-${p.key}`]; if (v) params[p.key] = v; });
+              await client.rpc("target.addRemote", { name: f["remote-name"], type: sel.type, params });
+            }
+            return f["remote-name"];
+          }
+
+          /** Resolves the remote chosen in a repo/sync picker — index into
+           *  rclone targets, or the "+ New remote…" sentinel which creates
+           *  one from the inline fields first. */
+          async function resolveRemote(f: Record<string, string>, idxKey: string): Promise<string | null> {
+            const remotes = store.targets.filter((t) => t.kind === "rclone");
+            const rIdx = Number(f[idxKey] ?? 0);
+            if (remotes.length === 0 || rIdx >= remotes.length) {
+              const name = await submitRemoteFields(f, true);
+              if (name) toast(`remote ${name} added`, "good");
+              return name;
+            }
+            return remotes[rIdx]?.name ?? null;
+          }
+
           async function submitModal(): Promise<void> {
             const f = store.form;
             try {
               if (store.modal === "new-repo") {
                 if (!f["repo-name"]) return formErr("name required");
-                let location: Record<string, unknown>;
-                if ((f["repo-prov"] ?? "filesystem") === "rclone") {
-                  const remotes = store.targets.filter((t) => t.kind === "rclone");
-                  const remote = remotes[Number(f["repo-remote-i"] ?? 0)];
-                  if (!remote) return formErr("pick an rclone remote (add one below)");
-                  location = { provider: "rclone", remote: remote.name, path: f["repo-rpath"] || "redoubt" };
-                } else {
-                  if (!f["repo-path"]) return formErr("folder required");
-                  location = { provider: "filesystem", path: f["repo-path"] };
-                }
+                const rcloneProv = (f["repo-prov"] ?? "filesystem") === "rclone";
+                if (!rcloneProv && !f["repo-path"]) return formErr("folder required");
                 if (!f["repo-pw"]) return formErr("passphrase required");
                 if (f["repo-pw"] !== f["repo-pw2"]) return formErr("passphrases don't match");
+                let location: Record<string, unknown>;
                 store.busy = true; refresh?.();
+                if (rcloneProv) {
+                  const remoteName = await resolveRemote(f, "repo-remote-i");
+                  if (!remoteName) { store.busy = false; refresh?.(); return; }
+                  location = { provider: "rclone", remote: remoteName, path: f["repo-rpath"] || "redoubt" };
+                } else {
+                  location = { provider: "filesystem", path: f["repo-path"] };
+                }
                 await client.rpc("repo.create", { name: f["repo-name"], passphrase: f["repo-pw"], location });
                 toast("repository created", "good"); closeModal(); await refreshAll();
               } else if (store.modal === "new-remote") {
-                if (!f["remote-name"]) return formErr("name required");
-                const sel = remoteTypeOptions()[Number(f["remote-type-i"] ?? 0)];
-                if (!sel) return formErr("pick a type");
                 store.busy = true; refresh?.();
-                if (sel.type === "local") {
-                  const path = f["rp-path"];
-                  if (!path) { store.busy = false; return formErr("folder path required"); }
-                  await client.rpc("target.addLocal", { name: f["remote-name"], path });
-                } else if (sel.oauth) {
-                  if (store.authState?.state !== "done" || !store.authState.token) {
-                    store.busy = false;
-                    return formErr("finish browser authorization first");
-                  }
-                  await client.rpc("target.authorizeFinish", { name: f["remote-name"], type: sel.type, token: store.authState.token });
-                } else {
-                  const params: Record<string, string> = {};
-                  sel.params.forEach((p) => { const v = f[`rp-${p.key}`]; if (v) params[p.key] = v; });
-                  await client.rpc("target.addRemote", { name: f["remote-name"], type: sel.type, params });
-                }
-                toast(`remote ${f["remote-name"]} added`, "good"); await refreshAll();
-                const rm = store.returnModal; store.returnModal = null;
-                if (rm) {
-                  // Preselect the just-added remote in the return modal's picker.
-                  const key = rm === "new-repo" ? "repo-remote-i" : "sync-remote-i";
-                  const ri = store.targets.filter((t) => t.kind === "rclone").findIndex((t) => t.name === f["remote-name"]);
-                  openModal(rm);
-                  if (ri >= 0) { store.form[key] = String(ri); refresh?.(); }
-                } else closeModal();
+                const name = await submitRemoteFields(f);
+                if (!name) { store.busy = false; refresh?.(); return; }
+                toast(`remote ${name} added`, "good"); closeModal(); await refreshAll();
               } else if (store.modal === "new-sync") {
                 if (!f["sync-name"]) return formErr("name required");
                 if (!f["sync-local"]) return formErr("local folder required");
-                const remotes = store.targets.filter((t) => t.kind === "rclone");
-                const remote = remotes[Number(f["sync-remote-i"] ?? 0)];
-                if (!remote) return formErr("pick an rclone remote");
                 store.busy = true; refresh?.();
+                const remoteName = await resolveRemote(f, "sync-remote-i");
+                if (!remoteName) { store.busy = false; refresh?.(); return; }
                 await client.rpc("sync.create", {
                   name: f["sync-name"], localPath: f["sync-local"],
-                  remote: `${remote.name}:${f["sync-rpath"] || "sync"}`,
+                  remote: `${remoteName}:${f["sync-rpath"] || "sync"}`,
                   direction: f["sync-dir"] === "twoway" ? "twoway" : "oneway",
                   remoteIsSource: f["sync-to-i"] === "1",
                   schedule: null, enabled: true,
@@ -507,7 +529,10 @@ export const appModule: AppModule = {
             switch (verb) {
               case "daemon:reconnect": void ensureDaemon(client).then(refreshAll); break;
               case "repo:new": {
-                try { store.targets = await client.rpc("target.list") as typeof store.targets; } catch { /* offline */ }
+                try {
+                  store.targets = await client.rpc("target.list") as typeof store.targets;
+                  if (!store.remoteTypes.length) store.remoteTypes = await client.rpc("target.types") as typeof store.remoteTypes;
+                } catch { /* offline */ }
                 openModal("new-repo"); break;
               }
               case "repo:recovery": openModal("recovery"); break;
@@ -565,18 +590,13 @@ export const appModule: AppModule = {
                 })();
                 break;
               case "sync:new": {
-                try { store.targets = await client.rpc("target.list") as typeof store.targets; } catch { /* offline */ }
+                try {
+                  store.targets = await client.rpc("target.list") as typeof store.targets;
+                  if (!store.remoteTypes.length) store.remoteTypes = await client.rpc("target.types") as typeof store.remoteTypes;
+                } catch { /* offline */ }
                 openModal("new-sync"); break;
               }
-              case "repo:newremote": case "sync:newremote": {
-                if (!store.remoteTypes.length) {
-                  try { store.remoteTypes = await client.rpc("target.types") as typeof store.remoteTypes; }
-                  catch { toast("daemon doesn't list remote types", "bad"); break; }
-                }
-                store.returnModal = store.modal;
-                openModal("new-remote");
-                break;
-              }
+
               case "rp:browse": void pickInto("rp-path"); break;
               case "sync:browse": void pickInto("sync-local"); break;
               case "sync:run": {
@@ -682,12 +702,7 @@ export const appModule: AppModule = {
               case "src:browse": void pickInto("plan-src"); break;
               case "restore:browse": void pickInto("restore-dir"); break;
               case "modal:ok": void submitModal(); break;
-              case "modal:cancel": {
-                if (store.modal === "new-remote" && store.returnModal) {
-                  const rm = store.returnModal; store.returnModal = null; openModal(rm);
-                } else closeModal();
-                break;
-              }
+              case "modal:cancel": closeModal(); break;
               default:
                 if (verb.startsWith("pw:verify:")) {
                   const id = verb.slice("pw:verify:".length);
@@ -717,6 +732,12 @@ export const appModule: AppModule = {
         syncs: store.syncs.length,
         jobs: store.jobs.length,
         lastError: store.lastError,
+        modal: store.modal,
+        formError: store.formError,
+        busy: store.busy,
+        remoteTypes: store.remoteTypes.length,
+        form: Object.fromEntries(Object.entries(store.form)
+          .map(([k, v]) => [k, /pw|pass|secret|token/i.test(k) ? "***" : v])),
       }),
       tools: [
         {
@@ -756,6 +777,38 @@ export const appModule: AppModule = {
             navTo(String(p.page) as PageId);
             return jsonResult({ page: store.page });
           },
+        },
+        {
+          def: {
+            name: "ui_action",
+            description:
+              "Dispatch a UI verb through the same handler a button/dropdown click takes " +
+              "(e.g. 'repo:new', 'modal:ok', 'pop:pick' with {id,value,i}). Optional " +
+              "'fields' object is merged into the modal form first.",
+            inputSchema: {
+              type: "object",
+              properties: { verb: { type: "string" }, data: {}, fields: {} },
+              required: ["verb"],
+            },
+          },
+          handler: async (p) => {
+            if (!uiAction) return jsonResult({ ok: false, error: "ui not mounted" });
+            if (p.fields && typeof p.fields === "object") {
+              Object.entries(p.fields as Record<string, unknown>).forEach(([k, v]) => { store.form[k] = String(v); });
+            }
+            uiAction(String(p.verb), (p.data as Record<string, string>) ?? {});
+            // handleVerb is async — let in-flight RPCs settle before reporting.
+            await new Promise((r) => setTimeout(r, 300));
+            return jsonResult({ ok: true, modal: store.modal, formError: store.formError });
+          },
+        },
+        {
+          def: {
+            name: "ui_dom",
+            description: "Return the current shell HTML (what the doc renders).",
+            inputSchema: { type: "object", properties: {} },
+          },
+          handler: () => jsonResult({ html: shellHtml() }),
         },
       ],
     }),

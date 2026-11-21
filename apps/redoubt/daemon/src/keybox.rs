@@ -313,6 +313,14 @@ pub fn load(repo_id: &str) -> anyhow::Result<Keybox> {
     Ok(serde_json::from_str(&text)?)
 }
 
+pub fn remove(repo_id: &str) -> anyhow::Result<()> {
+    let path = keybox_path(repo_id);
+    if path.exists() {
+        fs::remove_file(&path)?;
+    }
+    Ok(())
+}
+
 /// A second copy inside the repository dir so the wrapped key travels with
 /// the backup (restore-on-new-machine story).
 pub fn export_into_repo(repo_id: &str, repo_dir: &str) -> anyhow::Result<()> {

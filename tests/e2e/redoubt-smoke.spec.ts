@@ -95,13 +95,13 @@ describe.skipIf(!appAvailable(APP))("redoubt", () => {
         const deadline = Date.now() + 15_000;
         do {
             s = parseJsonContent(await app.mcpClient.callTool("daemon_status", {}));
-            if (s.connected) break;
+            if (s.connected && s.status?.version) break;
             await sleep(250);
         } while (Date.now() < deadline);
         expect(typeof s.connected).toBe("boolean");
         if (existsSync(daemonBin)) {
             expect(s.connected).toBe(true);
-            expect(s.status.version).toBeTruthy();
+            expect(s.status?.version).toBeTruthy();
         }
     });
 
@@ -198,7 +198,10 @@ describe.skipIf(!appAvailable(APP))("redoubt", () => {
         r = await drpc("browse.ls", { repositoryId: repoId, objectId: sub.objectId });
         expect(r.result.some((e) => e.name === "deep.txt")).toBe(true);
 
-        // selective restore of just the sub dir
+        // selective restore of just the sub dir. Restored files keep their
+        // source mode bits — a prior run's read-only restore fails a plain rm.
+        const { spawnSync: sh } = await import("node:child_process");
+        sh("chmod", ["-R", "u+w", join(testRoot, "sel")]);
         rmSync(join(testRoot, "sel"), { recursive: true, force: true });
         r = await drpc("restore.selective", {
             repositoryId: repoId,
@@ -210,4 +213,81 @@ describe.skipIf(!appAvailable(APP))("redoubt", () => {
         expect(readFileSync(join(testRoot, "sel", "sub", "deep.txt"), "utf8")).toBe("e2e-payload-2");
         expect(existsSync(join(testRoot, "sel", "hello.txt"))).toBe(false);
     }, 180_000);
+
+    // ── Remote pickers: fresh-install UX for rclone-backed repos ──
+    // The repo modal must never render an empty remote dropdown with no way
+    // forward — no remotes → inline create form; existing remotes → picker
+    // with a "+ New remote…" sentinel that expands the same form.
+    it("drives the rclone remote picker through the repo modal", async () => {
+        if (!existsSync(daemonBin)) return;
+        const act = async (verb: string, data?: Record<string, string>, fields?: Record<string, string>) =>
+            parseJsonContent(await app.mcpClient.callTool("ui_action", { verb, data, fields }));
+        const dom = async () =>
+            (parseJsonContent(await app.mcpClient.callTool("ui_dom", {})) as any).html as string;
+
+        // 1) Fresh state: pick rclone → inline remote form renders directly.
+        //    Clear leftovers from earlier runs so assertions are deterministic.
+        let r = await drpc("plan.list");
+        for (const p of r.result as any[]) {
+            if (p.name !== "e2e-plan") await drpc("plan.delete", { id: p.id });
+        }
+        r = await drpc("repo.list");
+        for (const repo of (r.result as any[]).filter((x) => x.name !== "e2e-repo")) {
+            await drpc("repo.delete", { id: repo.id, deleteData: true });
+        }
+        r = await drpc("target.list");
+        for (const t of (r.result as any[]).filter((x) => x.kind === "rclone")) {
+            await drpc("target.remove", { id: t.id });
+        }
+        r = await act("repo:new");
+        expect(r.modal).toBe("new-repo");
+        r = await act("pop:pick", { id: "repo-prov", value: "rclone", i: "1" });
+        let html = await dom();
+        expect(html).toContain("remote-name");
+        expect(html).toContain("remote-type");
+        expect(html).toContain("rp-username");       // Proton Drive is first type
+        expect(html).not.toContain("Local folder");   // folder targets aren't rclone remotes
+        await act("modal:cancel");
+
+        // 2) With a real remote present, the picker lists it + the sentinel.
+        r = await drpc("target.addRemote", { name: "e2e-remote", type: "local", params: {} });
+        expect(r.error ?? null).toBe(null);
+        await act("repo:new");
+        await act("pop:pick", { id: "repo-prov", value: "rclone", i: "1" });
+        html = await dom();
+        expect(html).toContain("e2e-remote");
+        expect(html).not.toContain("remote-name");    // picker, not inline form
+
+        // 3) Sentinel pick expands the inline form.
+        await act("pop:pick", { id: "repo-remote", value: "+ New remote…", i: "1" });
+        html = await dom();
+        expect(html).toContain("remote-name");
+
+        // 4) Pick the existing remote back and create the repo end-to-end.
+        await act("pop:pick", { id: "repo-remote", value: "e2e-remote", i: "0" });
+        r = await act("modal:ok", undefined, {
+            "repo-name": "e2e-rclone-repo", "repo-remote-i": "0",
+            // local remotes resolve remote:path against / — give a path that
+            // normalizes under testRoot.
+            "repo-rpath": `${testRoot.slice(1)}/rclone-repo`,
+            "repo-pw": "e2e-pass", "repo-pw2": "e2e-pass",
+        });
+        // repo.create is async through busy — poll for the modal to close.
+        const deadline = Date.now() + 60_000;
+        let s: any;
+        do {
+            s = parseJsonContent(await app.mcpClient.callTool("get_ui_state", {}));
+            if (!s.busy) break;
+            await sleep(300);
+        } while (Date.now() < deadline);
+        expect(s.modal).toBe(null);
+        expect(s.formError).toBe(null);
+        r = await drpc("repo.list");
+        const repo = (r.result as any[]).find((x) => x.name === "e2e-rclone-repo");
+        expect(repo).toBeTruthy();
+        expect(repo.location.provider).toBe("rclone");
+        expect(repo.location.remote).toBe("e2e-remote");
+        // local-type remotes normalize to absolute paths (cwd footgun fix).
+        expect(repo.location.path.startsWith("/")).toBe(true);
+    }, 90_000);
 });
