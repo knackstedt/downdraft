@@ -64,6 +64,9 @@ export interface Repository {
   mirrors: Mirror[];
   createdAt: number;
   lastPasswordVerifiedAt?: number;
+  /** Daemon-computed at repo.list time: fs path exists / rclone remote
+   *  is configured. Not persisted. */
+  available?: boolean;
 }
 
 export interface Mirror {

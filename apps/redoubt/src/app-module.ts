@@ -650,9 +650,28 @@ export const appModule: AppModule = {
               case "plan:run": {
                 const p = store.plans[store.selectedPlanIdx ?? 0];
                 if (!p) { toast("select a job first", "warn"); break; }
+                if (store.jobs.some((j) => j.state === "running" && j.planId === p.id)) {
+                  toast(`${p.name} is already running`, "info");
+                  break;
+                }
+                // Optimistic job entry — the chip appears on this click
+                // instead of waiting for the daemon's first job.progress
+                // event. refreshAll() replaces it with the real record.
+                store.jobs.unshift({
+                  id: `optimistic-${p.id}`, kind: "backup", planId: p.id,
+                  state: "running", progress: 0, message: "starting…", startedAt: Date.now(),
+                });
+                refresh?.();
                 void client.rpc<{ jobId: string; alreadyRunning?: boolean }>("plan.runNow", { id: p.id })
-                  .then((r) => toast(r?.alreadyRunning ? `${p.name} is already running` : `${p.name} started`, "info"))
-                  .catch((e) => toast(`run: ${e}`, "bad"));
+                  .then((r) => {
+                    if (r?.alreadyRunning) toast(`${p.name} is already running`, "info");
+                    void refreshAll();
+                  })
+                  .catch((e) => {
+                    store.jobs = store.jobs.filter((j) => j.id !== `optimistic-${p.id}`);
+                    toast(`run: ${e}`, "bad");
+                    refresh?.();
+                  });
                 break;
               }
               case "plan:scan": {

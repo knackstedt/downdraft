@@ -148,28 +148,6 @@ pub async fn run_plan(state: &Arc<DaemonState>, plan: &Plan, force: bool) -> any
     let pw = state.repo_password_any(&repo.id)?;
     let engine = state.engine()?;
 
-    // Storage pre-flight: estimate the delta and compare to free space.
-    let sources: Vec<String> = plan.sources.iter().map(|s| s.path.clone()).collect();
-    let last_bytes = engine
-        .snapshot_list(&repo, &pw)
-        .await
-        .ok()
-        .and_then(|snaps| {
-            snaps
-                .iter()
-                .filter(|s| plan.sources.iter().any(|src| s.source == src.path))
-                .map(|s| s.size_bytes)
-                .max()
-        });
-    let estimate = crate::storage::estimate_delta(&sources, last_bytes);
-    let check = crate::storage::check(&repo.location, estimate, force).await;
-    if check.warn {
-        state.emit("storage.warning", crate::storage::warning_event(&repo.location, &check));
-    }
-    if !check.ok {
-        bail!("{}", check.reason);
-    }
-
     let plan2 = plan.clone();
     let st = Arc::clone(state);
     let job_id = jobs::spawn(state, "backup", Some(plan.id.clone()), move |st2, jid| {
@@ -179,6 +157,32 @@ pub async fn run_plan(state: &Arc<DaemonState>, plan: &Plan, force: bool) -> any
         let pw = pw.clone();
         let st3 = Arc::clone(&st);
         async move {
+            // Storage pre-flight: estimate the delta and compare to free
+            // space. Inside the job, not the RPC handler — snapshot_list on
+            // an rclone repo spins up `rclone serve webdav` (seconds), and a
+            // pre-spawn wait left Run now looking dead.
+            jobs::report(&st2, &jid, 0.0, "checking free space…");
+            let sources: Vec<String> = plan.sources.iter().map(|s| s.path.clone()).collect();
+            let last_bytes = engine
+                .snapshot_list(&repo, &pw)
+                .await
+                .ok()
+                .and_then(|snaps| {
+                    snaps
+                        .iter()
+                        .filter(|s| plan.sources.iter().any(|src| s.source == src.path))
+                        .map(|s| s.size_bytes)
+                        .max()
+                });
+            let estimate = crate::storage::estimate_delta(&sources, last_bytes);
+            let check = crate::storage::check(&repo.location, estimate, force).await;
+            if check.warn {
+                st2.emit("storage.warning", crate::storage::warning_event(&repo.location, &check));
+            }
+            if !check.ok {
+                bail!("{}", check.reason);
+            }
+
             let cfg_excludes = {
                 let cfg = st2.config.lock().unwrap();
                 cfg.exclusion_profiles.clone()
@@ -673,7 +677,27 @@ async fn dispatch(state: &Arc<DaemonState>, method: &str, params: &Value) -> any
 
         "repo.list" => {
             let cfg = state.config.lock().unwrap();
-            Ok(serde_json::to_value(&cfg.repositories)?)
+            // Cheap availability per repo — the UI shows it as a per-job
+            // "target" indicator. filesystem = path exists (a pulled USB
+            // drive disappears); rclone = the remote stanza is configured
+            // (a network probe per refresh would stall the list).
+            let conf = std::fs::read_to_string(crate::rclone::config_path()).unwrap_or_default();
+            let list: Vec<Value> = cfg
+                .repositories
+                .iter()
+                .map(|r| {
+                    let mut v = serde_json::to_value(r).unwrap_or_else(|_| json!({}));
+                    v["available"] = json!(match &r.location {
+                        RepoLocation::Filesystem { path } => PathBuf::from(path).exists(),
+                        RepoLocation::Rclone { remote, .. } => {
+                            let stanza = format!("[{remote}]");
+                            conf.lines().any(|l| l.trim() == stanza)
+                        }
+                    });
+                    v
+                })
+                .collect();
+            Ok(json!(list))
         }
         "repo.create" => repo_create(state, params).await,
         "repo.delete" => repo_delete(state, params).await,

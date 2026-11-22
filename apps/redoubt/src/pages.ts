@@ -78,6 +78,12 @@ export const APP_CSS = `
   .rd-jobchip-txt { font-size:11px; color:var(--dd-accent); max-width:260px;
     overflow:hidden; white-space:nowrap; }
   .rd-jobchip-bar { width:90px; }
+  /* Plans table: running state + target availability. */
+  .rd-runstate { display:inline-flex; align-items:center; gap:6px;
+    color:var(--dd-accent); font-size:11px; }
+  .rd-tgt { font-size:11px; padding:1px 8px; border-radius:8px; }
+  .rd-tgt.ok { color:#7fc8a9; background:#16301f; }
+  .rd-tgt.bad { color:#f0a8a0; background:#3a1d1d; }
   .rd-card-big { font-size:22px; font-family:var(--rd-mono); color:var(--dd-text); }
   .rd-statcard { min-width:150px; flex:0 1 auto; }
   /* Masked password field + reveal toggle. */
@@ -390,15 +396,27 @@ function overviewPage(): string {
 }
 
 function plansPage(): string {
-  const rows = store.plans.map((p) => [
-    p.name,
-    p.sources.map((s) => s.path).join(", "),
-    store.repositories.find((r) => r.id === p.repositoryId)?.name ?? "?",
-    schedText(p),
-    p.enabled ? "on" : "off",
-  ]);
+  const rows = store.plans.map((p) => {
+    const repo = store.repositories.find((r) => r.id === p.repositoryId);
+    const running = store.jobs.find((j) => j.planId === p.id && j.state === "running");
+    const stateCell = running
+      ? { html: `<span class="rd-runstate">${kit.spinner({ size: 11 })} ${Math.round(running.progress * 100)}%</span>` }
+      : p.enabled ? "on" : "off";
+    const tgt = repo === undefined
+      ? "—"
+      : { html: `<span class="rd-tgt ${repo.available === false ? "bad" : "ok"}">${repo.available === false ? "missing" : "ready"}</span>` };
+    return [
+      p.name,
+      p.sources.map((s) => s.path).join(", "),
+      repo?.name ?? "?",
+      schedText(p),
+      p.lastRunAt ? fmtWhen(p.lastRunAt) : "never",
+      tgt,
+      stateCell,
+    ];
+  });
   return `${store.plans.length
-      ? kit.dataTable({ id: "plans-table", cols: ["Name", "Sources", "Repository", "Schedule", "State"], rows, selected: store.selectedPlanIdx })
+      ? kit.dataTable({ id: "plans-table", cols: ["Name", "Sources", "Repository", "Schedule", "Last run", "Target", "State"], rows, selected: store.selectedPlanIdx })
       : `<div class="rd-empty">No backup jobs yet — a job snapshots a folder into a repository on a schedule.</div>`}
     ${kit.spacer(8)}
     <div class="dd-row" style="gap:8px">

@@ -224,12 +224,14 @@ export function scrollView(o: { id: string; html: string; height?: number }): st
     ` style="height:${o.height ?? 140}px">${o.html}</div>`;
 }
 
-export interface TableOpts { id?: string; cols: string[]; rows: string[][]; selected?: number }
+export interface TableOpts { id?: string; cols: string[]; rows: (string | { html: string })[][]; selected?: number }
 export function dataTable(o: TableOpts): string {
+  const cell = (c: string | { html: string }) =>
+    typeof c === "string" ? `<td>${esc(c)}</td>` : `<td>${c.html}</td>`;
   const head = `<tr>${o.cols.map((c) => `<th>${esc(c)}</th>`).join("")}</tr>`;
   const body = o.rows.map((r, i) =>
     `<tr${o.id ? ` data-action="kit:select" data-id="${esc(o.id)}" data-i="${i}" data-count="${o.rows.length}"` : ""}${on(o.selected === i)}>` +
-    `${r.map((c) => `<td>${esc(c)}</td>`).join("")}</tr>`).join("");
+    `${r.map(cell).join("")}</tr>`).join("");
   return `<table class="dd-table"${o.id ? ` id="${esc(o.id)}" data-kit="table"` : ""}>${head}${body}</table>`;
 }
 
