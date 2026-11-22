@@ -107,22 +107,52 @@ export const APP_CSS = `
     padding:16px 20px; }
 
   /* ── page chrome ── */
-  .rd-h { font-size:11px; letter-spacing:1.6px; text-transform:uppercase;
-    color:var(--dd-dim); margin-bottom:12px; font-weight:normal; }
+  .rd-h { font-size:13px; font-weight:600; color:var(--dd-text);
+    margin-bottom:12px; letter-spacing:0; }
   .rd-cards { display:flex; flex-wrap:wrap; gap:14px; align-items:flex-start; }
   .rd-card { background:var(--dd-panel); border:1px solid var(--dd-line);
     border-radius:12px; padding:16px; min-width:240px; flex:1;
     display:flex; flex-direction:column; gap:6px; }
   .rd-card[data-alert="warn"] { border-color:#5a4420; }
-  .rd-card-t { font-size:11px; letter-spacing:1.6px; text-transform:uppercase;
-    color:var(--dd-dim); font-weight:normal; }
+  .rd-card-t { font-size:13px; color:var(--dd-text); font-weight:600;
+    letter-spacing:0; text-transform:none; }
   .rd-card-m { font-size:11px; color:var(--dd-dim); font-family:var(--rd-mono); }
   .rd-empty { padding:12px 0; color:var(--dd-faint); font-size:13px; }
   .rd-warn { color:var(--dd-warn); }
   .rd-err { color:var(--dd-bad); }
+  .rd-ok { color:var(--dd-good); }
 
-  /* ── kit table: anableps density + mono numerics ── */
-  .dd-table th { font-size:10px; letter-spacing:1.2px; text-transform:uppercase;
+  /* Settings — a row of stacked cards, not a bare kv dump. */
+  .rd-setwrap { display:flex; flex-wrap:wrap; gap:14px;
+    align-items:flex-start; max-width:1100px; }
+  .rd-setcard { flex:1 1 300px; gap:8px; }
+  .rd-setrow { display:flex; justify-content:space-between; gap:14px;
+    font-size:12px; }
+  .rd-setrow span { color:var(--dd-dim); }
+  .rd-setrow b { font-weight:normal; color:var(--dd-text);
+    font-family:var(--rd-mono); text-align:right;
+    overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+
+  /* Protection strip — the one bright element on Overview. A single
+     statement card: state word on the left, metrics separated by quiet
+     dividers on the right. */
+  .rd-protect { display:flex; align-items:center; gap:0;
+    background:var(--dd-panel); border:1px solid var(--dd-line);
+    border-radius:12px; padding:18px 20px; }
+  .rd-protect-state { font-size:20px; font-weight:600; padding-right:20px; }
+  .rd-protect-state.ok { color:var(--dd-good); }
+  .rd-protect-state.warn { color:var(--dd-warn); }
+  .rd-protect-state.idle { color:var(--dd-text); }
+  .rd-protect-sub { font-size:11px; color:var(--dd-dim); margin-top:3px; }
+  .rd-pm { padding:0 20px; border-left:1px solid var(--dd-line); }
+  .rd-pm:first-of-type { border-left:none; }
+  .rd-pm-v { font-size:15px; font-family:var(--rd-mono); color:var(--dd-text); }
+  .rd-pm-v.ok { color:var(--dd-good); }
+  .rd-pm-v.bad { color:var(--dd-bad); }
+  .rd-pm-l { font-size:11px; color:var(--dd-faint); margin-top:3px; }
+
+  /* ── kit table: quiet headers, readable body ── */
+  .dd-table th { font-size:11px; letter-spacing:0; text-transform:none;
     color:var(--dd-faint); font-family:var(--rd-mono); font-weight:normal;
     border-bottom:1px solid var(--dd-line); }
   .dd-table td { font-size:12px; border-bottom:1px solid rgba(40,40,40,0.5); }
@@ -142,10 +172,13 @@ export const APP_CSS = `
   .dd-list .dd-li { color:var(--dd-text); }
   .dd-list .dd-li[data-on="true"] { background:var(--dd-accent-bg); color:var(--dd-accent); }
 
-  /* Section labels — same tracked-mono treatment as card titles; the kit
-     default is 1px-tracked lowercase which reads as accidental spacing. */
-  .dd-section { font-size:10px; letter-spacing:1.6px; text-transform:uppercase;
-    color:var(--dd-faint); font-family:var(--rd-mono); font-weight:normal; }
+  /* Section labels — sentence-case headings, not tracked caps. */
+  .dd-section { font-size:13px; letter-spacing:0; text-transform:none;
+    color:var(--dd-text); font-family:"UbuntuSans",sans-serif; font-weight:600;
+    margin-bottom:8px; }
+  /* Heading row with right-aligned actions (Targets, Plans). */
+  .rd-sectrow { display:flex; align-items:center; gap:8px; margin-bottom:10px; }
+  .rd-sectrow .dd-section { margin-bottom:0; }
 
   /* Dropdown popover layer. The pinned Blitz rev paints strictly in DOM
      order — position:absolute does NOT stack above later siblings, so an
@@ -160,6 +193,13 @@ export const APP_CSS = `
   .rd-popi { padding:6px 10px; font-size:12px; border-radius:5px; color:var(--dd-text); }
   .rd-popi:hover { background:var(--dd-panel2); }
   .rd-popi[data-on="true"] { color:var(--dd-accent); background:rgba(90,219,200,0.10); }
+
+  /* Modal forms — wider dialog, breathing room between fields, quieter
+     labels. */
+  .dd-modal .dd-dlg { width:460px; margin-left:-230px; }
+  .dd-dlg .dd-field { margin-bottom:13px; gap:5px; }
+  .dd-dlg .dd-lbl { color:var(--dd-dim); font-size:12px; }
+  .dd-dlg .dd-dtitle { font-size:14px; font-weight:600; margin-bottom:14px; }
 `;
 
 function esc(s: string): string {
@@ -316,21 +356,33 @@ function overviewPage(): string {
     .sort((a, b) => (b.endedAt ?? b.startedAt) - (a.endedAt ?? a.startedAt))
     .slice(0, 6);
 
-  // ── stat strip ──
+  // ── protection strip: the state word + its supporting metrics ──
   const lastBackup = Math.max(0, ...store.plans.map((p) => p.lastRunAt ?? 0)) || null;
   const nextRun = store.plans.map(nextRunAt).filter((t): t is number => t !== null).sort()[0] ?? null;
   const lastFailed = recent.find((j) => j.state === "failed" || j.state === "cancelled");
-  const stats = `<div class="rd-cards">
-    <div class="rd-card rd-statcard"><div class="rd-card-t">Last backup</div>
-      <div class="rd-card-big">${lastBackup ? fmtWhen(lastBackup) : "never"}</div></div>
-    <div class="rd-card rd-statcard"><div class="rd-card-t">Next scheduled</div>
-      <div class="rd-card-big">${fmtUntil(nextRun)}</div></div>
-    <div class="rd-card rd-statcard"><div class="rd-card-t">Backup jobs</div>
-      <div class="rd-card-big">${store.plans.length}</div>
-      <div class="rd-card-m">${store.plans.filter((p) => p.enabled).length} enabled</div></div>
-    <div class="rd-card rd-statcard"><div class="rd-card-t">Repositories</div>
-      <div class="rd-card-big">${store.repositories.length}</div>
-      <div class="rd-card-m">${store.targets.length} remote${store.targets.length === 1 ? "" : "s"}</div></div>
+  const enabled = store.plans.filter((p) => p.enabled).length;
+  const reposOk = store.repositories.filter((r) => r.available !== false).length;
+  const anyRun = running.length > 0;
+  const state = !store.plans.length ? { w: "Nothing to protect", c: "idle",
+      s: "Create a backup job to start taking snapshots." }
+    : anyRun ? { w: "Backing up", c: "ok",
+      s: `${running.length} job${running.length === 1 ? "" : "s"} in progress.` }
+    : lastFailed ? { w: "Attention needed", c: "warn",
+      s: `Last ${lastFailed.kind} ${lastFailed.state} — ${lastFailed.error || lastFailed.message || "see Backup Jobs."}` }
+    : lastBackup ? { w: "Protected", c: "ok",
+      s: `${enabled} job${enabled === 1 ? "" : "s"} watching ${store.plans.reduce((a, p) => a + p.sources.length, 0)} folder${store.plans.reduce((a, p) => a + p.sources.length, 0) === 1 ? "" : "s"}.` }
+    : { w: "Never backed up", c: "warn",
+      s: `${enabled} job${enabled === 1 ? "" : "s"} configured but no snapshots yet — run one now.` };
+  const stats = `<div class="rd-protect">
+    <div><div class="rd-protect-state ${state.c}">${state.w}</div>
+      <div class="rd-protect-sub">${esc(state.s)}</div></div>
+    <div class="rd-spacer"></div>
+    <div class="rd-pm"><div class="rd-pm-v">${lastBackup ? fmtWhen(lastBackup) : "never"}</div>
+      <div class="rd-pm-l">last snapshot</div></div>
+    <div class="rd-pm"><div class="rd-pm-v">${fmtUntil(nextRun)}</div>
+      <div class="rd-pm-l">next run</div></div>
+    <div class="rd-pm"><div class="rd-pm-v ${reposOk < store.repositories.length ? "bad" : "ok"}">${reposOk}/${store.repositories.length}</div>
+      <div class="rd-pm-l">targets ready</div></div>
   </div>`;
 
   const banners = [
@@ -378,20 +430,21 @@ function overviewPage(): string {
 
   return `${banners ? `<div class="rd-cards">${banners}</div>${kit.spacer(10)}` : ""}
     ${stats}
-    ${kit.spacer(14)}
+    ${kit.spacer(18)}
     ${kit.sectionLabel("Running now")}
     ${active}
-    ${kit.spacer(14)}
-    ${kit.sectionLabel("Backup jobs")}
+    ${kit.spacer(18)}
+    <div class="rd-sectrow">${kit.sectionLabel("Backup jobs")}
+      <div class="rd-spacer"></div>
+      <div class="dd-row" style="gap:8px">
+        ${kit.button({ id: "btn-new-repo-ov", label: "New Repository…", action: "repo:new" })}
+        ${kit.button({ id: "btn-new-plan", label: "New Backup Job…", kind: "accent", action: "plan:new" })}
+      </div>
+    </div>
     ${planRows.length
       ? kit.dataTable({ cols: ["Job", "Schedule", "Last run", "Next", "Repository", "Status"], rows: planRows })
       : `<div class="rd-empty">No backup jobs yet — create one to start protecting your files.</div>`}
-    ${kit.spacer(8)}
-    <div class="dd-row" style="gap:8px">
-      ${kit.button({ id: "btn-new-plan", label: "New Backup Job…", kind: "accent", action: "plan:new" })}
-      ${kit.button({ id: "btn-new-repo-ov", label: "New Repository…", action: "repo:new" })}
-    </div>
-    ${recentRows.length ? `${kit.spacer(14)}${kit.sectionLabel("Recent activity")}
+    ${recentRows.length ? `${kit.spacer(18)}${kit.sectionLabel("Recent activity")}
       ${kit.dataTable({ cols: ["Job kind", "Job", "Finished", "Result"], rows: recentRows })}` : ""}`;
 }
 
@@ -415,16 +468,19 @@ function plansPage(): string {
       stateCell,
     ];
   });
-  return `${store.plans.length
+  return `<div class="rd-sectrow">
+      ${kit.sectionLabel(store.plans.length ? `${store.plans.length} job${store.plans.length === 1 ? "" : "s"}` : "Backup jobs")}
+      <div class="rd-spacer"></div>
+      <div class="dd-row" style="gap:8px">
+        ${kit.button({ id: "btn-edit-plan", label: "Edit…", action: "plan:edit", disabled: !store.plans.length })}
+        ${kit.button({ id: "btn-run-plan", label: "Run now", action: "plan:run", disabled: !store.plans.length })}
+        ${kit.button({ id: "btn-del-plan", label: "Delete…", kind: "danger", action: "plan:delete", disabled: !store.plans.length })}
+        ${kit.button({ id: "btn-new-plan", label: "New Job…", kind: "accent", action: "plan:new" })}
+      </div>
+    </div>
+    ${store.plans.length
       ? kit.dataTable({ id: "plans-table", cols: ["Name", "Sources", "Repository", "Schedule", "Last run", "Target", "State"], rows, selected: store.selectedPlanIdx })
-      : `<div class="rd-empty">No backup jobs yet — a job snapshots a folder into a repository on a schedule.</div>`}
-    ${kit.spacer(8)}
-    <div class="dd-row" style="gap:8px">
-      ${kit.button({ id: "btn-new-plan", label: "New Job…", kind: "accent", action: "plan:new" })}
-      ${kit.button({ id: "btn-edit-plan", label: "Edit…", action: "plan:edit", disabled: !store.plans.length })}
-      ${kit.button({ id: "btn-run-plan", label: "Run now", action: "plan:run", disabled: !store.plans.length })}
-      ${kit.button({ id: "btn-del-plan", label: "Delete…", kind: "danger", action: "plan:delete", disabled: !store.plans.length })}
-    </div>`;
+      : `<div class="rd-empty">No backup jobs yet — a job snapshots a folder into a repository on a schedule.</div>`}`;
 }
 
 function targetsPage(): string {
@@ -437,27 +493,29 @@ function targetsPage(): string {
     const space = a === "error" ? "error" : a && a.free !== undefined ? `${fmtBytes(a.free)} free of ${fmtBytes(a.total)}` : "—";
     return [t.name, t.kind, t.ref, space];
   });
-  return `${kit.sectionLabel("Repositories (backup destinations)")}
+  const addRepo = store.repositories.length
+    ? `<div class="dd-row" style="gap:8px">
+        ${kit.button({ id: "btn-recovery", label: "Recovery Key…", action: "repo:recovery" })}
+        ${kit.button({ id: "btn-new-repo", label: "New Repository…", kind: "accent", action: "repo:new" })}
+      </div>`
+    : kit.button({ id: "btn-new-repo", label: "New Repository…", kind: "accent", action: "repo:new" });
+  const tgtBtns = `<div class="dd-row" style="gap:8px">
+    ${kit.button({ id: "btn-import-conf", label: "Import rclone.conf", action: "target:import" })}
+    ${kit.button({ id: "btn-test-target", label: "Test", action: "target:test", disabled: !store.targets.length })}
+    ${kit.button({ id: "btn-about", label: "Check free space", action: "target:about", disabled: !store.targets.length })}
+    ${kit.button({ id: "btn-new-target", label: "Add Remote…", kind: "accent", action: "target:new" })}
+  </div>`;
+  return `<div class="rd-sectrow">${kit.sectionLabel("Repositories")}
+      <div class="rd-spacer"></div>${addRepo}</div>
     ${repoRows.length
       ? kit.dataTable({ id: "repos-table", cols: ["Name", "Location"], rows: repoRows })
-      : `<div class="rd-empty">No repositories yet.</div>`}
-    ${kit.spacer(6)}
-    <div class="dd-row" style="gap:8px">
-      ${kit.button({ id: "btn-new-repo", label: "New Repository…", kind: "accent", action: "repo:new" })}
-      ${kit.button({ id: "btn-recovery", label: "Recovery Key…", action: "repo:recovery", disabled: !store.repositories.length })}
-    </div>
-    ${kit.spacer(10)}
-    ${kit.sectionLabel("Rclone remotes / folders")}
+      : `<div class="rd-empty">No repositories yet — a repository is where encrypted snapshots live.</div>`}
+    ${kit.spacer(18)}
+    <div class="rd-sectrow">${kit.sectionLabel("Remotes & folders")}
+      <div class="rd-spacer"></div>${tgtBtns}</div>
     ${tgtRows.length
       ? kit.dataTable({ id: "targets-table", cols: ["Name", "Kind", "Remote / Path", "Space"], rows: tgtRows })
-      : `<div class="rd-empty">No rclone remotes or folders configured.</div>`}
-    ${kit.spacer(8)}
-    <div class="dd-row" style="gap:8px">
-      ${kit.button({ id: "btn-new-target", label: "Add Remote…", kind: "accent", action: "target:new" })}
-      ${kit.button({ id: "btn-import-conf", label: "Import rclone.conf", action: "target:import" })}
-      ${kit.button({ id: "btn-test-target", label: "Test", action: "target:test", disabled: !store.targets.length })}
-      ${kit.button({ id: "btn-about", label: "Check free space", action: "target:about", disabled: !store.targets.length })}
-    </div>`;
+      : `<div class="rd-empty">No remotes or folders configured — repositories and syncs point at these.</div>`}`;
 }
 
 function snapshotsPage(): string {
@@ -477,21 +535,18 @@ function snapshotsPage(): string {
     ? `<div class="rd-empty">${kit.spinner({})} loading…</div>`
     : store.snapshots.length
       ? kit.dataTable({ id: "snap-table", cols: ["When", "Source", "Size", "Files", "ID"], rows })
-      : `<div class="rd-empty">${store.snapshotsPlanId ? "No snapshots for this plan." : "Select a plan to see its snapshots."}</div>`;
+      : `<div class="rd-empty">${store.snapshotsPlanId ? "No snapshots for this job yet." : "Select a backup job to see its snapshots."}</div>`;
   return `<div class="dd-row" style="gap:8px;align-items:center">
-      ${kit.label("Job:")}
       ${rdDropdown({ id: "snap-plan", options: planOpts, selected: store.snapshotsPlanId ? selIdx : undefined, placeholder: "Select backup job…" })}
       ${kit.button({ id: "btn-snap-refresh", label: "Refresh", action: "snap:refresh", disabled: !store.snapshotsPlanId })}
-    </div>
-    ${kit.spacer(8)}
-    ${list}
-    ${kit.spacer(8)}
-    <div class="dd-row" style="gap:8px">
+      <div class="rd-spacer"></div>
       ${kit.button({ id: "btn-snap-restore", label: "Restore Selected…", action: "snap:restore", disabled: !store.snapshots.length })}
       ${kit.button({ id: "btn-snap-browse", label: "Browse…", action: "snap:browse", disabled: !store.snapshots.length })}
       ${kit.button({ id: "btn-snap-mount", label: "Mount All", action: "snap:mount", disabled: !store.snapshotsPlanId })}
       ${kit.button({ id: "btn-snap-catalog", label: "Index Contents", action: "snap:catalog", disabled: !store.snapshots.length })}
-    </div>`;
+    </div>
+    ${kit.spacer(10)}
+    ${list}`;
 }
 
 // ── Filelight-style sunburst ──
@@ -561,31 +616,61 @@ function syncPage(): string {
   const rows = store.syncs.map((s) => [s.name, s.localPath, s.remote,
     s.direction === "twoway" ? "two-way" : (s.remoteIsSource ? "pull ←" : "push →"),
     s.enabled ? "on" : "off"]);
-  return `${store.syncs.length
+  return `<div class="rd-sectrow">
+      ${kit.sectionLabel(store.syncs.length ? `${store.syncs.length} sync${store.syncs.length === 1 ? "" : "s"}` : "Syncs")}
+      <div class="rd-spacer"></div>
+      <div class="dd-row" style="gap:8px">
+        ${kit.button({ id: "btn-run-sync", label: "Run Selected", action: "sync:run", disabled: !store.syncs.length })}
+        ${kit.button({ id: "btn-del-sync", label: "Delete Selected", action: "sync:delete", disabled: !store.syncs.length })}
+        ${kit.button({ id: "btn-new-sync", label: "New Sync…", kind: "accent", action: "sync:new" })}
+      </div>
+    </div>
+    ${store.syncs.length
       ? kit.dataTable({ id: "sync-table", cols: ["Name", "Local", "Remote", "Mode", "State"], rows })
-      : `<div class="rd-empty">No sync jobs configured — a sync keeps a folder and a remote in step rather than taking snapshots.</div>`}
-    ${kit.spacer(8)}
-    <div class="dd-row" style="gap:8px">
-      ${kit.button({ id: "btn-new-sync", label: "New Sync…", kind: "accent", action: "sync:new" })}
-      ${kit.button({ id: "btn-run-sync", label: "Run Selected", action: "sync:run", disabled: !store.syncs.length })}
-      ${kit.button({ id: "btn-del-sync", label: "Delete Selected", action: "sync:delete", disabled: !store.syncs.length })}
-    </div>`;
+      : `<div class="rd-empty">No syncs configured — a sync keeps a folder and a remote in step rather than taking snapshots.</div>`}`;
+}
+
+function fmtUptime(sec: number | null | undefined): string {
+  if (!sec && sec !== 0) return "—";
+  const d = Math.floor(sec / 86400), h = Math.floor((sec % 86400) / 3600),
+    m = Math.floor((sec % 3600) / 60);
+  return d ? `${d}d ${h}h` : h ? `${h}h ${m}m` : `${m}m ${Math.floor(sec % 60)}s`;
+}
+
+function pathTail(p: string | null | undefined, keep = 34): string {
+  if (!p) return "not found";
+  return p.length <= keep ? p : `…${p.slice(-keep)}`;
 }
 
 function settingsPage(): string {
   const s = store.status;
-  return `${kit.kvTable([
-      ["Daemon", store.daemonConnected ? `connected (pid ${s?.pid ?? "?"})` : "offline"],
-      ["Daemon version", s?.version ?? "—"],
-      ["Socket", s?.socketPath ?? "—"],
-      ["kopia binary", s?.kopiaBin ?? "not found"],
-      ["rclone binary", s?.rcloneBin ?? "not found"],
-      ["Repositories", String(s?.counts.repositories ?? 0)],
-      ["Backup jobs", String(s?.counts.plans ?? 0)],
-      ["Targets", String(s?.counts.targets ?? 0)],
-    ])}
-    ${kit.spacer(8)}
-    ${kit.button({ id: "btn-reconnect", label: "Reconnect daemon", action: "daemon:reconnect" })}`;
+  const c = s?.counts;
+  return `<div class="rd-setwrap">
+    <div class="rd-card rd-setcard">
+      <div class="rd-card-t">Daemon</div>
+      <div class="rd-setrow"><span>status</span>
+        <b class="${store.daemonConnected ? "rd-ok" : "rd-err"}">${store.daemonConnected ? `running · pid ${s?.pid ?? "?"}` : "offline"}</b></div>
+      <div class="rd-setrow"><span>version</span><b>${s?.version ?? "—"}</b></div>
+      <div class="rd-setrow"><span>uptime</span><b>${fmtUptime(s?.uptimeSec)}</b></div>
+      <div class="rd-setrow"><span>socket</span><b>${esc(pathTail(s?.socketPath))}</b></div>
+      <div class="rd-setrow"><span>keyring</span><b>${s?.keyring ? "available" : "unavailable — passwords won't persist"}</b></div>
+      <div>${kit.button({ id: "btn-reconnect", label: "Reconnect daemon", action: "daemon:reconnect" })}</div>
+    </div>
+    <div class="rd-card rd-setcard">
+      <div class="rd-card-t">Binaries</div>
+      <div class="rd-setrow"><span>kopia</span><b>${esc(pathTail(s?.kopiaBin))}</b></div>
+      <div class="rd-setrow"><span>rclone</span><b>${esc(pathTail(s?.rcloneBin))}</b></div>
+      <div class="rd-card-m">Snapshots run through kopia; remotes through rclone. Bundled copies live under ~/.local/share/redoubt/bin — drop newer builds there to upgrade.</div>
+    </div>
+    <div class="rd-card rd-setcard">
+      <div class="rd-card-t">Data</div>
+      <div class="rd-setrow"><span>backup jobs</span><b>${c?.plans ?? 0}</b></div>
+      <div class="rd-setrow"><span>repositories</span><b>${c?.repositories ?? 0}</b></div>
+      <div class="rd-setrow"><span>targets</span><b>${c?.targets ?? 0}</b></div>
+      <div class="rd-setrow"><span>syncs</span><b>${c?.syncs ?? 0}</b></div>
+      <div class="rd-card-m">Config: ~/.config/redoubt · Data: ~/.local/share/redoubt</div>
+    </div>
+  </div>`;
 }
 
 export function pageInnerHtml(page: PageId): string {

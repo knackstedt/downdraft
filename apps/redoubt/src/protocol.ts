@@ -33,6 +33,7 @@ export interface DaemonStatus {
   pid: number;
   socketPath: string;
   uptimeSec: number;
+  keyring: boolean;
   kopiaBin: string | null;
   rcloneBin: string | null;
   counts: { plans: number; repositories: number; targets: number; syncs: number };
