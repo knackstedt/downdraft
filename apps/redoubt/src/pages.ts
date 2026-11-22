@@ -14,19 +14,29 @@ import { PAGES, remoteTypeOptions, store, type PageId, type SunNode } from "./st
 // without per-widget overrides.
 export const APP_CSS = `
   :root {
-    --dd-bg: #0b0e14;      --dd-panel: #10151e;   --dd-panel2: #161d28;
-    --dd-sink: #090c11;    --dd-line: #1d2632;    --dd-line2: #2a3646;
-    --dd-text: #e8edf4;    --dd-dim: #93a0b4;     --dd-faint: #5d6b80;
-    --dd-accent: #5adbc8;  --dd-accent-bg: #14333a;
+    --dd-bg: #111111;      --dd-panel: #191919;   --dd-panel2: #212121;
+    --dd-sink: #0b0b0b;    --dd-line: #282828;    --dd-line2: #3a3a3a;
+    --dd-text: #e8e8e6;    --dd-dim: #9b9b97;     --dd-faint: #63635f;
+    --dd-accent: #5adbc8;  --dd-accent-bg: #16312b;
     --dd-good: #7ddf9e;    --dd-warn: #f0b45c;    --dd-bad: #f2708a;
     --dd-blue: #7aa8f0;    --rd-mono: "UbuntuMono", "Hack", monospace;
   }
   body { font-family: "UbuntuSans", sans-serif; font-size: 13px;
-    background: var(--dd-bg); color: var(--dd-text); }
+    background: var(--dd-bg); color: var(--dd-text);
+    display:flex; flex-direction:column; height:100vh; }
 
   /* ── shell: rail + main ── */
-  .rd-shell { display:flex; width:100%; height:100vh; background:var(--dd-bg); }
-  .rd-side { width:200px; min-width:200px; background:#0d1119;
+  /* The in-window menubar sits inside the doc above #rd-root, so the shell
+     is sized by a flex chain off body (100vh), not by its own vh — a bare
+     100vh shell overflows by the menubar's height: the bottom row clips
+     and the root viewport becomes scrollable. min-height:0 links let
+     .rd-content scroll internally instead of pushing document overflow
+     to the viewport scroller (which scrolls the WHOLE window — sidebar
+     and topbar included). */
+  #rd-root { flex:1; min-height:0; display:flex; flex-direction:column; }
+  .rd-shell { flex:1; min-height:0; display:flex; width:100%;
+    overflow:hidden; background:var(--dd-bg); }
+  .rd-side { width:200px; min-width:200px; background:#151515;
     border-right:1px solid var(--dd-line); display:flex; flex-direction:column; }
   .rd-brand { padding:20px 18px 14px; border-bottom:1px solid var(--dd-line); }
   .rd-brand-name { font-size:15px; font-weight:bold; letter-spacing:0.4px; }
@@ -45,13 +55,21 @@ export const APP_CSS = `
   .rd-stat b { color:var(--dd-text); font-weight:normal; }
   .rd-stat[data-s="ok"] b { color:var(--dd-good); }
   .rd-stat[data-s="bad"] b { color:var(--dd-bad); }
-  .rd-main { flex:1; display:flex; flex-direction:column; min-width:0; }
+  .rd-main { flex:1; display:flex; flex-direction:column; min-width:0; min-height:0; }
   .rd-topbar { display:flex; align-items:center; gap:12px; padding:12px 20px;
     border-bottom:1px solid var(--dd-line); background:var(--dd-panel); min-height:52px; }
   .rd-title { font-size:15px; font-weight:bold; }
   .rd-spacer { flex:1; }
   .rd-topstat { font-family:var(--rd-mono); font-size:12px; color:var(--dd-dim); }
-  .rd-content { flex:1; overflow-y:auto; padding:16px 20px; scrollbar-width:none; }
+  /* min-height:0 lets the content scroll inside the flex column instead of
+     growing .rd-main past the viewport — without it the document overflow
+     propagates to the viewport scroller and the WHOLE window (sidebar +
+     topbar) scrolls. The kit's .dd-scroll box styling is stripped — the
+     content region is part of the shell, not a sunken card. */
+  .rd-content { flex:1; min-height:0; overflow-y:auto; padding:16px 20px;
+    scrollbar-width:none; }
+  .rd-content.dd-scroll { border:none; border-radius:0; background:transparent;
+    padding:16px 20px; }
 
   /* ── page chrome ── */
   .rd-h { font-size:11px; letter-spacing:1.6px; text-transform:uppercase;
@@ -64,7 +82,7 @@ export const APP_CSS = `
   .rd-card-t { font-size:11px; letter-spacing:1.6px; text-transform:uppercase;
     color:var(--dd-dim); font-weight:normal; }
   .rd-card-m { font-size:11px; color:var(--dd-dim); font-family:var(--rd-mono); }
-  .rd-empty { padding:40px 20px; text-align:center; color:var(--dd-faint); font-size:13px; }
+  .rd-empty { padding:12px 0; color:var(--dd-faint); font-size:13px; }
   .rd-warn { color:var(--dd-warn); }
   .rd-err { color:var(--dd-bad); }
 
@@ -72,7 +90,7 @@ export const APP_CSS = `
   .dd-table th { font-size:10px; letter-spacing:1.2px; text-transform:uppercase;
     color:var(--dd-faint); font-family:var(--rd-mono); font-weight:normal;
     border-bottom:1px solid var(--dd-line); }
-  .dd-table td { font-size:12px; border-bottom:1px solid rgba(29,38,50,0.5); }
+  .dd-table td { font-size:12px; border-bottom:1px solid rgba(40,40,40,0.5); }
   .dd-table tr:hover td { background:var(--dd-panel2); }
   .dd-table tr[data-on="true"] td { background:var(--dd-accent-bg); color:var(--dd-accent); }
   .dd-table td:last-child, .dd-table th:last-child { font-family:var(--rd-mono); }
@@ -81,6 +99,13 @@ export const APP_CSS = `
   .dd-input, .dd-ddbtn { background:var(--dd-sink); border:1px solid var(--dd-line);
     border-radius:7px; }
   .dd-input:focus { border-color:var(--dd-accent); }
+  /* Kit default button hovers/table accents are navy-tinted; re-tone to the
+     neutral ramp. */
+  .dd-btn:hover { background:#2a2a2a; border-color:#484848; }
+  .dd-btn:active { background:#333333; }
+  .dd-btn[data-kind="accent"]:hover { background:#1d4037; }
+  .dd-list .dd-li { color:var(--dd-text); }
+  .dd-list .dd-li[data-on="true"] { background:var(--dd-accent-bg); color:var(--dd-accent); }
 
   /* Section labels — same tracked-mono treatment as card titles; the kit
      default is 1px-tracked lowercase which reads as accidental spacing. */
@@ -95,7 +120,7 @@ export const APP_CSS = `
      positioned over the button — same convention as kit's ctxwrap/modal. */
   .rd-popwrap { position:absolute; }
   .rd-popback { position:absolute; left:-5000px; top:-5000px; width:11000px; height:11000px; }
-  .rd-popmenu { position:relative; background:#141b26;
+  .rd-popmenu { position:relative; background:#1f1f1f;
     border:1px solid var(--dd-line2); border-radius:8px; padding:4px; }
   .rd-popi { padding:6px 10px; font-size:12px; border-radius:5px; color:var(--dd-text); }
   .rd-popi:hover { background:var(--dd-panel2); }
@@ -227,17 +252,16 @@ function overviewPage(): string {
     </div>`;
   }).join("");
   const active = jobs.length
-    ? jobs.map((j) => `<div class="rd-card"><div class="rd-card-t">${esc(j.kind)}</div>
+    ? `<div class="rd-cards">${jobs.map((j) => `<div class="rd-card"><div class="rd-card-t">${esc(j.kind)}</div>
         ${kit.progressBar({ value: j.progress * 100 })}
-        <div class="rd-card-m">${esc(j.message)}</div></div>`).join("")
+        <div class="rd-card-m">${esc(j.message)}</div></div>`).join("")}</div>`
     : `<div class="rd-empty">No jobs running.</div>`;
-  return `<div class="rd-h">Overview</div>
-    ${banners ? `<div class="rd-cards">${banners}</div>` : ""}
+  return `${banners ? `<div class="rd-cards">${banners}</div>` : ""}
     ${kit.sectionLabel("Active jobs")}
-    <div class="rd-cards">${active}</div>
+    ${active}
     ${kit.spacer(8)}
     ${kit.sectionLabel("Backup plans")}
-    <div class="rd-cards">${planCards || `<div class="rd-empty">No plans yet — create one on the Plans page.</div>`}</div>`;
+    ${planCards ? `<div class="rd-cards">${planCards}</div>` : `<div class="rd-empty">No plans yet — create one on the Plans page.</div>`}`;
 }
 
 function plansPage(): string {
@@ -247,8 +271,7 @@ function plansPage(): string {
     store.repositories.find((r) => r.id === p.repositoryId)?.name ?? "?",
     p.enabled ? "on" : "off",
   ]);
-  return `<div class="rd-h">Backup Plans</div>
-    ${store.plans.length
+  return `${store.plans.length
       ? kit.dataTable({ id: "plans-table", cols: ["Name", "Sources", "Repository", "State"], rows })
       : `<div class="rd-empty">No backup plans configured.</div>`}
     ${kit.spacer(8)}
@@ -265,8 +288,7 @@ function targetsPage(): string {
     const space = a === "error" ? "error" : a && a.free !== undefined ? `${fmtBytes(a.free)} free of ${fmtBytes(a.total)}` : "—";
     return [t.name, t.kind, t.ref, space];
   });
-  return `<div class="rd-h">Targets</div>
-    ${kit.sectionLabel("Repositories (backup destinations)")}
+  return `${kit.sectionLabel("Repositories (backup destinations)")}
     ${repoRows.length
       ? kit.dataTable({ id: "repos-table", cols: ["Name", "Location"], rows: repoRows })
       : `<div class="rd-empty">No repositories yet.</div>`}
@@ -299,19 +321,19 @@ function snapshotsPage(): string {
     String(s.fileCount),
     s.id.slice(0, 10),
   ]);
+  if (!store.plans.length) {
+    return `<div class="rd-empty">No backup plans yet — snapshots appear here after a plan runs. Create one on the Plans page.</div>`;
+  }
   const list = store.snapshotsLoading
     ? `<div class="rd-empty">${kit.spinner({})} loading…</div>`
     : store.snapshots.length
       ? kit.dataTable({ id: "snap-table", cols: ["When", "Source", "Size", "Files", "ID"], rows })
-      : `<div class="rd-empty">${store.snapshotsPlanId ? "No snapshots for this plan." : "Select a plan."}</div>`;
-  return `<div class="rd-h">Snapshots</div>
-    ${store.plans.length
-      ? `<div class="dd-row" style="gap:8px;align-items:center">
-          ${kit.label("Plan:")}
-          ${rdDropdown({ id: "snap-plan", options: planOpts, selected: store.snapshotsPlanId ? selIdx : undefined, placeholder: "Select plan…" })}
-          ${kit.button({ id: "btn-snap-refresh", label: "Refresh", action: "snap:refresh", disabled: !store.snapshotsPlanId })}
-        </div>`
-      : `<div class="rd-empty">Create a plan first.</div>`}
+      : `<div class="rd-empty">${store.snapshotsPlanId ? "No snapshots for this plan." : "Select a plan to see its snapshots."}</div>`;
+  return `<div class="dd-row" style="gap:8px;align-items:center">
+      ${kit.label("Plan:")}
+      ${rdDropdown({ id: "snap-plan", options: planOpts, selected: store.snapshotsPlanId ? selIdx : undefined, placeholder: "Select plan…" })}
+      ${kit.button({ id: "btn-snap-refresh", label: "Refresh", action: "snap:refresh", disabled: !store.snapshotsPlanId })}
+    </div>
     ${kit.spacer(8)}
     ${list}
     ${kit.spacer(8)}
@@ -373,8 +395,7 @@ function filesPage(): string {
           </div>`
         : `<div class="rd-empty">Pick a snapshot and visualize its contents.</div>`}`
     : `<div class="rd-empty">No snapshots yet — run a backup first.</div>`;
-  return `<div class="rd-h">Files</div>
-    ${kit.sectionLabel("Backup contents")}
+  return `${kit.sectionLabel("Backup contents")}
     ${snapSection}
     ${kit.spacer(14)}
     ${kit.sectionLabel("Local disk")}
@@ -391,8 +412,7 @@ function syncPage(): string {
   const rows = store.syncs.map((s) => [s.name, s.localPath, s.remote,
     s.direction === "twoway" ? "two-way" : (s.remoteIsSource ? "pull ←" : "push →"),
     s.enabled ? "on" : "off"]);
-  return `<div class="rd-h">Sync Jobs</div>
-    ${store.syncs.length
+  return `${store.syncs.length
       ? kit.dataTable({ id: "sync-table", cols: ["Name", "Local", "Remote", "Mode", "State"], rows })
       : `<div class="rd-empty">No sync jobs configured — a sync keeps a folder and a remote in step rather than taking snapshots.</div>`}
     ${kit.spacer(8)}
@@ -405,8 +425,7 @@ function syncPage(): string {
 
 function settingsPage(): string {
   const s = store.status;
-  return `<div class="rd-h">Settings</div>
-    ${kit.kvTable([
+  return `${kit.kvTable([
       ["Daemon", store.daemonConnected ? `connected (pid ${s?.pid ?? "?"})` : "offline"],
       ["Daemon version", s?.version ?? "—"],
       ["Socket", s?.socketPath ?? "—"],

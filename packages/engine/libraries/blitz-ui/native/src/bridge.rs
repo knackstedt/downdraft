@@ -58,8 +58,11 @@ pub fn set_action_cb(cb: Function) {
 /// interactive element (marked with a `data-ui` attribute)?
 pub fn hit_test(doc: &BaseDocument, x: f64, y: f64) -> bool {
     let scale = doc.viewport().scale_f64();
-    let lx = (x / scale) as f32;
-    let ly = (y / scale) as f32;
+    // element_from_point hit-tests in document space — offset client coords
+    // by the viewport scroll.
+    let vs = doc.viewport_scroll();
+    let lx = (x / scale + vs.x) as f32;
+    let ly = (y / scale + vs.y) as f32;
     let mut id = doc.element_from_point(lx, ly);
     while let Some(node_id) = id {
         let Some(node) = doc.get_node(node_id) else {

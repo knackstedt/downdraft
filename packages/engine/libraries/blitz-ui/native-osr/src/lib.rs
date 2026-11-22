@@ -1473,7 +1473,12 @@ fn reveal_scrollbar_at(d: &mut OsrDoc, x: f64, y: f64) {
     let mut inner = d.doc.inner_mut();
     let scale = inner.viewport().scale_f64();
     let (cx, cy) = (x / scale, y / scale);
-    let Some(mut cur) = inner.element_from_point(cx as f32, cy as f32) else {
+    // element_from_point hit-tests in document space (it delegates to hit(),
+    // which only unwinds node scroll_offsets — document.viewport_scroll is
+    // separate), so client coords must be offset by the viewport scroll.
+    let vs = inner.viewport_scroll();
+    let (px, py) = (cx + vs.x, cy + vs.y);
+    let Some(mut cur) = inner.element_from_point(px as f32, py as f32) else {
         return;
     };
     for _ in 0..12 {
@@ -1482,17 +1487,18 @@ fn reveal_scrollbar_at(d: &mut OsrDoc, x: f64, y: f64) {
             let pos = node.unrounded_absolute_position(0.0, 0.0);
             let off = *node.scroll_offset();
             let size = node.final_layout().size;
-            // Border box in viewport coords — unrounded_absolute_position
+            // Border box in document coords — unrounded_absolute_position
             // also subtracts this node's own scroll offset, so add it back.
+            // Compare in document space (px/py), not client space.
             let bx = pos.x as f64 + off.x;
             let by = pos.y as f64 + off.y;
             let (w, h) = (size.width as f64, size.height as f64);
             let on_v = node.wants_scrollbar(AbsoluteAxis::Vertical)
-                && cx >= bx + w - GUTTER && cx <= bx + w
-                && cy >= by && cy <= by + h;
+                && px >= bx + w - GUTTER && px <= bx + w
+                && py >= by && py <= by + h;
             let on_h = node.wants_scrollbar(AbsoluteAxis::Horizontal)
-                && cy >= by + h - GUTTER && cy <= by + h
-                && cx >= bx && cx <= bx + w;
+                && py >= by + h - GUTTER && py <= by + h
+                && px >= bx && px <= bx + w;
             Some((off, node.parent, on_v, on_h))
         }) else {
             break;
@@ -1613,18 +1619,21 @@ pub extern "C" fn dd_osr_pointer(
             // Record the press target post-dispatch (layout is current now).
             // mousedown_node_id misses root-element hits; element_from_point
             // returns the root over background, so the release side can tell
-            // a real press from a stray up.
+            // a real press from a stray up. It hit-tests in document space —
+            // add the viewport scroll to the client coords.
             let doc = d.doc.inner();
             let scale = doc.viewport().scale_f64();
+            let vs = doc.viewport_scroll();
             d.press_node = doc
                 .get_mousedown_node_id()
-                .or_else(|| doc.element_from_point((x / scale) as f32, (y / scale) as f32));
+                .or_else(|| doc.element_from_point((x / scale + vs.x) as f32, (y / scale + vs.y) as f32));
         }
         if let Some(ev) = up_event {
             let up_node = {
                 let doc = d.doc.inner();
                 let scale = doc.viewport().scale_f64();
-                doc.element_from_point((x / scale) as f32, (y / scale) as f32)
+                let vs = doc.viewport_scroll();
+                doc.element_from_point((x / scale + vs.x) as f32, (y / scale + vs.y) as f32)
                     .or_else(|| doc.get_hover_node_id())
             };
             let down_node = d
@@ -1992,8 +2001,11 @@ pub extern "C" fn dd_osr_hit_test(handle: *mut OsrDoc, x: f64, y: f64) -> c_int 
         resolve_pending_damage(d);
         let doc = d.doc.inner();
         let scale = doc.viewport().scale_f64();
-        let lx = (x / scale) as f32;
-        let ly = (y / scale) as f32;
+        // element_from_point hit-tests in document space — offset client
+        // coords by the viewport scroll.
+        let vs = doc.viewport_scroll();
+        let lx = (x / scale + vs.x) as f32;
+        let ly = (y / scale + vs.y) as f32;
         let mut id = doc.element_from_point(lx, ly);
         while let Some(node_id) = id {
             let Some(node) = doc.get_node(node_id) else {
