@@ -96,6 +96,82 @@ async fn run(bin: &Path, args: &[String], password: &str) -> anyhow::Result<Stri
     Ok(out)
 }
 
+/// Like `run`, but drains stderr as it arrives — kopia writes its progress
+/// ticker there (\r- or \n-separated updates) while stdout holds the result.
+/// `on_stderr_line` gets each line; the last ~30 are kept for error reports.
+async fn run_streaming(
+    bin: &Path,
+    args: &[String],
+    password: &str,
+    mut on_stderr_line: impl FnMut(&str) + Send,
+) -> anyhow::Result<String> {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+    let mut cmd = Command::new(bin);
+    cmd.args(args)
+        .env("KOPIA_PASSWORD", password)
+        .env("KOPIA_CHECK_FOR_UPDATES", "0")
+        .env("KOPIA_CACHE_DIRECTORY", cache_dir())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().with_context(|| format!("spawning {}", bin.display()))?;
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let mut stderr = BufReader::new(child.stderr.take().unwrap());
+    let mut out = String::new();
+    let mut err_tail: std::collections::VecDeque<String> = std::collections::VecDeque::with_capacity(30);
+    let mut out_buf = Vec::new();
+    let mut err_raw = [0u8; 8192];
+    let mut err_line = String::new();
+    let (mut out_done, mut err_done) = (false, false);
+    while !(out_done && err_done) {
+        tokio::select! {
+            n = stdout.read_until(b'\n', &mut out_buf), if !out_done => {
+                match n {
+                    Ok(0) | Err(_) => out_done = true,
+                    Ok(_) => { out.push_str(&String::from_utf8_lossy(&out_buf)); out_buf.clear(); }
+                }
+            }
+            r = stderr.read(&mut err_raw), if !err_done => {
+                match r {
+                    Ok(0) | Err(_) => err_done = true,
+                    Ok(n) => {
+                        err_line.push_str(&String::from_utf8_lossy(&err_raw[..n]));
+                        while let Some(i) = err_line.find(|c| c == '\r' || c == '\n') {
+                            let seg = err_line[..i].to_string();
+                            err_line.drain(..=i);
+                            if !seg.trim().is_empty() {
+                                on_stderr_line(&seg);
+                                if err_tail.len() >= 30 { err_tail.pop_front(); }
+                                err_tail.push_back(seg);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let status = child.wait().await?;
+    if !status.success() {
+        let msg = err_tail.back().map(String::as_str).unwrap_or("unknown kopia error");
+        bail!("kopia {}: {msg}", args.first().map(String::as_str).unwrap_or(""));
+    }
+    Ok(out)
+}
+
+/// Parse a kopia stderr line for `estimated X (N%)` progress — returns the
+/// fraction and the line as the message.
+fn parse_progress_line(line: &str) -> Option<(f32, String)> {
+    let trimmed = line.trim();
+    if !(trimmed.contains("estimated") || trimmed.contains("uploaded")) {
+        return None;
+    }
+    let open = trimmed.rfind('(')?;
+    let close = trimmed[open..].find(')')? + open;
+    let inner = trimmed[open + 1..close].trim_end_matches('%').trim();
+    let pct: f32 = inner.parse().ok()?;
+    Some((pct / 100.0, trimmed.to_string()))
+}
+
 fn base_args(repo: &Repository) -> Vec<String> {
     vec![
         format!("--config-file={}", cfg_file(repo).display()),
@@ -305,6 +381,7 @@ impl EngineAdapter for KopiaAdapter {
         password: &str,
         tags: &[(String, String)],
         ignore_patterns: &[String],
+        progress: Option<&(dyn Fn(f32, String) + Send + Sync)>,
     ) -> anyhow::Result<SnapshotInfo> {
         // Kopia has no per-snapshot ignore flag — ignore rules live in the
         // per-source policy. Apply the profile's patterns first (idempotent;
@@ -321,11 +398,31 @@ impl EngineAdapter for KopiaAdapter {
         args.push("snapshot".into());
         args.push("create".into());
         args.push("--json".into());
+        // Progress ticks are TTY-gated by default — our stderr is a pipe, so
+        // force them on or the parse below never sees a line.
+        args.push("--progress".into());
         for (k, v) in tags {
             args.push(format!("--tags={k}:{v}"));
         }
         args.push(source.into());
-        let out = run(&self.bin, &args, password).await?;
+        let out = match progress {
+            Some(cb) => {
+                let mut last_bucket = -1i32;
+                run_streaming(&self.bin, &args, password, |line| {
+                    if let Some((frac, msg)) = parse_progress_line(line) {
+                        // Throttle: kopia ticks ~1/s; only report whole
+                        // percents so job.progress events stay cheap.
+                        let bucket = (frac * 100.0) as i32;
+                        if bucket != last_bucket {
+                            last_bucket = bucket;
+                            cb(frac, msg);
+                        }
+                    }
+                })
+                .await?
+            }
+            None => run(&self.bin, &args, password).await?,
+        };
         // --json emits one manifest object; logs may precede it — take the
         // last line that parses as a manifest.
         let mut last_err = anyhow::anyhow!("no snapshot manifest in kopia output");

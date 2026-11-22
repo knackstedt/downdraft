@@ -156,8 +156,16 @@ function waitConnected(client: DaemonClient, ms: number): Promise<boolean> {
 
 /** Connect, and if the daemon isn't listening spawn it and retry. Resolves
  *  once a connection is up OR all spawn candidates are exhausted (the client
- *  keeps retrying in the background either way). */
-export async function ensureDaemon(client: DaemonClient): Promise<boolean> {
+ *  keeps retrying in the background either way). Concurrent callers share
+ *  one in-flight attempt — without that coalescing, a slow daemon start
+ *  spawns one `redoubtd` per caller and they fight over the socket. */
+let ensureInFlight: Promise<boolean> | null = null;
+export function ensureDaemon(client: DaemonClient): Promise<boolean> {
+  ensureInFlight ??= doEnsureDaemon(client).finally(() => { ensureInFlight = null; });
+  return ensureInFlight;
+}
+
+async function doEnsureDaemon(client: DaemonClient): Promise<boolean> {
   client.connect();
   if (await waitConnected(client, 1200)) return true;
   const bin = daemonBinCandidates().find((p) => existsSync(p));

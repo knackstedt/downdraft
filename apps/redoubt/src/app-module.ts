@@ -11,7 +11,7 @@
 import { AppRenderer } from "@downdraft/engine";
 import { createAppMcp, downdraft, jsonResult, type AppContext, type AppModule } from "@downdraft/engine/app/main";
 import type { AppMenuBackend, AppMenuModel } from "@downdraft/engine/app/shared/types";
-import { bindKit, kitStyleTag, menuBar, toastStack, type Toast } from "@downdraft/engine/libraries/html-ui-kit";
+import { bindKit, kitStyleTag, menuBar, type Toast } from "@downdraft/engine/libraries/html-ui-kit";
 import { createHtmlUi } from "@downdraft/engine/modules/html-ui";
 import { AppWindow } from "@downdraft/platform-native";
 import { readFileSync } from "node:fs";
@@ -58,12 +58,21 @@ const MENU: AppMenuModel = {
 let appWindow: AppWindow | undefined;
 let menuBackend: AppMenuBackend = "unavailable";
 let inWindowBar = false;
-const toasts: Toast[] = [];
 const client = new DaemonClient();
 
 function toast(text: string, kind: Toast["kind"] = "info"): void {
-  toasts.push({ id: `t${Date.now()}-${toasts.length}`, message: text, kind });
+  const id = `t${Date.now()}-${store.toasts.length}`;
+  store.toasts.push({ id, message: text, kind });
   refresh?.();
+  // Toasts accumulate forever without expiry — a stack of old ones covers
+  // the top-right of the window and never goes away.
+  setTimeout(() => {
+    const i = store.toasts.findIndex((t) => t.id === id);
+    if (i >= 0) {
+      store.toasts.splice(i, 1);
+      refresh?.();
+    }
+  }, 6000);
 }
 
 function navTo(page: PageId): void {
@@ -252,7 +261,6 @@ export const appModule: AppModule = {
             `<html><head>${kitStyleTag()}<style>${fontCss}${APP_CSS}</style></head><body>
               ${inWindowBar ? menuBar({ model: MENU }) : ""}
               <div id="rd-root">${shellHtml()}</div>
-              <div id="rd-toasts">${toastStack(toasts)}</div>
             </body></html>`,
             { id: "app", rect: { x: 0, y: 0, w: 1, h: 1 }, fit: true },
           );
@@ -265,14 +273,17 @@ export const appModule: AppModule = {
           refresh = () => {
             const sel = focusedId ? `[id="${focusedId}"]` : null;
             doc.setInnerHtml("#rd-root", shellHtml());
-            doc.setInnerHtml("#rd-toasts", toastStack(toasts));
             if (sel) doc.focus(sel);
           };
           store.subscribe(refresh);
 
           const docAction = (verb: string, data: Record<string, string>): void => {
             if (verb === "menuitem") { handleMenu(data.mid ?? ""); return; }
-            if (verb === "dismiss") return;
+            if (verb === "dismiss") {
+              const i = store.toasts.findIndex((t) => t.id === data.id);
+              if (i >= 0) { store.toasts.splice(i, 1); refresh?.(); }
+              return;
+            }
             if (verb === "pop:open") { void openPopover(String(data.id ?? "")); return; }
             if (verb === "pop:close") { store.pop = null; refresh?.(); return; }
             if (verb === "pop:pick") {
@@ -639,7 +650,8 @@ export const appModule: AppModule = {
               case "plan:run": {
                 const p = store.plans[store.selectedPlanIdx ?? 0];
                 if (!p) { toast("select a job first", "warn"); break; }
-                void client.rpc("plan.runNow", { id: p.id }).then(() => toast(`${p.name} started`, "info"))
+                void client.rpc<{ jobId: string; alreadyRunning?: boolean }>("plan.runNow", { id: p.id })
+                  .then((r) => toast(r?.alreadyRunning ? `${p.name} is already running` : `${p.name} started`, "info"))
                   .catch((e) => toast(`run: ${e}`, "bad"));
                 break;
               }
@@ -882,6 +894,7 @@ export const appModule: AppModule = {
         syncs: store.syncs.length,
         jobs: store.jobs.length,
         lastError: store.lastError,
+        toasts: store.toasts.map((t) => t.message),
         modal: store.modal,
         formError: store.formError,
         busy: store.busy,

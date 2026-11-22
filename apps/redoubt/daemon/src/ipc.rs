@@ -218,8 +218,23 @@ pub async fn run_plan(state: &Arc<DaemonState>, plan: &Plan, force: bool) -> any
                         .collect();
                 }
                 let tags = vec![("plan".to_string(), plan.name.clone())];
+                // Stream kopia's stderr ticker into job progress — single-
+                // source plans otherwise sit at 0% for the whole run.
+                let st4 = Arc::clone(&st2);
+                let jid2 = jid.clone();
+                let src_label = src.path.clone();
+                let base = i as f32 / n as f32;
+                let span = 1.0 / n as f32;
+                let prog = move |frac: f32, msg: String| {
+                    jobs::report(
+                        &st4,
+                        &jid2,
+                        base + span * frac.clamp(0.0, 1.0),
+                        &format!("snapshotting {src_label} — {msg}"),
+                    );
+                };
                 let snap = engine
-                    .snapshot_create(&repo, &src.path, &pw, &tags, &patterns)
+                    .snapshot_create(&repo, &src.path, &pw, &tags, &patterns, Some(&prog))
                     .await?;
                 created.push(snap);
             }
@@ -551,6 +566,11 @@ async fn plan_run_now(state: &Arc<DaemonState>, params: &Value) -> anyhow::Resul
     let plan = get_plan(state, &id)?;
     if !plan.enabled {
         bail!("plan {id} is disabled");
+    }
+    // Dedupe — a second click while a backup runs must not spawn another
+    // kopia contending on the same repository.
+    if let Some(j) = jobs::running_for(state, "backup", &plan.id) {
+        return Ok(json!({ "jobId": j.id, "alreadyRunning": true }));
     }
     if let Some(p) = params.get("passphrase").and_then(Value::as_str) {
         let _ = state.repo_password(&plan.repository_id, Some(p))?;
@@ -977,12 +997,18 @@ async fn dispatch(state: &Arc<DaemonState>, method: &str, params: &Value) -> any
                 let cfg = state.config.lock().unwrap();
                 cfg.syncs.iter().find(|s| s.id == id).cloned().context("no such sync")?
             };
+            if let Some(j) = jobs::running_for(state, "sync", &job.id) {
+                return Ok(json!({ "jobId": j.id, "alreadyRunning": true }));
+            }
             let job_id = run_sync(state, &job).await?;
             Ok(json!({ "jobId": job_id }))
         }
         "mirror.run" => {
             let repo_id = p_str(params, "repositoryId")?.to_string();
             let repo = get_repository(state, &repo_id)?;
+            if let Some(j) = jobs::running_for(state, "mirror", &repo.id) {
+                return Ok(json!({ "jobId": j.id, "alreadyRunning": true }));
+            }
             let job_id = run_mirrors(state, &repo).await?;
             Ok(json!({ "jobId": job_id }))
         }
@@ -1073,6 +1099,26 @@ pub async fn serve(state: Arc<DaemonState>) -> anyhow::Result<()> {
         {
             use std::os::unix::fs::PermissionsExt;
             let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+    // Single-instance lock: two daemons racing `remove_file + bind` would
+    // split client connections across processes that each think they own
+    // the store. An exclusive non-blocking flock on a sibling file is
+    // atomic — only the holder proceeds; latecomers exit before touching
+    // the socket path.
+    let lock_path = path.with_file_name("daemon.lock");
+    let lock_file = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        let rc = unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc != 0 {
+            tracing::info!("another redoubtd already holds the lock — exiting");
+            std::process::exit(0);
         }
     }
     if path.exists() {

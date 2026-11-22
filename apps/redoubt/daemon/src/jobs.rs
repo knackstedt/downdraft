@@ -60,6 +60,20 @@ pub fn list(state: &DaemonState) -> Vec<JobInfo> {
     state.jobs.lock().unwrap().iter().cloned().collect()
 }
 
+/// A running job of `kind` for `plan_id` — used to dedupe manual runs so a
+/// second "Run now" doesn't spawn a competing backup on the same repo.
+pub fn running_for(state: &DaemonState, kind: &str, plan_id: &str) -> Option<JobInfo> {
+    state
+        .jobs
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|j| {
+            j.kind == kind && j.plan_id.as_deref() == Some(plan_id) && j.state == JobState::Running
+        })
+        .cloned()
+}
+
 fn update(state: &DaemonState, id: &str, f: impl FnOnce(&mut JobInfo)) {
     let mut jobs = state.jobs.lock().unwrap();
     // jobs is a bounded ring of recent jobs

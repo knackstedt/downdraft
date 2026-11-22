@@ -1057,6 +1057,7 @@ dependencies = [
  "dirs",
  "hkdf",
  "keyring",
+ "libc",
  "ml-kem",
  "rand",
  "rand_core 0.10.1",

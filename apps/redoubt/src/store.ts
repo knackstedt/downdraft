@@ -100,6 +100,10 @@ class UiStore {
   /** Confirm modal: verb to dispatch on OK. */
   confirmVerb = "";
 
+  /** Transient toast messages — rendered inside the shell so they ride the
+   *  same render path (a sibling node never painted reliably). */
+  toasts: { id: string; kind?: "good" | "warn" | "bad" | "info"; message: string }[] = [];
+
   /** Add-remote wizard: type catalog + OAuth progress. */
   remoteTypes: RemoteTypeDef[] = [];
   authState: { flowId: number; state: "waiting" | "done"; token?: string } | null = null;

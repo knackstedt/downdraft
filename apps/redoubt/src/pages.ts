@@ -34,7 +34,13 @@ export const APP_CSS = `
      .rd-content scroll internally instead of pushing document overflow
      to the viewport scroller (which scrolls the WHOLE window — sidebar
      and topbar included). */
-  #rd-root { flex:1; min-height:0; display:flex; flex-direction:column; }
+  #rd-root { flex:1; min-height:0; display:flex; flex-direction:column;
+    position:relative; /* containing block for .dd-toasts — Blitz doesn't
+      reliably paint absolutely-positioned nodes that fall back to the
+      initial containing block */ }
+  /* Toast stack sits below the topbar so it never covers the live
+     running-backup chip. */
+  .dd-toasts { top:76px; }
   .rd-shell { flex:1; min-height:0; display:flex; width:100%;
     overflow:hidden; background:var(--dd-bg); }
   .rd-side { width:200px; min-width:200px; background:#151515;
@@ -603,7 +609,7 @@ export function shellHtml(): string {
   // Focus trap: while a modal is open the shell behind it must not be
   // tabbable — demote its custom tabindex controls.
   const guarded = store.modal ? shell.replaceAll('tabindex="0"', 'tabindex="-1"') : shell;
-  return `${guarded}${modalHtml()}${popoverHtml()}`;
+  return `${guarded}${modalHtml()}${popoverHtml()}${kit.toastStack(store.toasts)}`;
 }
 
 function jobLabel(j: { kind: string; planId?: string; message: string }): string {

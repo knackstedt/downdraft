@@ -79,7 +79,8 @@ pub trait EngineAdapter: Send + Sync {
     /// file was lost (new machine / wiped config dir).
     async fn connect(&self, repo: &Repository, password: &str) -> Result<()>;
 
-    /// One snapshot of `source` — returns the created manifest.
+    /// One snapshot of `source` — returns the created manifest. `progress`
+    /// receives (fraction 0..1, message) as the engine reports it.
     async fn snapshot_create(
         &self,
         repo: &Repository,
@@ -87,6 +88,7 @@ pub trait EngineAdapter: Send + Sync {
         password: &str,
         tags: &[(String, String)],
         ignore_patterns: &[String],
+        progress: Option<&(dyn Fn(f32, String) + Send + Sync)>,
     ) -> Result<SnapshotInfo>;
 
     async fn snapshot_list(&self, repo: &Repository, password: &str) -> Result<Vec<SnapshotInfo>>;
