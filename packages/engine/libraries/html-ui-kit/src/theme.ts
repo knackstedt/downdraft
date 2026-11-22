@@ -64,6 +64,12 @@ body { background: var(--dd-bg); color: var(--dd-text); font-family: ${KIT_FONT_
 .dd-btn[data-kind="ghost"]:hover { background:var(--dd-panel2); color:var(--dd-text); }
 .dd-btn[data-disabled="true"] { opacity:.45; }
 .dd-btn[data-on="true"] { background:var(--dd-accent-bg); color:var(--dd-accent); border-color:var(--dd-accent); }
+/* Keyboard focus — Blitz sets ElementState::FOCUS which stylesheets match
+   as :focus. Kit controls are divs, so they need the outline applied to
+   whatever border/box they already draw. */
+.dd-btn:focus, .dd-ddbtn:focus, .dd-check:focus, .dd-switch:focus,
+.dd-opt:focus { border-color:var(--dd-accent); outline:1px solid var(--dd-accent);
+  outline-offset:1px; }
 
 /* NavController focus ring — applied via data-nav-focus on any focusable. */
 [data-nav-focus="1"] { border-color:var(--dd-accent); }

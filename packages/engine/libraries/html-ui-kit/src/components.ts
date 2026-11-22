@@ -44,7 +44,7 @@ export function button(o: ButtonOpts): string {
   const id = o.id ?? `btn-${o.label.replace(/\W+/g, "-").toLowerCase()}`;
   return `<div class="dd-btn" id="${esc(id)}" data-kit="button" data-action="kit:press" data-id="${esc(id)}"` +
     `${o.kind ? ` data-kind="${o.kind}"` : ""}${o.action ? ` data-verb="${esc(o.action)}"` : ""}` +
-    `${on(o.on)}${dis(o.disabled)}${o.data ? dataAttrs(o.data) : ""}>${esc(o.label)}</div>`;
+    `${on(o.on)}${dis(o.disabled)}${o.disabled ? "" : ` tabindex="0"`}${o.data ? dataAttrs(o.data) : ""}>${esc(o.label)}</div>`;
 }
 
 export function badge(o: { label: string; kind?: "default" | "accent" | "good" | "warn" | "bad" }): string {
@@ -85,13 +85,13 @@ export interface ToggleOpts { id: string; label?: string; on?: boolean; disabled
 
 export function checkbox(o: ToggleOpts): string {
   return `<div class="dd-check" id="${esc(o.id)}" data-kit="checkbox" data-action="kit:toggle"` +
-    ` data-id="${esc(o.id)}"${on(o.on)}${dis(o.disabled)}>` +
+    ` data-id="${esc(o.id)}"${on(o.on)}${dis(o.disabled)}${o.disabled ? "" : ` tabindex="0"`}>` +
     `<div class="dd-box">${o.on ? "X" : ""}</div>${o.label ? `<div class="dd-lbl">${esc(o.label)}</div>` : ""}</div>`;
 }
 
 export function switchToggle(o: ToggleOpts): string {
   return `<div class="dd-switch" id="${esc(o.id)}" data-kit="switch" data-action="kit:toggle"` +
-    ` data-id="${esc(o.id)}"${on(o.on)}${dis(o.disabled)}>` +
+    ` data-id="${esc(o.id)}"${on(o.on)}${dis(o.disabled)}${o.disabled ? "" : ` tabindex="0"`}>` +
     `<div class="dd-rail"><div class="dd-knob"></div></div>${o.label ? `<div class="dd-lbl">${esc(o.label)}</div>` : ""}</div>`;
 }
 
@@ -99,7 +99,7 @@ export interface RadioOpts { id: string; options: string[]; selected?: number; d
 export function radioGroup(o: RadioOpts): string {
   const opts = o.options.map((label, i) =>
     `<div class="dd-opt" data-part="opt" data-action="kit:radio" data-id="${esc(o.id)}"` +
-    ` data-group="${esc(o.id)}" data-i="${i}"${on(o.selected === i)}${dis(o.disabled)}>` +
+    ` data-group="${esc(o.id)}" data-i="${i}"${on(o.selected === i)}${dis(o.disabled)}${o.disabled ? "" : ` tabindex="0"`}>` +
     `<div class="dd-dot"></div><div class="dd-lbl">${esc(label)}</div></div>`).join("");
   return `<div class="dd-radio" id="${esc(o.id)}" data-kit="radio" data-count="${o.options.length}">${opts}</div>`;
 }
@@ -194,7 +194,7 @@ export function dropdown(o: DropdownOpts): string {
     ` data-value="${esc(opt)}"${on(o.selected === i)}>${esc(opt)}</div>`).join("");
   return `<div class="dd-dd" id="${esc(o.id)}" data-kit="dropdown" data-value="${esc(sel ?? "")}" data-open="false"` +
     `${o.width ? ` style="width:${o.width}px"` : ""}${dis(o.disabled)}>` +
-    `<div class="dd-ddbtn" data-action="kit:open" data-id="${esc(o.id)}">` +
+    `<div class="dd-ddbtn" data-action="kit:open" data-id="${esc(o.id)}"${o.disabled ? "" : ` tabindex="0"`}>` +
     `<span data-part="label">${esc(sel ?? "")}</span><span class="dd-caret">▾</span></div>` +
     `<div class="dd-menu" data-part="menu">${items}</div></div>`;
 }

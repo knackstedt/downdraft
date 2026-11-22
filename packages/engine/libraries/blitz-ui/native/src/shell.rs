@@ -241,9 +241,64 @@ impl HeadlessShell {
                 } else {
                     UiEvent::KeyUp(kev)
                 });
+                // Blitz's key driver only wires Tab traversal and text
+                // editing — Enter/Space on a focussed element never produces
+                // a click, leaving non-native controls (our div buttons)
+                // dead to keyboard users. Synthesize the click a real
+                // pointer would deliver: down+up at the node's center.
+                if *pressed && matches!(key.as_str(), "Enter" | " ") {
+                    self.activate_focused();
+                }
                 self.dirty = true;
             }
         }
+    }
+
+    /// Fire a click on the currently focussed node by dispatching a real
+    /// pointer down/up at its center — goes through the normal hit-test and
+    /// event pipeline, so whatever a mouse click would do happens.
+    fn activate_focused(&mut self) {
+        let (cx, cy) = {
+            let doc = self.doc.inner();
+            let Some(id) = doc.get_focussed_node_id() else {
+                return;
+            };
+            let Some(node) = doc.get_node(id) else {
+                return;
+            };
+            // Text inputs keep Enter/Space as text editing, not activation.
+            if node
+                .element_data()
+                .is_some_and(|el| el.text_input_data().is_some())
+            {
+                return;
+            }
+            let size = node.final_layout().size;
+            // absolute_position is document-space (includes all scroll
+            // offsets); pointer_coords expects canvas backing px, so undo
+            // the viewport scroll and re-apply the hidpi scale.
+            let pos = node.absolute_position(0.0, 0.0);
+            let scroll = doc.viewport_scroll();
+            let scale = doc.viewport().scale_f64() as f32;
+            (
+                ((pos.x + size.width / 2.0) - scroll.x as f32) * scale,
+                ((pos.y + size.height / 2.0) - scroll.y as f32) * scale,
+            )
+        };
+        self.dispatch(&PendingInput::Pointer {
+            kind: 1,
+            x: cx as f64,
+            y: cy as f64,
+            button: 0,
+            mods: 0,
+        });
+        self.dispatch(&PendingInput::Pointer {
+            kind: 2,
+            x: cx as f64,
+            y: cy as f64,
+            button: 0,
+            mods: 0,
+        });
     }
 
     /// Drain pending snapshot/input, poll the vdom. Returns true when a

@@ -35,7 +35,7 @@ const MENU: AppMenuModel = {
     {
       type: "submenu", label: "View", items: [
         { id: "view.overview", label: "Overview", accelerator: "CmdOrCtrl+1" },
-        { id: "view.plans", label: "Backup Plans", accelerator: "CmdOrCtrl+2" },
+        { id: "view.plans", label: "Backup Jobs", accelerator: "CmdOrCtrl+2" },
         { id: "view.targets", label: "Targets", accelerator: "CmdOrCtrl+3" },
         { id: "view.snapshots", label: "Snapshots", accelerator: "CmdOrCtrl+4" },
         { id: "view.sync", label: "Sync", accelerator: "CmdOrCtrl+5" },
@@ -72,6 +72,9 @@ function navTo(page: PageId): void {
   store.modal = null;
   downdraft.settings?.set("ui.page", page);
   refresh?.();
+  // Nav pages showed whatever was cached since the last daemon event — a
+  // scheduled job or out-of-band change stayed invisible. Refetch on nav.
+  void refreshAll();
 }
 
 function handleMenu(id: string): void {
@@ -155,6 +158,8 @@ let refresh: (() => void) | undefined;
 /** Doc action dispatcher — set inside build() so MCP automation can drive
  *  the same verb path real clicks take. */
 let uiAction: ((verb: string, data: Record<string, string>) => void) | undefined;
+/** Doc key injector — same path OS key events take (host.sendKey). */
+let uiKey: ((down: boolean, key: string, opts?: { code?: string; text?: string; mods?: string[] }) => void) | undefined;
 
 export const appModule: AppModule = {
   // 2D, zero viewports, damage-driven — the window idles at ~0 GPU while the
@@ -205,6 +210,10 @@ export const appModule: AppModule = {
       if (method === "job.done") {
         const j = (params as { job?: { state?: string; kind?: string } } | undefined)?.job;
         if (j?.kind === "backup") toast(j.state === "done" ? "backup finished" : `backup ${j.state}`, j.state === "done" ? "good" : "bad");
+      }
+      if (method === "remote.progress") {
+        store.remoteProgress = String((params as { message?: string })?.message ?? "");
+        refresh?.();
       }
       if (method === "storage.warning") {
         store.storageWarn = String((params as { reason?: string })?.reason ?? "storage running low");
@@ -276,6 +285,7 @@ export const appModule: AppModule = {
             void handleVerb(verb, data);
           };
           uiAction = docAction;
+          uiKey = (down, key, opts) => doc.sendKey(down, key, opts);
           bindKit(doc, {
             onAction(verb, data) { docAction(verb, data); },
             onEvent(ev) {
@@ -283,9 +293,35 @@ export const appModule: AppModule = {
               else if (ev.t === "blur") focusedId = null;
             },
             onChange(id, kind, value) {
+              if ((kind === "input" || kind === "number") && store.pwFields.has(id)) {
+                // Masked password field — the editor contains "•"s plus
+                // whatever the user just typed/erased. Diff the shown text
+                // against the previous mask to recover the real value, then
+                // push the mask (or the real text, when revealed) back.
+                const prev = store.pwReal[id] ?? "";
+                const mask = "•".repeat(prev.length);
+                const shown = String(value);
+                if (shown !== mask && !store.pwShown[id]) {
+                  let p = 0;
+                  while (p < shown.length && p < mask.length && shown[p] === "•") p++;
+                  let s = 0;
+                  while (s < shown.length - p && s < mask.length - p && shown[shown.length - 1 - s] === "•") s++;
+                  const real = prev.slice(0, p) + shown.slice(p, shown.length - s) + prev.slice(prev.length - s);
+                  store.pwReal[id] = real; store.form[id] = real;
+                } else {
+                  store.pwReal[id] = shown; store.form[id] = shown;
+                }
+                // setAttr("value") updates the editor buffer but doesn't
+                // damage the node for repaint (stale paint showed the real
+                // password). A full rebuild paints the mask reliably; focus
+                // is restored via focusedId.
+                refresh?.();
+                return;
+              }
               if (kind === "input" || kind === "number") store.form[id] = String(value);
               else if (kind === "choice") applyDropdownChoice(id, String(value));
               else if (kind === "select") {
+                if (id === "plans-table") store.selectedPlanIdx = Number(value);
                 if (id === "snap-table") store.selectedSnapIdx = Number(value);
                 if (id === "browse-table") store.selectedBrowseIdx = Number(value);
                 if (id === "sync-table") store.selectedSyncIdx = Number(value);
@@ -356,7 +392,11 @@ export const appModule: AppModule = {
           }
 
           function openModal(kind: typeof store.modal, payload: Record<string, string> = {}): void {
-            store.modal = kind; store.modalPayload = payload; store.form = {}; store.formError = null; store.pop = null; refresh?.();
+            store.modal = kind; store.modalPayload = payload; store.form = {}; store.formError = null; store.pop = null;
+            store.pwFields = new Set(); store.pwReal = {}; store.pwShown = {};
+            store.remoteProgress = ""; store.need2fa = false; store.busyLabel = "";
+            store.editingPlanId = null; store.planScan = null; store.planExcludes = [];
+            refresh?.();
           }
           function closeModal(): void { store.modal = null; store.busy = false; store.pop = null; store.formError = null; refresh?.(); }
           function formErr(msg: string): void { store.formError = msg; refresh?.(); }
@@ -417,7 +457,15 @@ export const appModule: AppModule = {
             } else {
               const params: Record<string, string> = {};
               sel.params.forEach((p) => { const v = f[`rp-${p.key}`]; if (v) params[p.key] = v; });
-              await client.rpc("target.addRemote", { name: f["remote-name"], type: sel.type, params });
+              const r = await client.rpc<{ added?: string; need2fa?: boolean; error?: string }>(
+                "target.addRemote", { name: f["remote-name"], type: sel.type, params });
+              if (r?.need2fa) {
+                // First sign-in demanded a 2FA code — reveal the prompt and
+                // let the user retry with it. Their other fields stay put.
+                store.need2fa = true;
+                formErr("This account needs a 2FA code — enter it below and press OK.");
+                return null;
+              }
             }
             return f["remote-name"];
           }
@@ -439,6 +487,12 @@ export const appModule: AppModule = {
           async function submitModal(): Promise<void> {
             const f = store.form;
             try {
+              if (store.modal === "confirm") {
+                const verb = store.confirmVerb;
+                closeModal();
+                if (verb) await handleVerb(verb, {});
+                return;
+              }
               if (store.modal === "new-repo") {
                 if (!f["repo-name"]) return formErr("name required");
                 const rcloneProv = (f["repo-prov"] ?? "filesystem") === "rclone";
@@ -497,9 +551,17 @@ export const appModule: AppModule = {
                   : schedIdx === 3 ? { kind: "interval", everyMinutes: Number(f["plan-sched-min"]) || 60 }
                   : null;
                 const schedule = schedRule ? { rule: schedRule, onTargetAvailable: false, onAcOnly: false } : null;
+                const editing = store.plans.find((p) => p.id === store.editingPlanId);
                 store.busy = true; refresh?.();
-                await client.rpc("plan.create", { id: "", name: f["plan-name"], sources: [{ path: f["plan-src"], excludeProfileId: "default", extraExcludes: [] }], repositoryId: repo.id, retention: { minCount: Number(f["plan-min"] ?? 3) || 3, maxAgeDays: Number(f["plan-maxage"]) || null }, enabled: true, schedule });
-                toast("plan created", "good"); closeModal(); await refreshAll();
+                await client.rpc("plan.create", {
+                  id: store.editingPlanId ?? "", name: f["plan-name"],
+                  sources: [{ path: f["plan-src"], excludeProfileId: "default", extraExcludes: store.planExcludes }],
+                  repositoryId: repo.id,
+                  retention: { minCount: Number(f["plan-min"] ?? 3) || 3, maxAgeDays: Number(f["plan-maxage"]) || null },
+                  enabled: editing?.enabled ?? true,
+                  lastRunAt: editing?.lastRunAt ?? null, schedule,
+                });
+                toast(editing ? "job updated" : "backup job created", "good"); closeModal(); await refreshAll();
               } else if (store.modal === "restore") {
                 const dir = f["restore-dir"];
                 if (!dir) return formErr("choose a target folder");
@@ -537,6 +599,94 @@ export const appModule: AppModule = {
               }
               case "repo:recovery": openModal("recovery"); break;
               case "plan:new": openModal("new-plan"); break;
+              case "plan:edit": {
+                const p = store.plans[store.selectedPlanIdx ?? 0];
+                if (!p) { toast("select a job first", "warn"); break; }
+                openModal("new-plan");
+                store.editingPlanId = p.id;
+                const src = p.sources[0];
+                store.form = {
+                  "plan-name": p.name, "plan-src": src?.path ?? "",
+                  "plan-repo-i": String(Math.max(0, store.repositories.findIndex((r) => r.id === p.repositoryId))),
+                  "plan-sched-i": String(p.schedule?.rule.kind === "hourly" ? 1 : p.schedule?.rule.kind === "daily" ? 2 : p.schedule?.rule.kind === "interval" ? 3 : 0),
+                  "plan-sched-min": String(p.schedule?.rule.kind === "interval" ? p.schedule.rule.everyMinutes : 60),
+                  "plan-min": String(p.retention.minCount),
+                  "plan-maxage": String(p.retention.maxAgeDays ?? 0),
+                };
+                store.planExcludes = [...(src?.extraExcludes ?? [])];
+                refresh?.();
+                break;
+              }
+              case "plan:delete": {
+                const p = store.plans[store.selectedPlanIdx ?? 0];
+                if (!p) { toast("select a job first", "warn"); break; }
+                store.confirmVerb = "plan:delete:confirmed";
+                openModal("confirm", {
+                  title: `Delete “${p.name}”?`,
+                  body: "Snapshots already taken are kept in the repository — only the schedule is removed.",
+                });
+                store.confirmVerb = "plan:delete:confirmed";
+                break;
+              }
+              case "plan:delete:confirmed": {
+                const p = store.plans[store.selectedPlanIdx ?? 0];
+                if (!p) break;
+                void client.rpc("plan.delete", { id: p.id }).then(() => {
+                  toast(`deleted ${p.name}`, "info"); void refreshAll();
+                }).catch((e) => toast(`delete: ${e}`, "bad"));
+                break;
+              }
+              case "plan:run": {
+                const p = store.plans[store.selectedPlanIdx ?? 0];
+                if (!p) { toast("select a job first", "warn"); break; }
+                void client.rpc("plan.runNow", { id: p.id }).then(() => toast(`${p.name} started`, "info"))
+                  .catch((e) => toast(`run: ${e}`, "bad"));
+                break;
+              }
+              case "plan:scan": {
+                const src = store.form["plan-src"];
+                if (!src) { formErr("set a source folder first"); break; }
+                void (async () => {
+                  store.busy = true; store.busyLabel = `Scanning ${src}…`; refresh?.();
+                  try {
+                    const r = await client.rpc<{ total: number; roots: SunNode[] }>(
+                      "disk.scan", { paths: [src] });
+                    // A lone root is the source dir itself — its children are
+                    // the exclusion candidates.
+                    const kids = r.roots.length === 1 ? (r.roots[0].children ?? []) : r.roots;
+                    store.planScan = { total: r.total, roots: kids.length ? kids : r.roots };
+                    store.formError = null;
+                  } catch (e) { formErr(`scan: ${e}`); }
+                  store.busy = false; store.busyLabel = ""; refresh?.();
+                })();
+                break;
+              }
+              case "plan:extoggle": {
+                const name = _data.path ?? "";
+                const pat = `${name}/**`;
+                if (store.planExcludes.includes(pat)) store.planExcludes = store.planExcludes.filter((x) => x !== pat);
+                else store.planExcludes = [...store.planExcludes, pat];
+                refresh?.();
+                break;
+              }
+              case "plan:exadd": {
+                const v = (store.form["plan-exadd"] ?? "").trim();
+                if (v && !store.planExcludes.includes(v)) store.planExcludes = [...store.planExcludes, v];
+                store.form["plan-exadd"] = "";
+                refresh?.();
+                break;
+              }
+              case "plan:exrm": {
+                store.planExcludes = store.planExcludes.filter((x) => x !== _data.path);
+                refresh?.();
+                break;
+              }
+              case "pw:toggle": {
+                const id = _data.id ?? "";
+                store.pwShown[id] = !store.pwShown[id];
+                refresh?.();
+                break;
+              }
               case "target:test": {
                 const t = store.targets[store.selectedTargetIdx ?? 0];
                 if (!t) { toast("select a target row first", "warn"); break; }
@@ -809,6 +959,36 @@ export const appModule: AppModule = {
             inputSchema: { type: "object", properties: {} },
           },
           handler: () => jsonResult({ html: shellHtml() }),
+        },
+        {
+          def: {
+            name: "ui_key",
+            description:
+              "Inject a key event into the doc through the same path OS key events take " +
+              "(focus traversal, text input, Enter/Space activation). 'key' is a W3C " +
+              "UI-Events key string ('Tab', 'Enter', ' ', 'a'…); 'text' inserts into " +
+              "inputs; 'shift' sends Shift+key.",
+            inputSchema: {
+              type: "object",
+              properties: {
+                key: { type: "string" },
+                code: { type: "string" },
+                text: { type: "string" },
+                up: { type: "boolean" },
+                shift: { type: "boolean" },
+              },
+              required: ["key"],
+            },
+          },
+          handler: (p) => {
+            if (!uiKey) return jsonResult({ ok: false, error: "ui not mounted" });
+            uiKey(!p.up, String(p.key), {
+              code: p.code as string | undefined,
+              text: p.text as string | undefined,
+              mods: p.shift ? ["Shift"] : undefined,
+            });
+            return jsonResult({ ok: true });
+          },
         },
       ],
     }),

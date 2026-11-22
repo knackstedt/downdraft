@@ -7,6 +7,7 @@
 
 import * as kit from "@downdraft/engine/libraries/html-ui-kit";
 import { PAGES, remoteTypeOptions, store, type PageId, type SunNode } from "./store";
+import type { Plan } from "./protocol";
 
 // Anableps-derived design system: deep-ink dark, teal accent, mono stat
 // chrome. KIT_CSS supplies --dd-* tokens; we re-map them here so the kit
@@ -46,6 +47,8 @@ export const APP_CSS = `
   .rd-nav { display:flex; align-items:center; gap:10px; padding:8px 10px;
     border-radius:7px; color:var(--dd-dim); font-size:13px; }
   .rd-nav:hover { background:var(--dd-panel); color:var(--dd-text); }
+  .rd-nav:focus { outline:1px solid var(--dd-accent); outline-offset:-1px;
+    background:var(--dd-panel); color:var(--dd-text); }
   .rd-nav[data-on="true"] { background:var(--dd-accent-bg); color:var(--dd-accent); }
   .rd-navicon { width:18px; display:flex; align-items:center; justify-content:center; }
   .rd-navicon svg { display:block; }
@@ -59,8 +62,28 @@ export const APP_CSS = `
   .rd-topbar { display:flex; align-items:center; gap:12px; padding:12px 20px;
     border-bottom:1px solid var(--dd-line); background:var(--dd-panel); min-height:52px; }
   .rd-title { font-size:15px; font-weight:bold; }
+  .rd-sub { font-size:11px; color:var(--dd-faint); }
   .rd-spacer { flex:1; }
   .rd-topstat { font-family:var(--rd-mono); font-size:12px; color:var(--dd-dim); }
+  /* Running-job chip — visible on every page so a backup never looks dead. */
+  .rd-jobchip { display:flex; align-items:center; gap:8px; padding:5px 12px;
+    background:var(--dd-accent-bg); border:1px solid var(--dd-accent);
+    border-radius:8px; }
+  .rd-jobchip-txt { font-size:11px; color:var(--dd-accent); max-width:260px;
+    overflow:hidden; white-space:nowrap; }
+  .rd-jobchip-bar { width:90px; }
+  .rd-card-big { font-size:22px; font-family:var(--rd-mono); color:var(--dd-text); }
+  .rd-statcard { min-width:150px; flex:0 1 auto; }
+  /* Masked password field + reveal toggle. */
+  .rd-pwrow { display:flex; gap:6px; align-items:stretch; }
+  .rd-pweye { padding:5px 10px; font-size:10px; color:var(--dd-dim);
+    min-width:42px; text-align:center; }
+  /* Exclusion chips in the plan modal. */
+  .rd-chiprow { display:flex; flex-wrap:wrap; gap:6px; margin-bottom:6px; }
+  .rd-chip { padding:3px 9px; border-radius:10px; background:var(--dd-panel2);
+    border:1px solid var(--dd-line2); font-size:11px; color:var(--dd-dim); }
+  .rd-chip b { color:var(--dd-bad); font-weight:normal; }
+  .rd-chip:hover { border-color:var(--dd-bad); }
   /* min-height:0 lets the content scroll inside the flex column instead of
      growing .rd-main past the viewport — without it the document overflow
      propagates to the viewport scroller and the WHOLE window (sidebar +
@@ -159,6 +182,18 @@ const NAV_ICONS: Record<PageId, string> = {
   settings: ICON(`<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/>`),
 };
 
+/** One-line explainers under each topbar title — the plan/snapshot/sync
+ *  distinction is the app's core vocabulary; every page names what it is. */
+const PAGE_SUBS: Record<PageId, string> = {
+  overview: "what's happening right now",
+  plans: "scheduled jobs that snapshot folders into a repository",
+  targets: "where backups live — repositories and remotes",
+  snapshots: "restore points created by backup jobs",
+  files: "browse snapshot contents and local disk usage",
+  sync: "keep a folder mirrored to a remote — no snapshots, no encryption",
+  settings: "daemon, binaries, and diagnostics",
+};
+
 const PAGE_TITLES: Record<PageId, string> = Object.fromEntries(
   PAGES.map((p) => [p.id, p.title])
 ) as Record<PageId, string>;
@@ -199,7 +234,7 @@ function popoverHtml(): string {
 
 function sidebarHtml(): string {
   const items = PAGES.map((p) =>
-    `<div class="rd-nav" data-action="nav" data-page="${p.id}" data-on="${store.page === p.id}" data-nav><span class="rd-navicon">${NAV_ICONS[p.id]}</span>${esc(p.title)}</div>`
+    `<div class="rd-nav" data-action="nav" data-page="${p.id}" data-on="${store.page === p.id}" data-nav tabindex="0"><span class="rd-navicon">${NAV_ICONS[p.id]}</span>${esc(p.title)}</div>`
   ).join("");
   const s = store.status;
   return `<div class="rd-side">
@@ -211,7 +246,7 @@ function sidebarHtml(): string {
     <div class="rd-sidefoot" id="rd-conn">
       <div class="rd-stat" data-s="${store.daemonConnected ? "ok" : "bad"}"><span>daemon</span><b>${store.daemonConnected ? `pid ${s?.pid ?? "up"}` : "offline"}</b></div>
       <div class="rd-stat"><span>repos</span><b>${s?.counts.repositories ?? store.repositories.length}</b></div>
-      <div class="rd-stat"><span>plans</span><b>${s?.counts.plans ?? store.plans.length}</b></div>
+      <div class="rd-stat"><span>jobs</span><b>${s?.counts.plans ?? store.plans.length}</b></div>
       <div class="rd-stat"><span>syncs</span><b>${s?.counts.syncs ?? store.syncs.length}</b></div>
     </div>
   </div>`;
@@ -219,8 +254,73 @@ function sidebarHtml(): string {
 
 // ── pages ──
 
+function schedText(p: Plan): string {
+  const r = p.schedule?.rule;
+  return !r ? "manual"
+    : r.kind === "interval" ? `every ${r.everyMinutes}m`
+    : r.kind === "hourly" ? "hourly"
+    : r.kind === "daily" ? `daily ${String(r.hour).padStart(2, "0")}:${String(r.minute).padStart(2, "0")}`
+    : "weekly";
+}
+
+/** Estimated next run — interval/hourly/daily only; null for manual. */
+function nextRunAt(p: Plan): number | null {
+  if (!p.enabled || !p.schedule?.rule) return null;
+  const r = p.schedule.rule;
+  const now = Date.now();
+  if (r.kind === "interval" && r.everyMinutes) return (p.lastRunAt ?? 0) + r.everyMinutes * 60_000;
+  if (r.kind === "hourly") return (p.lastRunAt ?? 0) + 3_600_000;
+  if (r.kind === "daily") {
+    const d = new Date();
+    d.setHours(r.hour ?? 2, r.minute ?? 0, 0, 0);
+    if (d.getTime() <= now) d.setDate(d.getDate() + 1);
+    return d.getTime();
+  }
+  return null;
+}
+
+function fmtWhen(ts: number | null | undefined): string {
+  if (!ts) return "—";
+  const d = Date.now() - ts;
+  if (d < 60_000) return "just now";
+  if (d < 3_600_000) return `${Math.round(d / 60_000)}m ago`;
+  if (d < 86_400_000) return `${Math.round(d / 3_600_000)}h ago`;
+  return new Date(ts).toLocaleDateString();
+}
+
+function fmtUntil(ts: number | null): string {
+  if (!ts) return "—";
+  const d = ts - Date.now();
+  if (d <= 0) return "due now";
+  if (d < 3_600_000) return `in ${Math.round(d / 60_000)}m`;
+  if (d < 86_400_000) return `in ${Math.round(d / 3_600_000)}h`;
+  return new Date(ts).toLocaleDateString();
+}
+
 function overviewPage(): string {
-  const jobs = store.jobs.filter((j) => j.state === "running" || j.state === "queued");
+  const running = store.jobs.filter((j) => j.state === "running" || j.state === "queued");
+  const recent = store.jobs
+    .filter((j) => j.state !== "running" && j.state !== "queued")
+    .sort((a, b) => (b.endedAt ?? b.startedAt) - (a.endedAt ?? a.startedAt))
+    .slice(0, 6);
+
+  // ── stat strip ──
+  const lastBackup = Math.max(0, ...store.plans.map((p) => p.lastRunAt ?? 0)) || null;
+  const nextRun = store.plans.map(nextRunAt).filter((t): t is number => t !== null).sort()[0] ?? null;
+  const lastFailed = recent.find((j) => j.state === "failed" || j.state === "cancelled");
+  const stats = `<div class="rd-cards">
+    <div class="rd-card rd-statcard"><div class="rd-card-t">Last backup</div>
+      <div class="rd-card-big">${lastBackup ? fmtWhen(lastBackup) : "never"}</div></div>
+    <div class="rd-card rd-statcard"><div class="rd-card-t">Next scheduled</div>
+      <div class="rd-card-big">${fmtUntil(nextRun)}</div></div>
+    <div class="rd-card rd-statcard"><div class="rd-card-t">Backup jobs</div>
+      <div class="rd-card-big">${store.plans.length}</div>
+      <div class="rd-card-m">${store.plans.filter((p) => p.enabled).length} enabled</div></div>
+    <div class="rd-card rd-statcard"><div class="rd-card-t">Repositories</div>
+      <div class="rd-card-big">${store.repositories.length}</div>
+      <div class="rd-card-m">${store.targets.length} remote${store.targets.length === 1 ? "" : "s"}</div></div>
+  </div>`;
+
   const banners = [
     ...store.passwordDue.map((id) => {
       const repo = store.repositories.find((r) => r.id === id);
@@ -235,33 +335,52 @@ function overviewPage(): string {
           <div class="rd-card-t">Storage warning</div>
           <div class="rd-card-m">${esc(store.storageWarn)}</div></div>`]
       : []),
+    ...(lastFailed
+      ? [`<div class="rd-card" data-alert="warn">
+          <div class="rd-card-t">Last job ${esc(lastFailed.state)}</div>
+          <div class="rd-card-m">${esc(lastFailed.error || lastFailed.message || "")}</div></div>`]
+      : []),
   ].join("");
-  const planCards = store.plans.map((p) => {
-    const repo = store.repositories.find((r) => r.id === p.repositoryId);
-    const r = p.schedule?.rule;
-    const sched = !r ? "manual"
-      : r.kind === "interval" ? `every ${r.everyMinutes}m`
-      : r.kind === "hourly" ? "hourly"
-      : r.kind === "daily" ? `daily ${r.hour}:${String(r.minute).padStart(2, "0")}`
-      : `weekly`;
-    const last = p.lastRunAt ? new Date(p.lastRunAt).toLocaleString() : "never";
-    return `<div class="rd-card">
-      <div class="rd-card-t">${esc(p.name)}</div>
-      <div class="rd-card-m">${p.sources.length} source${p.sources.length === 1 ? "" : "s"} → ${esc(repo?.name ?? "?")}</div>
-      <div class="rd-card-m">${sched} · last ${last} · keep ≥${p.retention.minCount}${p.retention.maxAgeDays ? ` · ≤${p.retention.maxAgeDays}d` : ""}</div>
-    </div>`;
-  }).join("");
-  const active = jobs.length
-    ? `<div class="rd-cards">${jobs.map((j) => `<div class="rd-card"><div class="rd-card-t">${esc(j.kind)}</div>
+
+  const active = running.length
+    ? `<div class="rd-cards">${running.map((j) => `<div class="rd-card"><div class="rd-card-t">${esc(jobLabel(j))}</div>
         ${kit.progressBar({ value: j.progress * 100 })}
         <div class="rd-card-m">${esc(j.message)}</div></div>`).join("")}</div>`
-    : `<div class="rd-empty">No jobs running.</div>`;
-  return `${banners ? `<div class="rd-cards">${banners}</div>` : ""}
-    ${kit.sectionLabel("Active jobs")}
+    : `<div class="rd-empty">Nothing running — backups show here while they work.</div>`;
+
+  const planRows = store.plans.map((p) => {
+    const repo = store.repositories.find((r) => r.id === p.repositoryId);
+    const lastJob = store.jobs.filter((j) => j.planId === p.id && j.state !== "running" && j.state !== "queued")
+      .sort((a, b) => (b.endedAt ?? b.startedAt) - (a.endedAt ?? a.startedAt))[0];
+    const st = !p.enabled ? "paused"
+      : lastJob?.state === "failed" ? "failed"
+      : p.lastRunAt ? "ok" : "never run";
+    return [p.name, schedText(p), fmtWhen(p.lastRunAt), fmtUntil(nextRunAt(p)), repo?.name ?? "?", st];
+  });
+
+  const recentRows = recent.map((j) => {
+    const plan = store.plans.find((p) => p.id === j.planId);
+    return [j.kind, plan?.name ?? j.planId?.slice(0, 8) ?? "—",
+      fmtWhen(j.endedAt ?? j.startedAt), j.state];
+  });
+
+  return `${banners ? `<div class="rd-cards">${banners}</div>${kit.spacer(10)}` : ""}
+    ${stats}
+    ${kit.spacer(14)}
+    ${kit.sectionLabel("Running now")}
     ${active}
+    ${kit.spacer(14)}
+    ${kit.sectionLabel("Backup jobs")}
+    ${planRows.length
+      ? kit.dataTable({ cols: ["Job", "Schedule", "Last run", "Next", "Repository", "Status"], rows: planRows })
+      : `<div class="rd-empty">No backup jobs yet — create one to start protecting your files.</div>`}
     ${kit.spacer(8)}
-    ${kit.sectionLabel("Backup plans")}
-    ${planCards ? `<div class="rd-cards">${planCards}</div>` : `<div class="rd-empty">No plans yet — create one on the Plans page.</div>`}`;
+    <div class="dd-row" style="gap:8px">
+      ${kit.button({ id: "btn-new-plan", label: "New Backup Job…", kind: "accent", action: "plan:new" })}
+      ${kit.button({ id: "btn-new-repo-ov", label: "New Repository…", action: "repo:new" })}
+    </div>
+    ${recentRows.length ? `${kit.spacer(14)}${kit.sectionLabel("Recent activity")}
+      ${kit.dataTable({ cols: ["Job kind", "Job", "Finished", "Result"], rows: recentRows })}` : ""}`;
 }
 
 function plansPage(): string {
@@ -269,13 +388,19 @@ function plansPage(): string {
     p.name,
     p.sources.map((s) => s.path).join(", "),
     store.repositories.find((r) => r.id === p.repositoryId)?.name ?? "?",
+    schedText(p),
     p.enabled ? "on" : "off",
   ]);
   return `${store.plans.length
-      ? kit.dataTable({ id: "plans-table", cols: ["Name", "Sources", "Repository", "State"], rows })
-      : `<div class="rd-empty">No backup plans configured.</div>`}
+      ? kit.dataTable({ id: "plans-table", cols: ["Name", "Sources", "Repository", "Schedule", "State"], rows, selected: store.selectedPlanIdx })
+      : `<div class="rd-empty">No backup jobs yet — a job snapshots a folder into a repository on a schedule.</div>`}
     ${kit.spacer(8)}
-    ${kit.button({ id: "btn-new-plan", label: "New Plan…", kind: "accent", action: "plan:new" })}`;
+    <div class="dd-row" style="gap:8px">
+      ${kit.button({ id: "btn-new-plan", label: "New Job…", kind: "accent", action: "plan:new" })}
+      ${kit.button({ id: "btn-edit-plan", label: "Edit…", action: "plan:edit", disabled: !store.plans.length })}
+      ${kit.button({ id: "btn-run-plan", label: "Run now", action: "plan:run", disabled: !store.plans.length })}
+      ${kit.button({ id: "btn-del-plan", label: "Delete…", kind: "danger", action: "plan:delete", disabled: !store.plans.length })}
+    </div>`;
 }
 
 function targetsPage(): string {
@@ -322,7 +447,7 @@ function snapshotsPage(): string {
     s.id.slice(0, 10),
   ]);
   if (!store.plans.length) {
-    return `<div class="rd-empty">No backup plans yet — snapshots appear here after a plan runs. Create one on the Plans page.</div>`;
+    return `<div class="rd-empty">No backup jobs yet — snapshots appear here after a job runs. Create one on the Backup Jobs page.</div>`;
   }
   const list = store.snapshotsLoading
     ? `<div class="rd-empty">${kit.spinner({})} loading…</div>`
@@ -330,8 +455,8 @@ function snapshotsPage(): string {
       ? kit.dataTable({ id: "snap-table", cols: ["When", "Source", "Size", "Files", "ID"], rows })
       : `<div class="rd-empty">${store.snapshotsPlanId ? "No snapshots for this plan." : "Select a plan to see its snapshots."}</div>`;
   return `<div class="dd-row" style="gap:8px;align-items:center">
-      ${kit.label("Plan:")}
-      ${rdDropdown({ id: "snap-plan", options: planOpts, selected: store.snapshotsPlanId ? selIdx : undefined, placeholder: "Select plan…" })}
+      ${kit.label("Job:")}
+      ${rdDropdown({ id: "snap-plan", options: planOpts, selected: store.snapshotsPlanId ? selIdx : undefined, placeholder: "Select backup job…" })}
       ${kit.button({ id: "btn-snap-refresh", label: "Refresh", action: "snap:refresh", disabled: !store.snapshotsPlanId })}
     </div>
     ${kit.spacer(8)}
@@ -432,7 +557,7 @@ function settingsPage(): string {
       ["kopia binary", s?.kopiaBin ?? "not found"],
       ["rclone binary", s?.rcloneBin ?? "not found"],
       ["Repositories", String(s?.counts.repositories ?? 0)],
-      ["Plans", String(s?.counts.plans ?? 0)],
+      ["Backup jobs", String(s?.counts.plans ?? 0)],
       ["Targets", String(s?.counts.targets ?? 0)],
     ])}
     ${kit.spacer(8)}
@@ -452,24 +577,57 @@ export function pageInnerHtml(page: PageId): string {
 }
 
 export function shellHtml(): string {
-  const running = store.jobs.filter((j) => j.state === "running" || j.state === "queued").length;
-  return `<div class="rd-shell">
+  const runningJobs = store.jobs.filter((j) => j.state === "running" || j.state === "queued");
+  const job = runningJobs[0];
+  const more = runningJobs.length > 1 ? ` +${runningJobs.length - 1}` : "";
+  const jobChip = job
+    ? `<div class="rd-jobchip" title="${esc(job.message || job.kind)}">
+        ${kit.spinner({ size: 12 })}
+        <div class="rd-jobchip-txt">${esc(jobLabel(job))}${more}</div>
+        ${job.progress > 0 ? `<div class="rd-jobchip-bar">${kit.progressBar({ value: job.progress * 100 })}</div>` : ""}
+      </div>`
+    : "";
+  const shell = `<div class="rd-shell">
     ${sidebarHtml()}
     <div class="rd-main">
       <div class="rd-topbar">
         <div class="rd-title">${esc(PAGE_TITLES[store.page])}</div>
+        <div class="rd-sub">${esc(PAGE_SUBS[store.page])}</div>
         <div class="rd-spacer"></div>
-        ${running ? `<div class="rd-topstat" style="color:var(--dd-accent)">jobs: ${running} active</div>` : ""}
+        ${jobChip}
         <div class="rd-topstat">${new Date().toLocaleDateString(undefined, { weekday: "short" })} ${new Date().toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" })}</div>
       </div>
       <div class="dd-scroll rd-content" id="rd-page" data-kit="scroll" data-id="rd-page">${pageInnerHtml(store.page)}</div>
     </div>
-  </div>${modalHtml()}${popoverHtml()}`;
+  </div>`;
+  // Focus trap: while a modal is open the shell behind it must not be
+  // tabbable — demote its custom tabindex controls.
+  const guarded = store.modal ? shell.replaceAll('tabindex="0"', 'tabindex="-1"') : shell;
+  return `${guarded}${modalHtml()}${popoverHtml()}`;
 }
 
+function jobLabel(j: { kind: string; planId?: string; message: string }): string {
+  if (j.kind === "backup") {
+    const plan = store.plans.find((p) => p.id === j.planId);
+    if (plan) return `Backing up ${plan.name}…`;
+    return "Backing up…";
+  }
+  return j.message || `${j.kind}…`;
+}
+
+/** Password field — Blitz has no type=password masking, so the app masks:
+ *  the input only ever displays "•"×len (or the real text when the eye
+ *  toggle is on); the real value lives in store.pwReal. Registration in
+ *  pwFields happens here so onChange can recognize masked fields. */
 function pwInput(id: string, label: string): string {
+  store.pwFields.add(id);
+  const shown = store.pwShown[id] === true;
+  const display = shown ? (store.pwReal[id] ?? "") : "•".repeat((store.pwReal[id] ?? "").length);
   return `<div class="dd-field"><div class="dd-lbl">${esc(label)}</div>` +
-    `<input class="dd-input" id="${id}" data-kit="input" data-id="${id}" type="password" style="width:280px"></div>`;
+    `<div class="rd-pwrow">` +
+    `<input class="dd-input" id="${id}" data-kit="input" data-id="${id}" type="text" value="${esc(display)}" style="width:246px">` +
+    `<div class="dd-btn rd-pweye" data-action="kit:press" data-verb="pw:toggle" data-id="${esc(id)}" tabindex="0">${shown ? "hide" : "show"}</div>` +
+    `</div></div>`;
 }
 
 /** Sentinel appended to remote pickers — choosing it expands the remote
@@ -483,11 +641,18 @@ function remoteFormHtml(forRclone = false): string {
   const types = remoteTypeOptions(!forRclone);
   const tIdx = Number(store.form["remote-type-i"] ?? 0);
   const sel = types[tIdx];
-  const fields = sel ? sel.params.map((p) =>
-    p.secret
-      ? pwInput(`rp-${p.key}`, p.label + (p.optional ? " (optional)" : ""))
-      : kit.textInput({ id: `rp-${p.key}`, label: p.label + (p.optional ? " (optional)" : ""), value: store.form[`rp-${p.key}`] ?? "", width: 280 })
-  ).join("") : "";
+  const fields = sel ? sel.params
+    // The 2FA field only appears once the backend demands it — asking
+    // up-front confuses users without 2FA enabled.
+    .filter((p) => p.key !== "2fa" || store.need2fa)
+    .map((p) => {
+      const lbl = p.key === "2fa" && store.need2fa
+        ? "Two-factor code (required — enter the current 6-digit code)"
+        : p.label + (p.optional ? " (optional)" : "");
+      return p.secret
+        ? pwInput(`rp-${p.key}`, lbl)
+        : kit.textInput({ id: `rp-${p.key}`, label: lbl, value: store.form[`rp-${p.key}`] ?? "", width: 280 });
+    }).join("") : "";
   const browseRow = sel?.type === "local"
     ? `<div class="dd-row">${kit.button({ id: "rp-browse", label: "Browse…", action: "rp:browse" })}</div>`
     : "";
@@ -522,12 +687,15 @@ function remotePickerHtml(ddId: string, idxKey: string): string {
 
 /** Wrap tall modal bodies so they scroll inside the fixed-height dialog. */
 function modalBody(html: string): string {
-  return `<div style="max-height:430px;overflow-y:auto;padding-right:4px">${html}</div>`;
+  return `<div style="height:min(600px,calc(100vh - 260px));overflow-y:auto;padding-right:4px">${html}</div>`;
 }
 
 function modalHtml(): string {
   const err = store.formError ? kit.fieldError(store.formError) : "";
-  const foot = `<div class="dd-row" style="gap:8px;justify-content:flex-end;margin-top:12px">
+  const foot = `${store.busy && (store.busyLabel || store.remoteProgress)
+      ? `<div class="dd-row" style="gap:8px;align-items:center;margin-top:8px">${kit.spinner({ size: 12 })}<div class="dd-label" style="font-size:11px">${esc(store.busyLabel || store.remoteProgress)}</div></div>`
+      : ""}
+    <div class="dd-row" style="gap:8px;justify-content:flex-end;margin-top:12px">
     ${kit.button({ id: "modal-cancel", label: "Cancel", action: "modal:cancel" })}
     ${kit.button({ id: "modal-ok", label: store.busy ? "Working…" : "OK", kind: "accent", action: "modal:ok", disabled: store.busy })}
   </div>`;
@@ -549,8 +717,20 @@ function modalHtml(): string {
     }
     case "new-remote":
       return kit.modal({ id: "modal", title: "Add Remote", open: true, html: modalBody(remoteFormHtml() + err) + foot });
-    case "new-plan":
-      return kit.modal({ id: "modal", title: "New Backup Plan", open: true, html:
+    case "new-plan": {
+      const editing = store.editingPlanId !== null;
+      const exChips = store.planExcludes.map((x) =>
+        `<div class="rd-chip" data-action="kit:press" data-verb="plan:exrm" data-path="${esc(x)}" title="remove">${esc(x)} <b>×</b></div>`).join("");
+      const scanRows = store.planScan
+        ? store.planScan.roots.slice(0, 10).map((n) => {
+            const excluded = store.planExcludes.some((x) => x === n.name || x === `${n.name}/**`);
+            return `<div class="dd-opt" data-action="kit:press" data-verb="plan:extoggle" data-path="${esc(n.name)}" data-on="${excluded}" tabindex="0">
+              <div class="dd-box">${excluded ? "✕" : ""}</div>
+              <div class="dd-lbl" style="flex:1">${esc(n.name)}/</div>
+              <div class="dd-lbl" style="font-family:var(--rd-mono)">${fmtBytes(n.size)}</div></div>`;
+          }).join("")
+        : "";
+      return kit.modal({ id: "modal", title: editing ? "Edit Backup Job" : "New Backup Job", open: true, html: modalBody(
         kit.textInput({ id: "plan-name", label: "Name", value: store.form["plan-name"] ?? "" }) +
         kit.textInput({ id: "plan-src", label: "Source folder", value: store.form["plan-src"] ?? "", width: 280 }) +
         `<div class="dd-row">${kit.button({ id: "src-browse", label: "Browse…", action: "src:browse" })}</div>` +
@@ -560,7 +740,27 @@ function modalHtml(): string {
         rdDropdown({ id: "plan-sched", options: ["manual", "hourly", "daily", "every N minutes"], selected: Number(store.form["plan-sched-i"] ?? 0) }) + `</div>` +
         kit.numberField({ id: "plan-sched-min", label: "Run every N minutes (when 'every N' selected)", value: store.form["plan-sched-min"] ?? "60", min: 5, max: 10080 }) +
         kit.numberField({ id: "plan-min", label: "Keep at least N snapshots", value: store.form["plan-min"] ?? "3", min: 1, max: 100 }) +
-        kit.numberField({ id: "plan-maxage", label: "Delete snapshots older than (days, 0 = keep)", value: store.form["plan-maxage"] ?? "0", min: 0, max: 36500 }) + err + foot });
+        kit.numberField({ id: "plan-maxage", label: "Delete snapshots older than (days, 0 = keep)", value: store.form["plan-maxage"] ?? "0", min: 0, max: 36500 }) +
+        `<div class="dd-field"><div class="dd-lbl">Folder exclusions</div>` +
+        (exChips ? `<div class="rd-chiprow">${exChips}</div>` : "") +
+        `<div class="dd-row" style="gap:8px;align-items:center">` +
+        kit.textInput({ id: "plan-exadd", placeholder: "path or pattern, e.g. node_modules/**", value: store.form["plan-exadd"] ?? "", width: 210 }) +
+        kit.button({ id: "plan-exaddbtn", label: "Exclude", action: "plan:exadd", disabled: !store.form["plan-exadd"] }) +
+        `</div>` +
+        `<div class="dd-row" style="gap:8px;align-items:center">` +
+        kit.button({ id: "plan-scan", label: store.busy ? "Scanning…" : "Scan folder sizes…", action: "plan:scan", disabled: !store.form["plan-src"] }) +
+        (store.planScan ? `<div class="dd-label" style="font-size:11px">${fmtBytes(store.planScan.total)} — click a folder to exclude it</div>` : "") +
+        `</div>` +
+        (store.planScan
+          ? `<div class="dd-row" style="gap:14px;align-items:flex-start;margin-top:6px">
+              <div>${sunburstSvg(store.planScan.roots, 190)}</div>
+              <div style="flex:1">${scanRows}</div></div>`
+          : "") +
+        `</div>` + err) + foot });
+    }
+    case "confirm":
+      return kit.modal({ id: "modal", title: store.modalPayload.title ?? "Are you sure?", open: true, html:
+        `<div class="dd-label">${esc(store.modalPayload.body ?? "")}</div>` + err + foot });
     case "restore": {
       const snapId = store.modalPayload.snapshotId ?? "";
       return kit.modal({ id: "modal", title: "Restore Snapshot", open: true, html:
@@ -619,3 +819,4 @@ function modalHtml(): string {
       return "";
   }
 }
+

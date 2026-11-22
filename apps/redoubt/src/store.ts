@@ -5,7 +5,7 @@
 
 import type { DaemonStatus, JobInfo, Plan, Repository, SnapshotInfo, SyncJob, Target } from "./protocol";
 
-export type ModalKind = "new-repo" | "new-plan" | "restore" | "unlock-repo" | "new-remote" | "browse" | "new-sync" | "recovery";
+export type ModalKind = "new-repo" | "new-plan" | "restore" | "unlock-repo" | "new-remote" | "browse" | "new-sync" | "recovery" | "confirm";
 
 /** Synthetic "local folder" target type appended to the daemon's list —
  * submits through target.addLocal rather than rclone config create. */
@@ -41,7 +41,7 @@ export type PageId = "overview" | "plans" | "targets" | "snapshots" | "files" | 
 
 export const PAGES: { id: PageId; title: string }[] = [
   { id: "overview", title: "Overview" },
-  { id: "plans", title: "Backup Plans" },
+  { id: "plans", title: "Backup Jobs" },
   { id: "targets", title: "Targets" },
   { id: "snapshots", title: "Snapshots" },
   { id: "files", title: "Files" },
@@ -75,6 +75,30 @@ class UiStore {
   form: Record<string, string> = {};
   formError: string | null = null;
   busy = false;
+  /** What the busy spinner is doing — shown under modal footers so slow
+   *  remote/auth operations don't look frozen. */
+  busyLabel = "";
+
+  /** Masked password fields: ids registered at render time, real values
+   *  keyed by id (the input itself only ever displays bullets). pwShown[id]
+   *  reveals the real text via the eye toggle. */
+  pwFields = new Set<string>();
+  pwReal: Record<string, string> = {};
+  pwShown: Record<string, boolean> = {};
+
+  /** Live status during remote creation (remote.progress events). */
+  remoteProgress = "";
+  /** rclone signalled 2FA — remote form shows the code prompt. */
+  need2fa = false;
+
+  /** Plans page: selected row + plan being edited (null = creating). */
+  selectedPlanIdx = 0;
+  editingPlanId: string | null = null;
+  /** Plan-modal folder scan + chosen exclusions (sunburst-fed). */
+  planScan: { total: number; roots: SunNode[] } | null = null;
+  planExcludes: string[] = [];
+  /** Confirm modal: verb to dispatch on OK. */
+  confirmVerb = "";
 
   /** Add-remote wizard: type catalog + OAuth progress. */
   remoteTypes: RemoteTypeDef[] = [];

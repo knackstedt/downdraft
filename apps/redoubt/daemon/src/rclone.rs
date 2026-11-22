@@ -94,7 +94,9 @@ pub async fn obscure(plain: &str) -> anyhow::Result<String> {
 /// `rclone config create <name> <type> k=v …` into our managed conf.
 pub async fn config_create(name: &str, rtype: &str, params: &HashMap<String, String>) -> anyhow::Result<()> {
     let mut cmd = base_cmd()?;
-    cmd.args(["config", "create", name, rtype]);
+    // --non-interactive makes backends fail fast (with a 2FA-required style
+    // error) instead of blocking on stdin prompts the daemon can't answer.
+    cmd.args(["config", "create", name, rtype, "--non-interactive"]);
     for (k, v) in params {
         if !v.is_empty() {
             cmd.arg(format!("{k}={v}"));

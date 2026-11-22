@@ -697,6 +697,7 @@ async fn dispatch(state: &Arc<DaemonState>, method: &str, params: &Value) -> any
             let rtype = p_str(params, "type")?.to_string();
             let params_map: std::collections::HashMap<String, String> =
                 serde_json::from_value(params.get("params").cloned().unwrap_or(json!({})))?;
+            state.emit("remote.progress", json!({ "stage": "obscure", "message": "Securing credentials…" }));
             // Obscure password-ish fields before they hit the conf file.
             let mut obscured = std::collections::HashMap::new();
             for (k, v) in &params_map {
@@ -709,7 +710,25 @@ async fn dispatch(state: &Arc<DaemonState>, method: &str, params: &Value) -> any
                     obscured.insert(k.clone(), v.clone());
                 }
             }
-            crate::rclone::config_create(&name, &rtype, &obscured).await?;
+            state.emit("remote.progress", json!({ "stage": "connect", "message": format!("Contacting {rtype} — first sign-in can take a minute…") }));
+            // Idempotent: a retry after a 2FA prompt (or a half-written
+            // stanza) must not die on "remote already exists".
+            let _ = crate::rclone::config_delete(&name).await;
+            if let Err(e) = crate::rclone::config_create(&name, &rtype, &obscured).await {
+                // Classify 2FA failures so the UI can prompt for the code
+                // and retry, instead of failing the whole setup.
+                let msg = format!("{e}");
+                let lower = msg.to_lowercase();
+                if lower.contains("2fa")
+                    || lower.contains("two-factor")
+                    || lower.contains("two factor")
+                    || lower.contains("second factor")
+                {
+                    return Ok(json!({ "need2fa": true, "error": msg }));
+                }
+                return Err(e);
+            }
+            state.emit("remote.progress", json!({ "stage": "done", "message": "Remote configured" }));
             let mut cfg = state.config.lock().unwrap();
             cfg.targets.push(crate::config::Target {
                 id: uuid::Uuid::new_v4().to_string(),

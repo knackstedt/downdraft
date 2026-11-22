@@ -1976,12 +1976,43 @@ pub unsafe extern "C" fn dd_osr_key(
             },
             text,
         };
+        // Keyboard activation: blitz-dom moves focus on Tab but never
+        // synthesizes a click for non-native elements (kit controls are
+        // divs), so Enter/Space on a focused widget did nothing. Dispatch a
+        // Click on the focused node — the same event pointer-up produces —
+        // unless it's a text input (keys belong to the editor there).
+        let activate = kind == 0
+            && match &event.key {
+                Key::Enter => true,
+                Key::Character(c) => c.as_str() == " ",
+                _ => false,
+            };
         let ui_event = if kind == 1 {
             UiEvent::KeyUp(event)
         } else {
             UiEvent::KeyDown(event)
         };
         dispatch(d, ui_event);
+        if activate {
+            // get_focussed_node_id falls back to the root element when nothing
+            // is focused — clicking the root on Enter is wrong (and crashed
+            // the driver), so skip when focus is just the root fallback.
+            let focused = d.doc.inner().get_focussed_node_id();
+            let root = d.doc.inner().try_root_element().map(|el| el.id);
+            if let Some(node_id) = focused.filter(|id| Some(*id) != root) {
+                let is_text_edit = d
+                    .doc
+                    .inner()
+                    .get_node(node_id)
+                    .and_then(|n| n.element_data())
+                    .is_some_and(|e| e.text_input_data().is_some());
+                if !is_text_edit {
+                    let (px, py) = d.pointer_pos;
+                    let ev = make_pointer_event(d, px, py, MouseEventButton::Main);
+                    dispatch_dom_event(d, DomEvent::new(node_id, DomEventData::Click(ev)));
+                }
+            }
+        }
         fold_redraw(d);
         0
     })
