@@ -228,16 +228,20 @@ describe.skipIf(!appAvailable(APP))("redoubt", () => {
         // 1) Fresh state: pick rclone → inline remote form renders directly.
         //    Clear leftovers from earlier runs so assertions are deterministic.
         let r = await drpc("plan.list");
-        for (const p of r.result as any[]) {
+        const plans = r.result as any[];
+        for (let pi = 0; pi < plans.length; pi++) {
+            const p = plans[pi];
             if (p.name !== "e2e-plan") await drpc("plan.delete", { id: p.id });
         }
         r = await drpc("repo.list");
-        for (const repo of (r.result as any[]).filter((x) => x.name !== "e2e-repo")) {
-            await drpc("repo.delete", { id: repo.id, deleteData: true });
+        const repos = (r.result as any[]).filter((x) => x.name !== "e2e-repo");
+        for (let ri = 0; ri < repos.length; ri++) {
+            await drpc("repo.delete", { id: repos[ri].id, deleteData: true });
         }
         r = await drpc("target.list");
-        for (const t of (r.result as any[]).filter((x) => x.kind === "rclone")) {
-            await drpc("target.remove", { id: t.id });
+        const rcloneTargets = (r.result as any[]).filter((x) => x.kind === "rclone");
+        for (let ti = 0; ti < rcloneTargets.length; ti++) {
+            await drpc("target.remove", { id: rcloneTargets[ti].id });
         }
         r = await act("repo:new");
         expect(r.modal).toBe("new-repo");

@@ -289,7 +289,8 @@ describe.skipIf(!LIB_OK)("RapierFfiBackend (native cdylib)", () => {
 
       b8.setIntegrationDt(0, 1 / 60);
       for (let i = 0; i < 180; i++) {
-        for (const w of wheels) {
+        for (let wi = 0; wi < wheels.length; wi++) {
+          const w = wheels[wi]!;
           b8.vehicleSetWheelInput(vehicle, w, { engineForce: 1800, steering: w < 2 ? 0.04 : 0 });
         }
         b8.vehicleUpdate(vehicle, 1 / 60);

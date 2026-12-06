@@ -944,7 +944,14 @@ pub extern "C" fn dd_vehicle_set_wheel_input(
     ffi(-1, || {
         with_manager(|m| match m.get_realm(realm_id) {
             Some(realm) => vehicle::set_wheel_input(
-                realm, vehicle_id, wheel_index, engine, brake, steering, friction_slip, side_friction,
+                realm,
+                vehicle_id,
+                wheel_index,
+                engine,
+                brake,
+                steering,
+                friction_slip,
+                side_friction,
             ),
             None => -1,
         })
