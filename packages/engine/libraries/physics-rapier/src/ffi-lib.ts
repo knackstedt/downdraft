@@ -22,7 +22,8 @@ import type {
     ContactManifold,
     Entity,
     IntersectionPair,
-    IslandInfo
+    IslandInfo,
+    VehicleWheelState
 } from "@downdraft/engine";
 import { dlopen, ptr, resolveNativeLibrary, type CFunction } from "@downdraft/platform-native";
 import { findPackageRoot } from "@downdraft/engine/platform/pkg-root";
@@ -99,6 +100,14 @@ const PHYSICS_SPEC: Record<string, CFunction> = {
   dd_char_set_collider_pos: { args: ["i32", "i32", "f32", "f32", "f32"], returns: "i32" },
   dd_char_move: { args: ["i32", "i32", "f32", "f32", "f32", "f32", "ptr", "ptr", "usize"], returns: "i32" },
 
+  dd_vehicle_create: { args: ["i32", "i32", "i32", "i32", "i32"], returns: "i32" },
+  dd_vehicle_destroy: { args: ["i32", "i32"], returns: "i32" },
+  dd_vehicle_add_wheel: { args: ["i32", "i32", "i32", "ptr"], returns: "i32" },
+  dd_vehicle_set_wheel_input: { args: ["i32", "i32", "i32", "f32", "f32", "f32", "f32", "f32"], returns: "i32" },
+  dd_vehicle_update: { args: ["i32", "i32", "f32"], returns: "i32" },
+  dd_vehicle_speed: { args: ["i32", "i32"], returns: "f32" },
+  dd_vehicle_wheel_state: { args: ["i32", "i32", "i32", "ptr", "ptr"], returns: "i32" },
+
   dd_create_joint: { args: ["i32", "i32", "i32", "i32", "i32", "ptr"], returns: "i32" },
   dd_destroy_joint: { args: ["i32", "i32"], returns: "i32" },
 
@@ -164,6 +173,9 @@ function buildLib(): FfiPhysicsLib {
   const rayOut = new Float32Array(8);
   const charOutF = new Float32Array(5);
   const charOutI = new Int32Array(17); // groundBodyId + up to 16 collision bodyIds
+  const vehicleWheelF = new Float32Array(18);
+  const vehicleStateF = new Float32Array(12);
+  const vehicleStateI = new Int32Array(1);
 
   // Contacts/intersections extraction buffers — grow on demand.
   let contactsI = new Int32Array(4096 * 3);
@@ -361,6 +373,10 @@ function buildLib(): FfiPhysicsLib {
     setAngularVelocityRaw(realmId, bodyId, x, y, z, wake) {
       s.dd_set_angvel(realmId, bodyId, x, y, z, wake ? 1 : 0);
     },
+    getAngularVelocityRaw(realmId, bodyId, out) {
+      s.dd_get_angvel(realmId, bodyId, ptr(out3));
+      out[0] = out3[0]; out[1] = out3[1]; out[2] = out3[2];
+    },
     isSleepingRaw(realmId, bodyId) {
       return s.dd_is_sleeping(realmId, bodyId) === 1;
     },
@@ -544,6 +560,61 @@ function buildLib(): FfiPhysicsLib {
         stepped: false,
         effectiveMovement: [charOutF[1], charOutF[2], charOutF[3]],
         collisions,
+      };
+    },
+
+    createVehicleController(realmId, bodyId, vehicleId, desc) {
+      s.dd_vehicle_create(realmId, vehicleId, bodyId, desc?.upAxis ?? 1, desc?.forwardAxis ?? 2);
+    },
+    destroyVehicleController(realmId, vehicleId) {
+      s.dd_vehicle_destroy(realmId, vehicleId);
+    },
+    vehicleAddWheel(realmId, vehicleId, wheelIndex, desc) {
+      vehicleWheelF.fill(Number.NaN);
+      vehicleWheelF[0] = desc.chassisConnection[0]; vehicleWheelF[1] = desc.chassisConnection[1]; vehicleWheelF[2] = desc.chassisConnection[2];
+      vehicleWheelF[3] = desc.direction[0]; vehicleWheelF[4] = desc.direction[1]; vehicleWheelF[5] = desc.direction[2];
+      vehicleWheelF[6] = desc.axle[0]; vehicleWheelF[7] = desc.axle[1]; vehicleWheelF[8] = desc.axle[2];
+      vehicleWheelF[9] = desc.suspensionRestLength;
+      vehicleWheelF[10] = desc.radius;
+      if (desc.maxSuspensionTravel !== undefined) vehicleWheelF[11] = desc.maxSuspensionTravel;
+      if (desc.suspensionStiffness !== undefined) vehicleWheelF[12] = desc.suspensionStiffness;
+      if (desc.suspensionCompression !== undefined) vehicleWheelF[13] = desc.suspensionCompression;
+      if (desc.suspensionDamping !== undefined) vehicleWheelF[14] = desc.suspensionDamping;
+      if (desc.maxSuspensionForce !== undefined) vehicleWheelF[15] = desc.maxSuspensionForce;
+      if (desc.frictionSlip !== undefined) vehicleWheelF[16] = desc.frictionSlip;
+      if (desc.sideFrictionStiffness !== undefined) vehicleWheelF[17] = desc.sideFrictionStiffness;
+      s.dd_vehicle_add_wheel(realmId, vehicleId, wheelIndex, ptr(vehicleWheelF));
+    },
+    vehicleSetWheelInput(realmId, vehicleId, wheelIndex, input) {
+      const nan = Number.NaN;
+      s.dd_vehicle_set_wheel_input(
+        realmId, vehicleId, wheelIndex,
+        input.engineForce ?? nan,
+        input.brake ?? nan,
+        input.steering ?? nan,
+        input.frictionSlip ?? nan,
+        input.sideFrictionStiffness ?? nan,
+      );
+    },
+    vehicleUpdate(realmId, vehicleId, dt) {
+      s.dd_vehicle_update(realmId, vehicleId, dt);
+    },
+    vehicleSpeed(realmId, vehicleId) {
+      return s.dd_vehicle_speed(realmId, vehicleId);
+    },
+    vehicleWheelState(realmId, vehicleId, wheelIndex): VehicleWheelState | null {
+      if (s.dd_vehicle_wheel_state(realmId, vehicleId, wheelIndex, ptr(vehicleStateF), ptr(vehicleStateI)) < 0) return null;
+      const groundId = vehicleStateI[0] ?? -1;
+      return {
+        inContact: (vehicleStateF[0] ?? 0) !== 0,
+        rotation: vehicleStateF[1] ?? 0,
+        forwardImpulse: vehicleStateF[2] ?? 0,
+        sideImpulse: vehicleStateF[3] ?? 0,
+        suspensionForce: vehicleStateF[4] ?? 0,
+        suspensionLength: vehicleStateF[5] ?? 0,
+        contactPoint: [vehicleStateF[6] ?? 0, vehicleStateF[7] ?? 0, vehicleStateF[8] ?? 0],
+        contactNormal: [vehicleStateF[9] ?? 0, vehicleStateF[10] ?? 0, vehicleStateF[11] ?? 0],
+        groundEntity: groundId >= 0 ? entityFor(realmId, groundId) : null,
       };
     },
 

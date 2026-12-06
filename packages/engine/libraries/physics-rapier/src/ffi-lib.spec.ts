@@ -251,4 +251,58 @@ describe.skipIf(!LIB_OK)("RapierFfiBackend (native cdylib)", () => {
       b7.destroy();
     });
   });
+
+  it("drives a raycast vehicle over a static floor", () => {
+    const b8 = new RapierFfiBackend();
+    return b8.init().then(() => {
+      b8.createRealm(realmConfig());
+      const floor = b8.createBody(0, { type: "static", position: [0, 0, 0], rotation: [0, 0, 0, 1] }, entity(9));
+      b8.addCollider(floor, { shape: { type: "box", halfExtents: [30, 0.5, 30] }, friction: 1 });
+      const chassis = b8.createBody(0, {
+        type: "dynamic",
+        position: [0, 1.1, 0],
+        rotation: [0, 0, 0, 1],
+        mass: 900,
+        canSleep: false,
+        angularDamping: 2,
+      }, entity(10));
+      b8.addCollider(chassis, { shape: { type: "box", halfExtents: [0.85, 0.28, 1.8] }, density: 1 });
+
+      const vehicle = b8.createVehicle(chassis, { upAxis: 1, forwardAxis: 2 });
+      const wheelDesc = (x: number, z: number) => ({
+        chassisConnection: [x, -0.2, z] as [number, number, number],
+        direction: [0, -1, 0] as [number, number, number],
+        axle: [-1, 0, 0] as [number, number, number],
+        suspensionRestLength: 0.35,
+        radius: 0.28,
+        maxSuspensionTravel: 0.18,
+        suspensionStiffness: 38,
+        suspensionCompression: 2.2,
+        suspensionDamping: 3.4,
+        maxSuspensionForce: 30000,
+        frictionSlip: 9,
+        sideFrictionStiffness: 1.4,
+      });
+      const wheels = [wheelDesc(0.8, 1.15), wheelDesc(-0.8, 1.15), wheelDesc(0.8, -1.15), wheelDesc(-0.8, -1.15)]
+        .map((d) => b8.vehicleAddWheel(vehicle, d));
+      expect(wheels).toEqual([0, 1, 2, 3]);
+
+      b8.setIntegrationDt(0, 1 / 60);
+      for (let i = 0; i < 180; i++) {
+        for (const w of wheels) {
+          b8.vehicleSetWheelInput(vehicle, w, { engineForce: 1800, steering: w < 2 ? 0.04 : 0 });
+        }
+        b8.vehicleUpdate(vehicle, 1 / 60);
+        b8.step(0, 1 / 60);
+      }
+
+      const pos: [number, number, number] = [0, 0, 0];
+      b8.getTranslationRaw(chassis, pos);
+      const state = b8.vehicleWheelState(vehicle, 0);
+      expect(state).not.toBeNull();
+      expect(Math.abs(pos[2])).toBeGreaterThan(2);
+      expect(Math.abs(b8.vehicleSpeed(vehicle))).toBeGreaterThan(1);
+      b8.destroy();
+    });
+  });
 });

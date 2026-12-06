@@ -198,6 +198,61 @@ export interface JointDesc {
 }
 
 // ---------------------------------------------------------------------------
+// Raycast vehicles
+// ---------------------------------------------------------------------------
+
+/** Creation options for a raycast vehicle. Axes use Rapier's axis indices:
+ *  0 = x, 1 = y, 2 = z. The default is y-up, z-forward. */
+export interface VehicleControllerDesc {
+  upAxis?: 0 | 1 | 2;
+  forwardAxis?: 0 | 1 | 2;
+}
+
+export interface VehicleControllerHandle {
+  realmId: number;
+  vehicleId: number;
+  body: PhysicsBody;
+}
+
+/** Static wheel setup. Positions/directions are chassis-local. */
+export interface VehicleWheelDesc {
+  chassisConnection: [number, number, number];
+  direction: [number, number, number];
+  axle: [number, number, number];
+  suspensionRestLength: number;
+  radius: number;
+  maxSuspensionTravel?: number;
+  suspensionStiffness?: number;
+  suspensionCompression?: number;
+  suspensionDamping?: number;
+  maxSuspensionForce?: number;
+  frictionSlip?: number;
+  sideFrictionStiffness?: number;
+}
+
+/** Per-tick wheel controls. Omitted fields keep their previous value. */
+export interface VehicleWheelInput {
+  engineForce?: number;
+  brake?: number;
+  steering?: number;
+  frictionSlip?: number;
+  sideFrictionStiffness?: number;
+}
+
+export interface VehicleWheelState {
+  inContact: boolean;
+  rotation: number;
+  forwardImpulse: number;
+  sideImpulse: number;
+  suspensionForce: number;
+  suspensionLength: number;
+  contactPoint: [number, number, number] | null;
+  contactNormal: [number, number, number] | null;
+  /** Entity owning the ground collider when resolvable, otherwise null. */
+  groundEntity: Entity | null;
+}
+
+// ---------------------------------------------------------------------------
 // Islands (load shedding)
 // ---------------------------------------------------------------------------
 
@@ -373,6 +428,8 @@ export interface PhysicsBackend {
   setLinearVelocityRaw(body: PhysicsBody, x: number, y: number, z: number, wakeUp: boolean): void;
   /** Scalar setAngularVelocity. */
   setAngularVelocityRaw(body: PhysicsBody, x: number, y: number, z: number, wakeUp: boolean): void;
+  /** Scalar getAngularVelocity — writes into out[0..2]. */
+  getAngularVelocityRaw?(body: PhysicsBody, out: [number, number, number]): void;
   /** Scalar sleeping check — single boolean, no alloc. */
   isSleepingRaw(body: PhysicsBody): boolean;
 
@@ -455,6 +512,15 @@ export interface PhysicsBackend {
   characterMove(handle: CharacterControllerHandle, desiredMovement: [number, number, number], dt: number): CharacterMoveResult;
   /** Set the world position of a character controller's parentless collider. */
   setCharacterColliderPosition(handle: CharacterControllerHandle, pos: [number, number, number]): void;
+
+  /** High-level vehicle API — allocates per-realm vehicle and wheel ids. */
+  createVehicle?(body: PhysicsBody, desc?: VehicleControllerDesc): VehicleControllerHandle;
+  destroyVehicle?(handle: VehicleControllerHandle): void;
+  vehicleAddWheel?(handle: VehicleControllerHandle, desc: VehicleWheelDesc): number;
+  vehicleSetWheelInput?(handle: VehicleControllerHandle, wheelIndex: number, input: VehicleWheelInput): void;
+  vehicleUpdate?(handle: VehicleControllerHandle, dt: number): void;
+  vehicleSpeed?(handle: VehicleControllerHandle): number;
+  vehicleWheelState?(handle: VehicleControllerHandle, wheelIndex: number): VehicleWheelState | null;
 
   createJoint(realmId: number, parentBody: PhysicsBody, childBody: PhysicsBody, desc: JointDesc): number;
   destroyJoint(realmId: number, jointId: number): void;
