@@ -31,6 +31,9 @@ interface AudioLib {
   pause(soundId: number): number;
   resume(soundId: number): number;
   setVolume(soundId: number, volume: number): number;
+  /** Absent when the loaded .so predates the playback-rate/panning exports. */
+  setPlaybackRate?(soundId: number, rate: number): number;
+  setPanning?(soundId: number, pan: number): number;
   setMasterVolume(volume: number): number;
   update(): number;
   isPlaying(soundId: number): number;
@@ -67,7 +70,18 @@ async function loadAudioLib(): Promise<AudioLib | null> {
       dd_audio_update: { args: [], returns: "i32" },
       dd_audio_is_playing: { args: ["i32"], returns: "i32" },
     }).symbols;
-    log.info("audio-kira", `Native audio backend: ${libPath}`);
+    // Optional exports — a stale .so lacking them still gives a working lib.
+    const ext: { setPlaybackRate?: AudioLib["setPlaybackRate"]; setPanning?: AudioLib["setPanning"] } = {};
+    try {
+      const s2 = dlopen(libPath, {
+        dd_audio_set_playback_rate: { args: ["i32", "f64"], returns: "i32" },
+        dd_audio_set_panning: { args: ["i32", "f32"], returns: "i32" },
+      }).symbols;
+      ext.setPlaybackRate = (id, rate) => s2.dd_audio_set_playback_rate(id, rate);
+      ext.setPanning = (id, pan) => s2.dd_audio_set_panning(id, pan);
+    } catch {
+      log.warn("audio-kira", "Native lib lacks playback-rate/panning exports — pitch and pan will be no-ops.");
+    }
     return {
       init: (sr, bs) => s.dd_audio_init(sr, bs),
       destroy: () => s.dd_audio_destroy(),
@@ -79,6 +93,8 @@ async function loadAudioLib(): Promise<AudioLib | null> {
       pause: (id) => s.dd_audio_pause(id),
       resume: (id) => s.dd_audio_resume(id),
       setVolume: (id, v) => s.dd_audio_set_volume(id, v),
+      setPlaybackRate: ext.setPlaybackRate,
+      setPanning: ext.setPanning,
       setMasterVolume: (v) => s.dd_audio_set_master_volume(v),
       update: () => s.dd_audio_update(),
       isPlaying: (id) => s.dd_audio_is_playing(id),
@@ -100,6 +116,40 @@ const FORMAT_MAP: Record<AudioFormat, number> = {
   mp3: 2,
   flac: 3,
 };
+
+/**
+ * Container sniffing — the asset loader round-trips whole encoded files
+ * (header bytes included), but synthesized buffers arrive as raw f32 PCM
+ * with no container. Symphonia probes the bytes, so raw PCM has to be
+ * wrapped in a RIFF/WAVE header or decode silently fails.
+ */
+function looksLikeContainer(bytes: Uint8Array): boolean {
+  if (bytes.byteLength < 4) return false;
+  const b = bytes;
+  const tag = (b[0]! << 24) | (b[1]! << 16) | (b[2]! << 8) | b[3]!;
+  if (tag === 0x52494646 || tag === 0x4f676753 || tag === 0x664c6143) return true; // RIFF / OggS / fLaC
+  if ((tag >>> 8) === 0x494433) return true; // "ID3" — tagged mp3
+  return b[0] === 0xff && (b[1]! & 0xe0) === 0xe0; // mp3 frame sync
+}
+
+/** Wrap f32 PCM in a minimal RIFF/WAVE header (format tag 3 = IEEE float). */
+function encodeWavF32(samples: Float32Array, sampleRate: number, channels: number): Uint8Array {
+  const dataBytes = samples.byteLength;
+  const out = new Uint8Array(44 + dataBytes);
+  const v = new DataView(out.buffer);
+  const wr = (off: number, s: string) => { for (let i = 0; i < s.length; i++) out[off + i] = s.charCodeAt(i); };
+  wr(0, "RIFF"); v.setUint32(4, 36 + dataBytes, true); wr(8, "WAVE");
+  wr(12, "fmt "); v.setUint32(16, 16, true);
+  v.setUint16(20, 3, true);                            // WAVE_FORMAT_IEEE_FLOAT
+  v.setUint16(22, channels, true);
+  v.setUint32(24, sampleRate, true);
+  v.setUint32(28, sampleRate * channels * 4, true);    // byte rate
+  v.setUint16(32, channels * 4, true);                 // block align
+  v.setUint16(34, 32, true);                           // bits per sample
+  wr(36, "data"); v.setUint32(40, dataBytes, true);
+  out.set(new Uint8Array(samples.buffer, samples.byteOffset, samples.byteLength), 44);
+  return out;
+}
 
 const CHANNEL_VOLUMES: Record<AudioChannel, number> = {
   master: 1.0,
@@ -158,13 +208,16 @@ export class KiraAudioBackend implements AudioBackend {
 
   loadBuffer(desc: AudioBufferDesc): void {
     const id = String(this.nextBufferId++);
-    const data = desc.samples.buffer;
     const format = typeof desc.format === "string" ? desc.format : "wav";
     const samples = desc.samples;
 
     let nativeBufferId = -1;
     if (this.lib) {
-      const result = this.lib.loadBuffer(new Uint8Array(data), FORMAT_MAP[format as AudioFormat] ?? 0);
+      let data = new Uint8Array(samples.buffer, samples.byteOffset, samples.byteLength);
+      if (!looksLikeContainer(data)) {
+        data = encodeWavF32(samples, desc.sampleRate ?? 44100, desc.channels ?? 2);
+      }
+      const result = this.lib.loadBuffer(data, FORMAT_MAP[format as AudioFormat] ?? 0);
       if (result > 0) {
         nativeBufferId = result;
       }
@@ -232,6 +285,10 @@ export class KiraAudioBackend implements AudioBackend {
         if (nativeSoundId > 0 && (handle.volume ?? 1.0) !== effectiveVol) {
           this.lib.setVolume(nativeSoundId, effectiveVol);
         }
+        if (nativeSoundId > 0) {
+          if ((handle.pitch ?? 1) !== 1) this.lib.setPlaybackRate?.(nativeSoundId, handle.pitch!);
+          if (handle.pan) this.lib.setPanning?.(nativeSoundId, handle.pan);
+        }
       }
     }
 
@@ -289,10 +346,22 @@ export class KiraAudioBackend implements AudioBackend {
     }
   }
 
-  setSourcePitch(_sourceId: number, _pitch: number): void {
+  setSourcePitch(sourceId: number, pitch: number): void {
+    const source = this.sources.get(sourceId);
+    if (!source) return;
+    source.handle.pitch = pitch;
+    if (this.lib && source.nativeSoundId > 0) {
+      this.lib.setPlaybackRate?.(source.nativeSoundId, pitch);
+    }
   }
 
-  setSourcePan(_sourceId: number, _pan: number): void {
+  setSourcePan(sourceId: number, pan: number): void {
+    const source = this.sources.get(sourceId);
+    if (!source) return;
+    source.handle.pan = pan;
+    if (this.lib && source.nativeSoundId > 0) {
+      this.lib.setPanning?.(source.nativeSoundId, pan);
+    }
   }
 
   setSourceLoop(sourceId: number, loop: boolean): void {

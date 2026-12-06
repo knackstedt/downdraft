@@ -3,7 +3,7 @@ mod mixer;
 mod source;
 
 use engine::AudioEngine;
-use std::os::raw::{c_float, c_int};
+use std::os::raw::{c_double, c_float, c_int};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::Mutex;
 
@@ -143,6 +143,32 @@ pub extern "C" fn dd_audio_set_volume(sound_id: c_int, volume: c_float) -> c_int
             None => return -1,
         };
         source::set_volume(state, sound_id, volume);
+        0
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn dd_audio_set_playback_rate(sound_id: c_int, rate: c_double) -> c_int {
+    ffi(|| {
+        let mut state = AUDIO_STATE.lock().unwrap();
+        let state = match state.as_mut() {
+            Some(s) => s,
+            None => return -1,
+        };
+        source::set_playback_rate(state, sound_id, rate);
+        0
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn dd_audio_set_panning(sound_id: c_int, pan: c_float) -> c_int {
+    ffi(|| {
+        let mut state = AUDIO_STATE.lock().unwrap();
+        let state = match state.as_mut() {
+            Some(s) => s,
+            None => return -1,
+        };
+        source::set_panning(state, sound_id, pan);
         0
     })
 }
