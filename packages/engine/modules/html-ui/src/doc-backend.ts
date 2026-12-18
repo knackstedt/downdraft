@@ -106,6 +106,12 @@ interface DocState {
   watchSels: string[];
   /** JSON snapshot of the last-emitted watched rects (dedupe). */
   watchLast: string;
+  /** Caret geometry last synchronized to the host — frames and caret
+   *  messages both update it. "" means no active caret. */
+  caretLast: string;
+  /** Set after input/mutations that may have moved the caret; the pump
+   *  emits a caret-only message when no frame carried the new geometry. */
+  caretCheck: boolean;
 }
 
 // Bound-buffer header (u32 indices) — mirrors BoundBuf layout in lib.rs.
@@ -211,15 +217,57 @@ export function createDocCore(emit: (m: WorkerToUi) => void, gpuHooks?: DocGpuHo
     emit({ type: "watched", id, rects });
   }
 
-  /** Emit a frame message describing what frame_into()/refresh_into() wrote. */
+  function caretKey(c: { x: number; y: number; w: number; h: number } | null): string {
+    return c ? `${c.x},${c.y},${c.w},${c.h}` : "";
+  }
+
+  /** Read caret geometry for a raster frame and mark it synchronized. */
+  function syncCaret(s: DocState): { x: number; y: number; w: number; h: number } | undefined {
+    const c = s.doc.caretRect();
+    s.caretLast = caretKey(c);
+    return c ?? undefined;
+  }
+
+  /** Caret-only movement produces no pixel damage when the in-raster caret
+   *  is transparent, so no frame is emitted for plain/word caret navigation.
+   *  After input or smooth-wheel scrolling, mirror the geometry over its
+   *  own channel — unless a frame in this same pump already carried it. */
+  function emitCaretIfChanged(id: string, s: DocState): void {
+    if (!s.caretCheck) return;
+    s.caretCheck = false;
+    const c = s.doc.caretRect();
+    const key = caretKey(c);
+    if (key === s.caretLast) return;
+    s.caretLast = key;
+    emit({ type: "caret", id, caret: c });
+  }
+
+  /** Emit a frame message describing what frame_into()/refresh_into() wrote.
+   *  Banded writes emit one message per band — the union bbox of sparse
+   *  changes (top readout + bottom status line) is nearly the whole doc,
+   *  and the host uploads whatever the message rect says. */
   function emitSabFrame(id: string, s: DocState): void {
     const u = s.sabU32!;
+    const seq = Atomics.load(u, H_SEQ);
+    const bands = s.doc.frameBands?.() ?? null;
+    if (bands && bands.length > 1) {
+      for (const b of bands) {
+        emit({
+          type: "frame", id, seq,
+          x: b.x, y: b.y, w: b.w, h: b.h,
+          pw: u[H_PW], ph: u[H_PH], stride: u[H_STRIDE],
+          caret: syncCaret(s),
+        });
+      }
+      emitWatchedRects(id, s);
+      return;
+    }
     emit({
       type: "frame", id,
-      seq: Atomics.load(u, H_SEQ),
+      seq,
       x: u[H_X], y: u[H_Y], w: u[H_W], h: u[H_H],
       pw: u[H_PW], ph: u[H_PH], stride: u[H_STRIDE],
-      caret: s.doc.caretRect() ?? undefined,
+      caret: syncCaret(s),
     });
     emitWatchedRects(id, s);
   }
@@ -241,13 +289,19 @@ export function createDocCore(emit: (m: WorkerToUi) => void, gpuHooks?: DocGpuHo
       const pw = u[H_PW], ph = u[H_PH], stride = u[H_STRIDE];
       if (gpuView.isValid() && pw === g.w && ph === g.h) {
         try {
-          gpuView.queue.writeTexture(
-            { texture: g.tex, origin: [x, y, 0] },
-            s.sab!,
-            { offset: 64 + y * stride + x * 4, bytesPerRow: stride, rowsPerImage: h },
-            { width: w, height: h, depthOrArrayLayers: 1 },
-          );
-          emit({ type: "frame", id, x, y, w, h, pw, ph, gpu: true, texPtr: g.ptr, caret: s.doc.caretRect() ?? undefined });
+          const bands = s.doc.frameBands?.() ?? null;
+          const rects = bands && bands.length > 1 ? bands : [{ x, y, w, h }];
+          for (const b of rects) {
+            gpuView.queue.writeTexture(
+              { texture: g.tex, origin: [b.x, b.y, 0] },
+              s.sab!,
+              { offset: 64 + b.y * stride + b.x * 4, bytesPerRow: stride, rowsPerImage: b.h },
+              { width: b.w, height: b.h, depthOrArrayLayers: 1 },
+            );
+          }
+          for (const b of rects) {
+            emit({ type: "frame", id, x: b.x, y: b.y, w: b.w, h: b.h, pw, ph, gpu: true, texPtr: g.ptr, caret: syncCaret(s) });
+          }
           emitWatchedRects(id, s);
           return;
         } catch {
@@ -310,14 +364,21 @@ export function createDocCore(emit: (m: WorkerToUi) => void, gpuHooks?: DocGpuHo
     s.doc.wheel(s.wheelX * k, s.wheelY * k, dx * k, dy * k, s.wheelMods);
   }
 
+  const trimIdleMs = Number(process.env.DD_OSR_TRIM_IDLE_MS ?? 30_000);
+  let lastTrim = 0;
   function pump() {
     const now = performance.now();
+    let anyPending = false;
     for (const [id, s] of docs.entries()) {
-      if (s.smoothWheel && (s.wheelRx !== 0 || s.wheelRy !== 0)) stepWheel(s, now);
+      if (s.smoothWheel && (s.wheelRx !== 0 || s.wheelRy !== 0)) {
+        stepWheel(s, now);
+        s.caretCheck = true;
+      }
       const events = s.doc.pollEvents();
       if (events.length) emit({ type: "events", id, events });
-      if (!s.doc.pending()) continue;
-      if (s.maxFps > 0 && now - s.lastFrame < 1000 / s.maxFps) continue;
+      if (!s.doc.pending()) { emitCaretIfChanged(id, s); continue; }
+      anyPending = true;
+      if (s.maxFps > 0 && now - s.lastFrame < 1000 / s.maxFps) { emitCaretIfChanged(id, s); continue; }
       if (s.sabU32) {
         // GPU raster — encode the doc into a vello scene and shade it on
         // the shared device, straight into the bound panel texture. This
@@ -344,9 +405,10 @@ export function createDocCore(emit: (m: WorkerToUi) => void, gpuHooks?: DocGpuHo
                 type: "frame", id,
                 x: r?.x ?? 0, y: r?.y ?? 0, w: r?.w ?? g.w, h: r?.h ?? g.h,
                 pw: g.w, ph: g.h, gpu: true, texPtr: g.ptr,
-                caret: s.doc.caretRect() ?? undefined,
+                caret: syncCaret(s),
               });
               emitWatchedRects(id, s);
+              emitCaretIfChanged(id, s);
               continue;
             }
             // Render failed — disable vello for the session and deliver
@@ -355,8 +417,10 @@ export function createDocCore(emit: (m: WorkerToUi) => void, gpuHooks?: DocGpuHo
             // re-rasters (full) and republishes the buffer.
             velloRender = null;
             if (s.doc.refreshInto() === 1) emitFrame(id, s);
+            emitCaretIfChanged(id, s);
             continue;
           }
+          emitCaretIfChanged(id, s);
           continue; // clean
         }
         const rc = s.doc.frameInto();
@@ -383,10 +447,10 @@ export function createDocCore(emit: (m: WorkerToUi) => void, gpuHooks?: DocGpuHo
           s.sab = null;
           s.sabU32 = null;
         }
-        if (rc !== -3) continue;
+        if (rc !== -3) { emitCaretIfChanged(id, s); continue; }
       }
       const pixels = s.doc.frame();
-      if (!pixels) continue;
+      if (!pixels) { emitCaretIfChanged(id, s); continue; }
       s.lastFrame = now;
       const rect = s.doc.frameRect();
       const pw = s.doc.width;
@@ -399,14 +463,19 @@ export function createDocCore(emit: (m: WorkerToUi) => void, gpuHooks?: DocGpuHo
           const src = (rect.y + r) * pw * 4 + rect.x * 4;
           tight.set(pixels.subarray(src, src + rect.w * 4), r * rect.w * 4);
         }
-        emit({ type: "frame", id, x: rect.x, y: rect.y, w: rect.w, h: rect.h, pw, ph, pixels: tight.buffer, caret: s.doc.caretRect() ?? undefined });
+        emit({ type: "frame", id, x: rect.x, y: rect.y, w: rect.w, h: rect.h, pw, ph, pixels: tight.buffer, caret: syncCaret(s) });
         emitWatchedRects(id, s);
       } else {
         collectStats(s, pw * ph * 4);
         const copy = pixels.slice();
-        emit({ type: "frame", id, x: 0, y: 0, w: pw, h: ph, pw, ph, pixels: copy.buffer as ArrayBuffer, caret: s.doc.caretRect() ?? undefined });
+        emit({ type: "frame", id, x: 0, y: 0, w: pw, h: ph, pw, ph, pixels: copy.buffer as ArrayBuffer, caret: syncCaret(s) });
         emitWatchedRects(id, s);
       }
+      emitCaretIfChanged(id, s);
+    }
+    if (!anyPending && trimIdleMs > 0 && now - lastTrim >= trimIdleMs) {
+      lastTrim = now;
+      OsrDoc.trimMemory();
     }
     emitStats(now);
   }
@@ -429,6 +498,7 @@ export function createDocCore(emit: (m: WorkerToUi) => void, gpuHooks?: DocGpuHo
             smoothWheel: m.smoothWheel === true,
             wheelRx: 0, wheelRy: 0, wheelX: 0, wheelY: 0, wheelT: 0,
             watchSels: [], watchLast: "",
+            caretLast: "", caretCheck: true,
             stats: freshStats(), statsLast: 0,
           };
           docs.set(m.id, s);
@@ -709,6 +779,10 @@ export function createDocCore(emit: (m: WorkerToUi) => void, gpuHooks?: DocGpuHo
       }
     } catch (err) {
       emit({ type: "error", message: `${m.type}${"id" in m ? ` ${(m as { id?: string }).id}` : ""}: ${String(err)}` });
+    }
+    if (m.type === "input" || m.type === "mutate" || m.type === "setHtml" || m.type === "resize" || m.type === "create") {
+      const s = docs.get(m.id);
+      if (s) s.caretCheck = true;
     }
     pump();
   }

@@ -55,6 +55,7 @@ const OSR_SPEC: Record<string, CFunction> = {
   dd_osr_buf_needed: { args: ["ptr"], returns: "usize" },
   dd_osr_bind_frame_buf: { args: ["ptr", "ptr", "usize"], returns: "i32" },
   dd_osr_frame_into: { args: ["ptr"], returns: "i32" },
+  dd_osr_frame_bands: { args: ["ptr"], returns: "ptr" },
   dd_osr_refresh_into: { args: ["ptr"], returns: "i32" },
   // ── Per-frame instrumentation ──
   dd_osr_last_stats: { args: ["ptr"], returns: "ptr" },
@@ -498,6 +499,27 @@ export class OsrDoc {
   /** Re-emit the current pixels into the bound buffer (no raster). */
   refreshInto(): number {
     return this.lib.dd_osr_refresh_into(this.handle) as number;
+  }
+
+  /**
+   * Horizontal band split of the last frameInto write — a sparse diff (a
+   * top readout + a bottom status line ticking together) otherwise uploads
+   * the whole union bbox. Null when the cdylib predates banding or the last
+   * write was a single dense rect.
+   */
+  frameBands(): { x: number; y: number; w: number; h: number }[] | null {
+    if (!this.lib.dd_osr_frame_bands) return null;
+    const p = this.lib.dd_osr_frame_bands(this.handle) as number | bigint;
+    if (!p) return null;
+    const head = new Uint32Array(readMappedRange(p, 4));
+    const n = head[0];
+    if (!n || n > 8) return null;
+    const flat = new Uint32Array(readMappedRange(p, 4 + n * 16));
+    const out: { x: number; y: number; w: number; h: number }[] = [];
+    for (let i = 0; i < n; i++) {
+      out.push({ x: flat[1 + i * 4], y: flat[2 + i * 4], w: flat[3 + i * 4], h: flat[4 + i * 4] });
+    }
+    return out;
   }
 
   // ── GPU raster path ──
