@@ -1367,20 +1367,26 @@ fn write_bound_frame_banded(d: &mut OsrDoc, rect: [u32; 4]) -> c_int {
     for b in &bands {
         d.last_bands.extend_from_slice(b);
     }
-    let mut rc = 0;
+    // ONE seqlock transaction for all bands, header carrying the union rect.
+    // Separate per-band transactions raced the host: its poll reads the
+    // header — which after the final transaction names only the LAST band —
+    // uploads just that band, and the frame messages for the other bands
+    // then dedupe away against the published seq (same seq, rect contained
+    // in what the poll already uploaded). Those pixels never reached the
+    // texture — the panel flickered between correct and partially-stale
+    // states depending on the poll/message race. With a single transaction
+    // every ordering converges: poll-first uploads the union (correct,
+    // pre-banding behavior), message-first uploads the small bands and the
+    // poll dedupes on the unchanged seq.
+    if write_bound_header(d, rect) != 0 {
+        return -3;
+    }
     for b in &bands {
-        let r = write_bound_frame(d, *b);
-        if r < 0 {
-            return r;
-        }
-        if r == 1 {
-            rc = 1;
-        }
+        copy_bound_rows(d, *b);
     }
-    if rc == 1 {
-        d.prev_pixels = Vec::new();
-    }
-    rc
+    write_bound_close(d);
+    d.prev_pixels = Vec::new();
+    1
 }
 
 /// Band split of the last frame_into write — [count, x,y,w,h, ...] valid
@@ -1412,14 +1418,16 @@ fn write_bound_frame_and_drop_prev(d: &mut OsrDoc, rect: [u32; 4]) -> c_int {
     rc
 }
 
-fn write_bound_frame(d: &mut OsrDoc, rect: [u32; 4]) -> c_int {
-    if write_bound_header(d, rect) != 0 {
-        return -3;
-    }
+/// Copy the dirty rows of one rect from the raster into the bound buffer.
+/// Caller must hold the seqlock open (write_bound_header) — rows are only
+/// safe to publish through write_bound_close.
+fn copy_bound_rows(d: &OsrDoc, rect: [u32; 4]) {
     let [x, y, w, h] = rect;
     let pw = d.doc.inner().viewport().window_size.0;
     let stride = align256(pw as usize * 4);
-    let buf = d.frame_buf.as_mut().unwrap();
+    let Some(buf) = d.frame_buf.as_ref() else {
+        return;
+    };
     unsafe {
         let base = buf.ptr;
         if d.region_rect[2] > 0 {
@@ -1439,6 +1447,13 @@ fn write_bound_frame(d: &mut OsrDoc, rect: [u32; 4]) -> c_int {
             }
         }
     }
+}
+
+fn write_bound_frame(d: &mut OsrDoc, rect: [u32; 4]) -> c_int {
+    if write_bound_header(d, rect) != 0 {
+        return -3;
+    }
+    copy_bound_rows(d, rect);
     write_bound_close(d);
     1
 }
