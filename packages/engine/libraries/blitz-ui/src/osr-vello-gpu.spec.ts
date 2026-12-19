@@ -16,11 +16,13 @@ import { OsrDoc, loadOsrLib } from "./native-osr-ffi";
 const W = 320;
 const H = 200;
 
-const HTML = `<html><body style="margin:0; background:#18242f; user-select:none;">
+const html = (generation: number) => `<html><body style="margin:0; background:#18242f; user-select:none;">
   <div style="position:absolute;left:16px;top:16px;width:120px;height:64px;background:#0366d6;border-radius:10px;color:#fff;font-size:16px">VGPU</div>
   <div style="position:absolute;left:48px;top:96px;width:150px;height:56px;background:#dd3355;border:4px solid #22cc88">B</div>
   <div style="position:absolute;left:190px;top:30px;width:80px;height:80px;background:linear-gradient(#ffaa00,#ff0066)"></div>
+  <div style="position:absolute;left:0;top:0;opacity:0">${generation}</div>
 </body></html>`;
+const HTML = html(0);
 
 async function tryBootGpu() {
   const { installGPU } = await import("@downdraft/platform-native/gpu/install");
@@ -83,17 +85,33 @@ describe.skipIf(!loadOsrLib())("osr vello gpu raster", () => {
     expect(enc).not.toBe(0n);
     const abi = gpuDoc!.velloEncAbi();
     expect(abi).not.toBe(0n);
+    // The platform must expose the fingerprinted handoff and agree with the
+    // producer exactly. The pre-fingerprint size/alignment-only handshake
+    // could pass while nested repr(Rust) glyph-run layouts differed, then
+    // segfault cloning the font Arc inside Encoding::append.
+    expect(BigInt(shim.wgpu_shim_vello_encoding_abi())).toBe(abi);
 
-    const rc = shim.wgpu_shim_vello_render(
-      (device as unknown as WgpuDevice).ptr,
-      target.ptr,
-      enc,
-      abi,
-      W,
-      H,
-      0,
-    );
-    expect(rc).toBe(0);
+    // Exercise repeated synchronous encode→render handoffs, not just the
+    // first frame: the crash this regresses happened while appending a
+    // glyph-run Encoding whose nested Arc/layout fields were interpreted
+    // through a stale cdylib's ABI. Invisible text keeps the visible scene
+    // stable for the CPU comparison below while forcing a fresh encode.
+    for (let generation = 0; generation < 12; generation++) {
+      if (generation > 0) expect(gpuDoc!.setHtml(html(generation))).toBe(true);
+      const generationEnc = generation === 0 ? enc : gpuDoc!.frameVello();
+      expect(generationEnc).not.toBe(0);
+      expect(generationEnc).not.toBe(0n);
+      const rc = shim.wgpu_shim_vello_render(
+        (device as unknown as WgpuDevice).ptr,
+        target.ptr,
+        generationEnc,
+        abi,
+        W,
+        H,
+        0,
+      );
+      expect(rc).toBe(0);
+    }
 
     // Read the shaded texture back.
     const bytesPerRow = Math.ceil((W * 4) / 256) * 256;

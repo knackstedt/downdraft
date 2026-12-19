@@ -19,7 +19,7 @@
 //! `vello 0.11` (identical Scene API), minus the custom-texture resource
 //! plumbing the OSR pipeline never uses.
 
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use anyrender::{Filter, NormalizedCoord, Paint, PaintRef, PaintScene, RenderContext};
 // Named via vello's re-exports so the impl signatures land on the exact
@@ -155,6 +155,9 @@ impl PaintScene for VelloScenePainter<'_> {
 /// Fingerprint of this cdylib's vello/peniko/rust-layout decisions. The
 /// platform side compares it against its own fingerprint before dereferencing
 /// the pointer `dd_osr_frame_vello` hands out.
+static VELLO_ENCODING_ABI: LazyLock<u64> =
+    LazyLock::new(encoding_abi_probe::vello_encoding_abi_fingerprint);
+
 pub(crate) fn enc_abi() -> u64 {
-    encoding_abi_probe::vello_encoding_abi_fingerprint()
+    *VELLO_ENCODING_ABI
 }

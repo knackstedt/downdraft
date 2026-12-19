@@ -524,10 +524,10 @@ export class OsrDoc {
 
   // ── GPU raster path ──
 
-  /** ABI handshake for the Encoding pointer frameVello returns —
-   *  `size_of<<8 | align_of` computed inside the cdylib. The platform
-   *  shim's wgpu_shim_vello_render compares it against its own layout and
-   *  refuses on mismatch. 0 when the cdylib lacks the vello exports. */
+  /** ABI handshake for the Encoding pointer frameVello returns — a nested
+   *  repr(Rust) layout fingerprint computed inside the cdylib. The platform
+   *  shim's wgpu_shim_vello_render compares it against its own fingerprint
+   *  and refuses on mismatch. 0 when the cdylib lacks the vello exports. */
   velloEncAbi(): bigint {
     return BigInt(this.velloLib?.dd_osr_vello_enc_abi() ?? 0);
   }

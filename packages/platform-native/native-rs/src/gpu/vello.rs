@@ -36,8 +36,30 @@ mod encoding_abi_probe {
 static VELLO_RENDERERS: LazyLock<Mutex<HashMap<usize, Arc<Mutex<Renderer>>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
+// The fingerprint is a compile-layout property of this cdylib. Compute it
+// once — probing Vec/Arc representations allocates and must not sit on the
+// per-frame raster path.
+static VELLO_ENCODING_ABI: LazyLock<u64> =
+    LazyLock::new(encoding_abi_probe::vello_encoding_abi_fingerprint);
+
+fn vello_encoding_abi() -> u64 {
+    *VELLO_ENCODING_ABI
+}
+
 pub(crate) fn release_renderer_for(device: usize) {
     VELLO_RENDERERS.lock().unwrap().remove(&device);
+}
+
+/// Capability + fingerprint export for the encoding handoff. This symbol is
+/// intentionally separate from wgpu_shim_vello_render: the first-generation
+/// render export used only Encoding size/alignment as its handshake, which
+/// passed even when nested repr(Rust) layouts differed and then dereferenced
+/// garbage. JS requires this symbol before binding the renderer, so pairing
+/// a new blitz-osr with a stale first-generation platform library disables
+/// GPU raster instead of crashing inside Encoding::append.
+#[no_mangle]
+pub extern "C" fn wgpu_shim_vello_encoding_abi() -> u64 {
+    vello_encoding_abi()
 }
 
 /// Render an encoded vello scene into `texture`.
@@ -66,7 +88,7 @@ pub extern "C" fn wgpu_shim_vello_render(
     ffi!(-1, unsafe {
         // ABI handshake: the pointer is an Encoding only if both cdylibs
         // agree on the best-effort nested layout fingerprint.
-        let mine = encoding_abi_probe::vello_encoding_abi_fingerprint();
+        let mine = vello_encoding_abi();
         if enc.is_null() {
             return -2;
         }

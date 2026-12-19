@@ -401,12 +401,16 @@ export interface WgpuExSymbols {
   wgpu_shim_set_icd_allowlist: (list: ptr, len: number) => void;
 }
 
-// ── Vello scene-render symbol ──
+// ── Vello scene-render symbols ──
 // wgpu_shim_vello_render imports a vello_encoding::Encoding produced by
 // libdowndraft_blitz_osr (dd_osr_frame_vello) and shades it into a texture
-// on the shared device — the html-ui GPU-direct raster path. Optional
-// dlopen like the async/ex specs: a platform lib predating it fails only
-// this load and the doc worker falls back to CPU raster + writeTexture.
+// on the shared device — the html-ui GPU-direct raster path. The separate
+// fingerprint export is mandatory: first-generation platform builds exposed
+// vello_render without it and used only the outer Encoding size/alignment as
+// their handshake, which could pass with incompatible nested repr(Rust)
+// layouts and segfault while cloning glyph-run font Arcs. Binding both
+// symbols in one optional group makes that stale pairing fail closed to
+// the CPU raster + writeTexture path.
 const WGPU_VELLO_SPEC: Record<string, CFunction> = {
   // (device, texture, encPtr, encAbi u64, width u32, height u32, baseRgba u32) → i32
   //   0 ok · -1 bad handles · -2 ABI/arg mismatch (disable GPU raster) ·
@@ -415,6 +419,7 @@ const WGPU_VELLO_SPEC: Record<string, CFunction> = {
     args: ["ptr", "ptr", "ptr", "u64", "u32", "u32", "u32"],
     returns: "i32",
   },
+  wgpu_shim_vello_encoding_abi: { args: [], returns: "u64" },
 };
 
 export interface WgpuVelloSymbols {
@@ -427,6 +432,7 @@ export interface WgpuVelloSymbols {
     height: number,
     baseRgba: number,
   ) => number;
+  wgpu_shim_vello_encoding_abi: () => number | bigint;
 }
 
 export interface WgpuAsyncSymbols {
@@ -527,8 +533,8 @@ export function loadWgpuEx(): WgpuExSymbols | null {
 
 /**
  * The optional vello scene-render symbol, or null when the resolved
- * platform library predates wgpu_shim_vello_render (or the env opts out
- * via DOWNDRAFT_NO_UI_VELLO=1).
+ * platform library predates the fingerprinted vello handoff (or the env
+ * opts out via DOWNDRAFT_NO_UI_VELLO=1).
  */
 export function loadWgpuVello(): WgpuVelloSymbols | null {
   if (_wgpuVello !== undefined) return _wgpuVello;

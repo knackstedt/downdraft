@@ -155,7 +155,8 @@ export interface DocGpuHooks {
   ): Promise<{
     view: DocGpuView;
     borrowTexture(ptr: number | bigint, meta: { width: number; height: number; format: GPUTextureFormat; usage?: number }): unknown;
-    /** Present when the platform lib exports wgpu_shim_vello_render. */
+    /** Present when the platform lib exports the fingerprinted
+     *  wgpu_shim_vello_render handoff (both render + encoding_abi symbols). */
     velloRender?: DocVelloRender;
   } | null>;
 }
