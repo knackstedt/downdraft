@@ -33,7 +33,8 @@ anyrender = "0.13.0"
 # GPU raster path: paint_scene encodes into a vello::Scene here (no wgpu —
 # the .so holds only the encoding; libdowndraft_platform's wgpu_shim_vello_*
 # renders it on the shared device). vello_encoding is named directly for the
-# ABI handshake — both cdylibs must resolve the identical version.
+# ABI handshake — both cdylibs must resolve the identical version; the
+# runtime fingerprint additionally guards layout drift across independent builds.
 vello = { version = "0.11", default-features = false }
 vello_encoding = "=0.11.0"
 atomic_refcell = "0.1"

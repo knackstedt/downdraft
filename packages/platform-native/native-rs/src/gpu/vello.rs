@@ -9,17 +9,25 @@
 //! texture with a per-device cached `vello::Renderer`.
 //!
 //! ABI: `enc` is an `*const vello_encoding::Encoding` produced by
-//! `dd_osr_frame_vello` in libdowndraft_blitz_osr. `abi` carries
-//! `size_of<<8 | align_of` computed on that side and is checked against
-//! ours before the pointer is dereferenced — a mismatch means the two
-//! cdylibs resolved different vello_encoding versions/features and the
-//! caller must fall back to the CPU raster path. Both sides pin 0.11.
+//! `dd_osr_frame_vello` in libdowndraft_blitz_osr. `abi` carries a nested
+//! layout fingerprint computed on that side and is checked against ours
+//! before the pointer is dereferenced — a mismatch means the two cdylibs
+//! laid out repr(Rust) types differently and the caller must fall back to
+//! the CPU raster path. Both sides pin vello_encoding 0.11, but version
+//! equality alone is not an ABI guarantee across independent builds.
 
 use super::*;
-use std::num::NonZeroUsize;
-use std::sync::Arc;
 use ::vello::peniko::Color;
 use ::vello::{AaConfig, AaSupport, RenderParams, Renderer, RendererOptions};
+use std::num::NonZeroUsize;
+use std::sync::Arc;
+
+mod encoding_abi_probe {
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../../native-shared/vello_encoding_abi_probe.rs"
+    ));
+}
 
 /// One `vello::Renderer` per live ShimDevice handle. Renderers compile ~40
 /// pipelines at construction, so they are built lazily on first use and
@@ -57,10 +65,15 @@ pub extern "C" fn wgpu_shim_vello_render(
 ) -> i32 {
     ffi!(-1, unsafe {
         // ABI handshake: the pointer is an Encoding only if both cdylibs
-        // agree on its layout.
-        let mine = (std::mem::size_of::<vello_encoding::Encoding>() as u64) << 8
-            | (std::mem::align_of::<vello_encoding::Encoding>() as u64);
-        if enc.is_null() || abi != mine {
+        // agree on the best-effort nested layout fingerprint.
+        let mine = encoding_abi_probe::vello_encoding_abi_fingerprint();
+        if enc.is_null() {
+            return -2;
+        }
+        if abi != mine {
+            eprintln!(
+                "[wgpu_shim] vello encoding ABI mismatch (producer={abi:#x}, platform={mine:#x}) — CPU raster fallback"
+            );
             return -2;
         }
         if !device_is_live(device) || texture.is_null() || width == 0 || height == 0 {

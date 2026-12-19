@@ -892,7 +892,15 @@ fn diff_region(
 
 /// Copy `rw`-px-wide rows of `src` into `dst` (a `dst_stride`-strided frame)
 /// at `(x,y)`.
-fn blit_rows(src: &[u8], rw: usize, dst: &mut [u8], dst_stride: usize, x: usize, y: usize, h: usize) {
+fn blit_rows(
+    src: &[u8],
+    rw: usize,
+    dst: &mut [u8],
+    dst_stride: usize,
+    x: usize,
+    y: usize,
+    h: usize,
+) {
     for r in 0..h {
         let s = r * rw * 4;
         let d0 = (y + r) * dst_stride + x * 4;
@@ -1012,8 +1020,7 @@ fn raster_if_dirty(d: &mut OsrDoc) -> Option<[u32; 4]> {
     let wu = w as usize;
     let hu = h as usize;
     let sab_prev = d.sab_valid
-        && d
-            .frame_buf
+        && d.frame_buf
             .as_ref()
             .is_some_and(|b| b.len >= needed_buf_len(d));
     if sab_prev && !d.prev_pixels.is_empty() {
@@ -1033,12 +1040,27 @@ fn raster_if_dirty(d: &mut OsrDoc) -> Option<[u32; 4]> {
             let buf = d.frame_buf.as_ref().unwrap();
             let stride = align256(wu * 4);
             // SAFETY: same bounds argument as the full-frame path.
-            let prev = unsafe {
-                std::slice::from_raw_parts(buf.ptr.add(FRAME_HEADER), stride * hu)
-            };
-            diff_region(prev, stride, &d.region, rx as usize, ry as usize, rw as usize, rh as usize)
+            let prev =
+                unsafe { std::slice::from_raw_parts(buf.ptr.add(FRAME_HEADER), stride * hu) };
+            diff_region(
+                prev,
+                stride,
+                &d.region,
+                rx as usize,
+                ry as usize,
+                rw as usize,
+                rh as usize,
+            )
         } else if d.prev_pixels.len() == wu * hu * 4 {
-            diff_region(&d.prev_pixels, wu * 4, &d.region, rx as usize, ry as usize, rw as usize, rh as usize)
+            diff_region(
+                &d.prev_pixels,
+                wu * 4,
+                &d.region,
+                rx as usize,
+                ry as usize,
+                rw as usize,
+                rh as usize,
+            )
         } else {
             Some([rx, ry, rw, rh])
         }
@@ -1491,11 +1513,9 @@ pub extern "C" fn dd_osr_frame_into(handle: *mut OsrDoc) -> c_int {
             // panic lands at the ffi boundary with the scratch parked in
             // d.pixels — harmless: the next swap recovers it).
             std::mem::swap(&mut d.pixels, &mut *scratch);
-            let rc = with_region_scratch(d, |d| {
-                match raster_if_dirty(d) {
-                    Some(rect) => write_bound_frame_banded(d, rect),
-                    None => 0,
-                }
+            let rc = with_region_scratch(d, |d| match raster_if_dirty(d) {
+                Some(rect) => write_bound_frame_banded(d, rect),
+                None => 0,
             });
             std::mem::swap(&mut d.pixels, &mut *scratch);
             rc
@@ -1533,11 +1553,9 @@ pub extern "C" fn dd_osr_refresh_into(handle: *mut OsrDoc) -> c_int {
             return RASTER_SCRATCH.with(|s| {
                 let mut scratch = s.borrow_mut();
                 std::mem::swap(&mut d.pixels, &mut *scratch);
-                let rc = with_region_scratch(d, |d| {
-                    match raster_if_dirty(d) {
-                        Some(rect) => write_bound_frame_and_drop_prev(d, rect),
-                        None => 0,
-                    }
+                let rc = with_region_scratch(d, |d| match raster_if_dirty(d) {
+                    Some(rect) => write_bound_frame_and_drop_prev(d, rect),
+                    None => 0,
                 });
                 std::mem::swap(&mut d.pixels, &mut *scratch);
                 rc
@@ -1550,12 +1568,12 @@ pub extern "C" fn dd_osr_refresh_into(handle: *mut OsrDoc) -> c_int {
     })
 }
 
-/// Layout handshake for the pointer returned by dd_osr_frame_vello:
-/// `size_of<vello_encoding::Encoding>() << 8 | align_of` as computed by THIS
-/// cdylib. The platform shim refuses to dereference when the value differs
-/// from its own — both sides pin vello_encoding 0.11, so a mismatch means a
-/// version/feature drift (e.g. bump_estimate) and the caller must fall back
-/// to the CPU raster path.
+/// Layout handshake for the pointer returned by dd_osr_frame_vello: a
+/// fingerprint of THIS cdylib's nested vello/peniko/repr(Rust) layouts. The
+/// platform shim refuses to dereference when the value differs from its own —
+/// independently-built cdylibs can diverge even when both pin vello_encoding
+/// 0.11 and the outer Encoding size/alignment match, so the caller must fall
+/// back to the CPU raster path.
 #[no_mangle]
 pub extern "C" fn dd_osr_vello_enc_abi() -> u64 {
     gpu::enc_abi()
@@ -1708,7 +1726,9 @@ fn reveal_scrollbar_at(d: &mut OsrDoc, x: f64, y: f64) {
     };
     for _ in 0..12 {
         let Some((off, parent, on_v_track, on_h_track)) = ({
-            let Some(node) = inner.get_node(cur) else { break };
+            let Some(node) = inner.get_node(cur) else {
+                break;
+            };
             let pos = node.unrounded_absolute_position(0.0, 0.0);
             let off = *node.scroll_offset();
             let size = node.final_layout().size;
@@ -1719,11 +1739,15 @@ fn reveal_scrollbar_at(d: &mut OsrDoc, x: f64, y: f64) {
             let by = pos.y as f64 + off.y;
             let (w, h) = (size.width as f64, size.height as f64);
             let on_v = node.wants_scrollbar(AbsoluteAxis::Vertical)
-                && px >= bx + w - GUTTER && px <= bx + w
-                && py >= by && py <= by + h;
+                && px >= bx + w - GUTTER
+                && px <= bx + w
+                && py >= by
+                && py <= by + h;
             let on_h = node.wants_scrollbar(AbsoluteAxis::Horizontal)
-                && py >= by + h - GUTTER && py <= by + h
-                && px >= bx && px <= bx + w;
+                && py >= by + h - GUTTER
+                && py <= by + h
+                && px >= bx
+                && px <= bx + w;
             Some((off, node.parent, on_v, on_h))
         }) else {
             break;
@@ -1744,12 +1768,10 @@ fn reveal_scrollbar_at(d: &mut OsrDoc, x: f64, y: f64) {
         }
         let (dx, dy) = if on_v_track { (0.0, EPS) } else { (EPS, 0.0) };
         inner.scroll_to(cur, off.x + dx, off.y + dy, ScrollBehavior::Instant);
-        let moved = inner
-            .get_node(cur)
-            .is_some_and(|n| {
-                let o = n.scroll_offset();
-                (o.x - off.x).abs() > 1e-12 || (o.y - off.y).abs() > 1e-12
-            });
+        let moved = inner.get_node(cur).is_some_and(|n| {
+            let o = n.scroll_offset();
+            (o.x - off.x).abs() > 1e-12 || (o.y - off.y).abs() > 1e-12
+        });
         if !moved {
             inner.scroll_to(cur, off.x - dx, off.y - dy, ScrollBehavior::Instant);
         }
@@ -1849,9 +1871,9 @@ pub extern "C" fn dd_osr_pointer(
             let doc = d.doc.inner();
             let scale = doc.viewport().scale_f64();
             let vs = doc.viewport_scroll();
-            d.press_node = doc
-                .get_mousedown_node_id()
-                .or_else(|| doc.element_from_point((x / scale + vs.x) as f32, (y / scale + vs.y) as f32));
+            d.press_node = doc.get_mousedown_node_id().or_else(|| {
+                doc.element_from_point((x / scale + vs.x) as f32, (y / scale + vs.y) as f32)
+            });
         }
         if let Some(ev) = up_event {
             let up_node = {
@@ -2711,6 +2733,9 @@ mod region_tests {
                 }
             }
         }
-        assert!(maxd <= 1, "translated region raster diverged (max delta {maxd})");
+        assert!(
+            maxd <= 1,
+            "translated region raster diverged (max delta {maxd})"
+        );
     }
 }
