@@ -32,9 +32,11 @@ import type { WgpuAdapter, WgpuDevice, WgpuGPU } from "./gpu/wgpu-device";
 import { wgpu } from "./gpu/wgpu-ffi";
 import {
     acquireSingleInstanceLock,
+    installAudioStreamShutdown,
     installNativeErrorHandlers,
     installWindowStatePersistence,
     releaseSingleInstanceLock,
+    shutdownNativeAudioStream,
 } from "./host-lifecycle";
 import { installImagePolyfills } from "./image/native-image";
 import type { NativeMcpOptions, NativeMcpServer } from "./mcp/native-mcp";
@@ -339,6 +341,7 @@ export async function createNativeHost(config: NativeHostConfig): Promise<Native
     partial.window = window;
   }
   mark("window");
+  installAudioStreamShutdown(window);
   if (config.appId && !deterministic) {
     installWindowStatePersistence(config.appId, window);
     installNativeErrorHandlers(window, config.appId);
@@ -398,7 +401,7 @@ export async function createNativeHost(config: NativeHostConfig): Promise<Native
       : undefined,
   });
   mark("dom-polyfills");
-  log.info("platform-native", "bindings installed (gpu, image, assets, dom)");
+  log.debug("platform-native", "bindings installed (gpu, image, assets, dom)");
 
   // 2e. Host services — the worker spawn + init RPC overlaps with the
   //     adapter/device wait instead of serializing after it.
@@ -648,6 +651,7 @@ export async function createNativeHost(config: NativeHostConfig): Promise<Native
       // instance/device handles (use-after-free in the shim).
       if (host.destroyed) return;
       host.destroyed = true;
+      shutdownNativeAudioStream();
       // Clean teardown isn't a GPU crash — disarm the boot sentinel.
       gpuPlan?.markHealthy();
       // Sync kill-switch for attached worker views: mark every shared-device

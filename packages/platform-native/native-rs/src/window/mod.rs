@@ -1989,6 +1989,88 @@ pub extern "C" fn dd_window_set_clipboard(text: *const c_char) {
     });
 }
 
+/// Set the clipboard image from tightly packed RGBA8 pixels. Returns 1 on
+/// success; 0 means unsupported/failed. arboard encodes the X11/Wayland offer
+/// as image/png, so paste targets see ordinary image data.
+#[cfg(not(target_os = "android"))]
+#[no_mangle]
+pub extern "C" fn dd_window_set_clipboard_image_rgba(
+    width: c_int,
+    height: c_int,
+    data: *const u8,
+    len: c_int,
+) -> c_int {
+    ffi!(0, {
+        if width <= 0 || height <= 0 || data.is_null() || len <= 0 {
+            return 0;
+        }
+        let need = width as usize * height as usize * 4;
+        if len as usize != need {
+            return 0;
+        }
+        let bytes = unsafe { std::slice::from_raw_parts(data, need) }.to_vec();
+        let image = arboard::ImageData {
+            width: width as usize,
+            height: height as usize,
+            bytes: std::borrow::Cow::Owned(bytes),
+        };
+        let Some(mut cb) = shared_clipboard() else {
+            return 0;
+        };
+        if cb.set_image(image).is_ok() {
+            1
+        } else {
+            0
+        }
+    })
+}
+
+/// Put one file on the clipboard as a copied file object (text/uri-list or
+/// the platform equivalent). Returns 1 on success; 0 means unsupported/failed.
+#[cfg(not(target_os = "android"))]
+#[no_mangle]
+pub extern "C" fn dd_window_set_clipboard_file(path: *const c_char) -> c_int {
+    ffi!(0, {
+        if path.is_null() {
+            return 0;
+        }
+        let path = unsafe { CStr::from_ptr(path) }
+            .to_string_lossy()
+            .into_owned();
+        if path.is_empty() {
+            return 0;
+        }
+        let Some(mut cb) = shared_clipboard() else {
+            return 0;
+        };
+        let file = std::path::PathBuf::from(path);
+        if cb.set().file_list(&[file]).is_ok() {
+            1
+        } else {
+            0
+        }
+    })
+}
+
+/// Android: arboard has no Android backend; clipboard image/file writes no-op.
+#[cfg(target_os = "android")]
+#[no_mangle]
+pub extern "C" fn dd_window_set_clipboard_image_rgba(
+    _width: c_int,
+    _height: c_int,
+    _data: *const u8,
+    _len: c_int,
+) -> c_int {
+    0
+}
+
+/// Android: arboard has no Android backend; clipboard image/file writes no-op.
+#[cfg(target_os = "android")]
+#[no_mangle]
+pub extern "C" fn dd_window_set_clipboard_file(_path: *const c_char) -> c_int {
+    0
+}
+
 /// Android: arboard has no Android backend; stub until JNI clipboard lands.
 #[cfg(target_os = "android")]
 #[no_mangle]

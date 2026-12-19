@@ -86,6 +86,39 @@ export interface WindowExtSymbols {
   dd_window_set_icon_file: (path: string) => number;
 }
 
+// Clipboard image/file symbols are a separate optional probe group: adding
+// them must not make older libs lose the already-supported app-name/icon ext.
+const WINDOW_CLIPBOARD_SPEC: Record<string, CFunction> = {
+  dd_window_set_clipboard_image_rgba: { args: ["i32", "i32", "ptr", "i32"], returns: "i32" },
+  dd_window_set_clipboard_file: { args: ["cstring"], returns: "i32" },
+};
+
+let _clipboardExt: Partial<WindowClipboardExtSymbols> | null = null;
+
+function loadWindowClipboardExt(): Partial<WindowClipboardExtSymbols> {
+  if (_clipboardExt) return _clipboardExt;
+  try {
+    const libPath = windowLibPath();
+    const { symbols } = dlopen(libPath, WINDOW_CLIPBOARD_SPEC);
+    _clipboardExt = symbols as unknown as Partial<WindowClipboardExtSymbols>;
+  } catch {
+    _clipboardExt = {};
+  }
+  return _clipboardExt;
+}
+
+/** Optional binary clipboard symbols — absent on libs predating them. */
+export const winClipboardExt: Partial<WindowClipboardExtSymbols> = new Proxy({} as Partial<WindowClipboardExtSymbols>, {
+  get(_target, prop: string) {
+    return (loadWindowClipboardExt() as any)[prop];
+  },
+});
+
+export interface WindowClipboardExtSymbols {
+  dd_window_set_clipboard_image_rgba: (width: number, height: number, data: ptr, len: number) => number;
+  dd_window_set_clipboard_file: (path: string) => number;
+}
+
 // Multi-window symbols (0.4.5+): secondary windows for overlays/splitscreen.
 // Separate probe group so a lib predating them still satisfies the core spec.
 const WINDOW_MULTI_SPEC: Record<string, CFunction> = {

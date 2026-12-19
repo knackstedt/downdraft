@@ -15,9 +15,12 @@ import { condenseText, encodeFeatureLogLines, formatBytesShort, type FeatureLogD
 import { createLogger } from "@downdraft/engine/util/logger";
 import { spawn, spawnSync } from "node:child_process";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { resolveNativeUserDataDir } from "./bridge/user-data-dir";
+import { dlopen } from "./ffi/ffi-adapter";
+import { resolveNativeLibrary } from "./ffi/lib-paths";
 import { isPackaged } from "./packaged";
 import type { NativeWindow } from "./window/native-window";
 
@@ -27,6 +30,52 @@ const log = createLogger("info");
 // Lives in bridge/singleton-lock.ts — a slim module the dev shell's early
 // boot can pull without dragging this file's @downdraft/engine imports in.
 export { acquireSingleInstanceLock, onSecondInstance, releaseSingleInstanceLock, setSecondInstanceFocus } from "./bridge/singleton-lock";
+
+type AudioDestroyFn = () => number;
+
+let audioDestroyFn: AudioDestroyFn | null = null;
+let audioDestroyLookupDone = false;
+
+function resolveAudioDestroyFn(): AudioDestroyFn | null {
+  if (audioDestroyLookupDone) return audioDestroyFn;
+  audioDestroyLookupDone = true;
+  try {
+    let crateDir: string | undefined;
+    try {
+      const req = createRequire(import.meta.url);
+      crateDir = join(
+        dirname(req.resolve("@downdraft/engine/package.json")),
+        "libraries",
+        "audio-kira",
+        "native",
+      );
+    } catch {
+      crateDir = undefined;
+    }
+    const libPath = resolveNativeLibrary("downdraft_audio", {
+      envVars: ["AUDIO_NATIVE_PATH"],
+      ...(crateDir ? { crateDir } : {}),
+      optional: true,
+    });
+    if (!libPath) return null;
+    audioDestroyFn = dlopen(libPath, {
+      dd_audio_destroy: { args: [], returns: "i32" },
+    }).symbols.dd_audio_destroy as AudioDestroyFn;
+  } catch {
+    audioDestroyFn = null;
+  }
+  return audioDestroyFn;
+}
+
+export function shutdownNativeAudioStream(): void {
+  const destroy = resolveAudioDestroyFn();
+  if (!destroy) return;
+  try { destroy(); } catch (e) { log.debug("host-lifecycle", `native audio shutdown failed: ${e}`); }
+}
+
+export function installAudioStreamShutdown(window: NativeWindow): void {
+  window.addEventListener("close", () => shutdownNativeAudioStream(), { capture: true });
+}
 
 // ── Window-state persistence ─────────────────────────────────────────────────
 
@@ -42,13 +91,20 @@ export interface NativeWindowState {
 }
 
 function statePath(appId: string): string {
-  return join(resolveNativeUserDataDir(appId), "window-state.json");
+  return join(process.env.DOWNDRAFT_USER_DATA ?? resolveNativeUserDataDir(appId), "window-state.json");
 }
+
+// Positive-but-degenerate sizes are almost always damage from a resize storm
+// (minimized/monitors-torn-down windows can report 1×1 or single-digit px),
+// not a bounds the user meant to persist. Ignore them rather than reseeding
+// the collapse on every launch.
+const MIN_PERSISTED_WINDOW_DIM = 8;
 
 export function loadWindowState(appId: string): NativeWindowState | null {
   try {
     const s = JSON.parse(readFileSync(statePath(appId), "utf-8")) as NativeWindowState;
-    if (typeof s.width === "number" && s.width > 0 && typeof s.height === "number" && s.height > 0) return s;
+    if (typeof s.width === "number" && s.width >= MIN_PERSISTED_WINDOW_DIM
+      && typeof s.height === "number" && s.height >= MIN_PERSISTED_WINDOW_DIM) return s;
   } catch { /* no saved state */ }
   return null;
 }
@@ -60,7 +116,7 @@ function saveWindowState(appId: string, window: NativeWindow): void {
     const pos = window.getWindowPos();
     const size = window.getWindowSize();
     const maximized = window.isMaximized();
-    if (size.width <= 0 || size.height <= 0) return;
+    if (size.width < MIN_PERSISTED_WINDOW_DIM || size.height < MIN_PERSISTED_WINDOW_DIM) return;
     // Maximized bounds are the monitor's — persisting them would grow the
     // normal-mode restore on every run. Keep the last saved normal bounds
     // and only flip the flag; the first run maximized falls back to the
@@ -69,7 +125,7 @@ function saveWindowState(appId: string, window: NativeWindow): void {
     const state: NativeWindowState = maximized
       ? { ...(prev ?? { x: pos.x, y: pos.y, width: size.width, height: size.height }), maximized: true }
       : { x: pos.x, y: pos.y, width: size.width, height: size.height, maximized: false };
-    mkdirSync(resolveNativeUserDataDir(appId), { recursive: true });
+    mkdirSync(dirname(statePath(appId)), { recursive: true });
     writeFileSync(statePath(appId), JSON.stringify(state));
   } catch { /* best-effort — window may be gone during teardown */ }
 }

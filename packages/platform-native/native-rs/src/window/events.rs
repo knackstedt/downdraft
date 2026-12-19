@@ -541,9 +541,18 @@ pub fn translate_window_event(
         }
 
         // DPI scale change — OS scaling change or drag to a differently-
-        // scaled monitor. Resized usually follows; emit both so the host
-        // can re-render at the new density.
-        WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+        // scaled monitor. Keep the window's physical size pinned: winit's
+        // default inner-size adjustment is asynchronous on X11, so monitor
+        // teardown can cascade stale scale conversions into a collapsing
+        // resize loop. DownDraft sizes surfaces in physical pixels and
+        // recomputes CSS dimensions from the new scale instead.
+        WindowEvent::ScaleFactorChanged {
+            scale_factor,
+            mut inner_size_writer,
+        } => {
+            if let Some(w) = window_by_id(ctx, id) {
+                let _ = inner_size_writer.request_inner_size(w.inner_size());
+            }
             push(
                 wid,
                 Ev::ScaleChanged {

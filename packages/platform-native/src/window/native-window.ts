@@ -56,6 +56,7 @@ import {
     KMOD_SHIFT,
     win,
     winDesktop,
+    winClipboardExt,
     winExt,
     winMulti,
     wireButtonsToDom
@@ -759,6 +760,19 @@ export class NativeWindow extends MiniEventTarget {
 
   setClipboardText(text: string): void {
     win.dd_window_set_clipboard(text);
+  }
+
+  /** Copy tightly packed RGBA8 pixels as an image (Linux: image/png). */
+  setClipboardImage(width: number, height: number, rgba: Uint8Array): boolean {
+    const f = winClipboardExt.dd_window_set_clipboard_image_rgba;
+    if (!f || rgba.length !== width * height * 4) return false;
+    return f(width, height, rgba as any, rgba.length) === 1;
+  }
+
+  /** Copy a file object (paste into file managers / attachment targets). */
+  setClipboardFile(path: string): boolean {
+    const f = winClipboardExt.dd_window_set_clipboard_file;
+    return !!f && f(path) === 1;
   }
 
   getClipboardText(): string {
