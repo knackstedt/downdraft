@@ -5,12 +5,11 @@ use std::io::Cursor;
 
 // `format` is retained for FFI stability — kira's symphonia probe
 // auto-detects the container (wav/ogg/mp3/flac) from the bytes.
-pub fn load_buffer(engine: &mut AudioEngine, data: &[u8], _format: i32) -> i32 {
-    let sound_data = match StaticSoundData::from_cursor(Cursor::new(data.to_vec())) {
-        Ok(d) => d,
-        Err(_) => return -1,
-    };
+pub fn decode_buffer(data: &[u8], _format: i32) -> Option<StaticSoundData> {
+    StaticSoundData::from_cursor(Cursor::new(data.to_vec())).ok()
+}
 
+pub fn insert_buffer(engine: &mut AudioEngine, sound_data: StaticSoundData) -> i32 {
     let id = engine.next_buffer_id;
     engine.next_buffer_id += 1;
     engine.buffers.insert(id, sound_data);

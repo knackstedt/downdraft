@@ -12,4 +12,9 @@ crate-type = ["cdylib"]
 # kira's default features pull symphonia with mp3/ogg/flac/wav/pcm decode —
 # StaticSoundData::from_cursor covers every format the FFI accepts, so no
 # direct symphonia dependency is needed.
-kira = "0.12"
+kira = { version = "0.12", default-features = false, features = ["cpal", "mp3", "ogg", "vorbis", "flac", "wav", "pcm"] }
+# Exact-version-locked to kira's cpal — DirectCpalBackend::Error must be the
+# same cpal::Error type kira exposes. Keep realtime thread promotion (the
+# stock backend had it); omit realtime-dbus and its session-bus dependency.
+cpal = { version = "=0.18.2", features = ["realtime"] }
+rtrb = "0.4"
