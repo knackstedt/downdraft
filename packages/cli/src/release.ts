@@ -55,6 +55,7 @@ interface ReleaseArgs {
   noStrip: boolean;
   out: string;
   retainMcp: boolean;
+  bytecode: boolean;
   verbose: boolean;
   runtime: string | null;
   format: string | null;
@@ -101,6 +102,7 @@ function parseReleaseArgs(args: string[]): ReleaseArgs {
     noStrip: parsed.flags["no-strip"] as boolean,
     out: (parsed.flags.out as string) || "release",
     retainMcp: parsed.flags.mcp as boolean,
+    bytecode: parsed.flags.bytecode as boolean,
     verbose: parsed.flags.verbose as boolean,
     runtime: (parsed.flags.runtime as string) || null,
     format: (parsed.flags.format as string) || null,
@@ -275,6 +277,7 @@ function packageNative(
           `--app-id=${info.appId}`,
           ...(opts.webui ? [`--webui=${opts.webui}`] : []),
           ...(opts.retainMcp ? ["--mcp"] : []),
+          ...(opts.bytecode ? ["--bytecode"] : []),
           entry,
           resolve(opts.out),
         ];
@@ -299,6 +302,7 @@ function packageNative(
         `--product-version=${info.version}`,
         ...(opts.webui ? [`--webui=${opts.webui}`] : []),
         ...(opts.retainMcp ? ["--mcp"] : []),
+        ...(opts.bytecode ? ["--bytecode"] : []),
         entry,
         outfile,
       ];

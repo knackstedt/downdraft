@@ -59,6 +59,7 @@ export const COMMANDS: CommandEntry[] = [
         { name: "skip-build", type: "boolean", description: "Alias for --stage=package" },
         { name: "build-only", type: "boolean", description: "Alias for --stage=build" },
         { name: "mcp", type: "boolean", description: "Retain the MCP automation endpoint in the packaged binary" },
+        { name: "bytecode", type: "boolean", description: "Embed pre-compiled bytecode in the bun-compiled binary — faster startup, slightly larger file (bun runtime only)" },
         { name: "webui", type: "string", enum: ["cef", "wpe", "none", "auto"], description: "Heavyweight web UI backend to stage: cef (Chromium — desktop default), wpe (embedded WebKit — linux/android), none, or auto (default: webui.backend in downdraft.config.json, else auto)" },
         { name: "verbose", alias: "v", type: "boolean", description: "Verbose logging" },
       ],
