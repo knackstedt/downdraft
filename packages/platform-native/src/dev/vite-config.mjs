@@ -29,14 +29,38 @@ const SIM_UPDATE_EXTS = new Set([
 
 // ── tsconfig paths → vite aliases ───────────────────────────────────────────
 
-/** Strip JSONC comments + trailing commas so JSON.parse accepts tsconfig. */
+/** Strip JSONC comments + trailing commas so JSON.parse accepts tsconfig.
+ *  The scanner is string-aware — wildcard path keys such as
+ *  "@app/shared/*" must not be mistaken for block comments. */
 function parseJsonc(text) {
-  return JSON.parse(
-    text
-      .replace(/\/\/[^\n]*/g, "")
-      .replace(/\/\*[\s\S]*?\*\//g, "")
-      .replace(/,(\s*[}\]])/g, "$1"),
-  );
+  let out = "";
+  let i = 0;
+  let inString = false;
+  let quote = "";
+  while (i < text.length) {
+    const c = text[i];
+    if (inString) {
+      out += c;
+      if (c === "\\") { if (i + 1 < text.length) out += text[++i]; }
+      else if (c === quote) inString = false;
+      i++;
+      continue;
+    }
+    if (c === '"' || c === "'") { inString = true; quote = c; out += c; i++; continue; }
+    if (c === "/" && text[i + 1] === "/") {
+      while (i < text.length && text[i] !== "\n") i++;
+      continue;
+    }
+    if (c === "/" && text[i + 1] === "*") {
+      i += 2;
+      while (i + 1 < text.length && !(text[i] === "*" && text[i + 1] === "/")) i++;
+      i += 2;
+      continue;
+    }
+    out += c;
+    i++;
+  }
+  return JSON.parse(out.replace(/,(\s*[}\]])/g, "$1"));
 }
 
 /**
