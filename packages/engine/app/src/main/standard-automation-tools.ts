@@ -64,7 +64,12 @@ export type StandardToolName =
   | "inject_input"
   | "clear_injected_input"
   | "dispatch_key"
+  | "dispatch_textinput"
+  | "dispatch_type"
   | "dispatch_click"
+  | "dispatch_drag"
+  | "clipboard_read"
+  | "clipboard_write"
   | "wait_for_condition"
   | "set_test_state"
   | "get_player_state"
@@ -170,6 +175,14 @@ export interface StandardAutomationContext {
   resumeRendering?: () => void;
   /** Set a target FPS cap (set_test_state targetFPS). */
   setTargetFPS?: (fps: number) => void;
+
+  /** Optional clipboard bridge for clipboard_read/clipboard_write tools.
+   * Read may return a string or a structured object (for rich clipboard
+   * implementations). Omit either callback to omit that direction. */
+  clipboard?: {
+    read?: () => unknown | Promise<unknown>;
+    write?: (text: string) => void | Promise<void>;
+  };
 
   /** App-specific tools appended to the standard set. */
   extraTools?: McpToolRegistration[];
@@ -392,6 +405,75 @@ export function createStandardAutomationTools(ctx: StandardAutomationContext): M
     });
   }
 
+  // ── dispatch_textinput ──
+  if (want("dispatch_textinput")) {
+    tools.push({
+      def: {
+        name: "dispatch_textinput",
+        description: "Dispatch a DOM textinput/input event on window. This exercises the native text-input path separately from keydown, which is essential on platforms where real typing produces both.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            text: { type: "string", description: "Text data delivered by the input event" },
+            inputType: { type: "string", default: "insertText" },
+          },
+          required: ["text"],
+        },
+      },
+      handler: (params: Record<string, unknown>) => {
+        const text = String(params.text ?? "");
+        const inputType = String(params.inputType ?? "insertText");
+        const InputEvt = (globalThis as { InputEvent?: typeof InputEvent }).InputEvent;
+        let ev: Event;
+        if (InputEvt) {
+          ev = new InputEvt("textinput", { bubbles: true, cancelable: true, data: text, inputType } as InputEventInit);
+        } else {
+          ev = new Event("textinput", { bubbles: true, cancelable: true });
+          Object.defineProperty(ev, "data", { value: text });
+          Object.defineProperty(ev, "inputType", { value: inputType });
+        }
+        window.dispatchEvent(ev);
+        return jsonResult({ dispatched: true, text, inputType });
+      },
+    });
+  }
+
+  // ── dispatch_type ──
+  if (want("dispatch_type")) {
+    tools.push({
+      def: {
+        name: "dispatch_type",
+        description: "Type text through the realistic keydown → textinput → keyup sequence. Use this when testing duplicate-input handling rather than app-specific direct insertion tools.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            text: { type: "string" },
+            delayMs: { type: "number", default: 0, description: "Delay between characters" },
+          },
+          required: ["text"],
+        },
+      },
+      handler: async (params: Record<string, unknown>) => {
+        const text = String(params.text ?? "");
+        const delayMs = Math.max(0, Number(params.delayMs ?? 0));
+        for (const key of Array.from(text)) {
+          const down = new KeyboardEvent("keydown", { key, code: key, bubbles: true, cancelable: true } as KeyboardEventInit);
+          try { Object.defineProperty(down, "keyCode", { value: domKeyCodeFor(key) }); } catch { /* optional */ }
+          window.dispatchEvent(down);
+          const ev = new Event("textinput", { bubbles: true, cancelable: true });
+          Object.defineProperty(ev, "data", { value: key });
+          Object.defineProperty(ev, "inputType", { value: "insertText" });
+          window.dispatchEvent(ev);
+          const up = new KeyboardEvent("keyup", { key, code: key, bubbles: true, cancelable: true } as KeyboardEventInit);
+          try { Object.defineProperty(up, "keyCode", { value: domKeyCodeFor(key) }); } catch { /* optional */ }
+          window.dispatchEvent(up);
+          if (delayMs) await new Promise((r) => setTimeout(r, delayMs));
+        }
+        return jsonResult({ dispatched: true, chars: Array.from(text).length });
+      },
+    });
+  }
+
   // ── dispatch_click ──
   if (want("dispatch_click")) {
     tools.push({
@@ -407,6 +489,13 @@ export function createStandardAutomationTools(ctx: StandardAutomationContext): M
             button: { type: "number", description: "Mouse button (0=left, 1=middle, 2=right). Default 0." },
             deltaX: { type: "number", description: "Wheel deltaX in pixels (type=wheel only). Default 0." },
             deltaY: { type: "number", description: "Wheel deltaY in pixels (type=wheel only). Default 120 (one detent down)." },
+            deltaMode: { type: "number", description: "Wheel deltaMode (0=pixels, 1=lines, 2=pages). Default 0." },
+            ctrlKey: { type: "boolean", default: false },
+            shiftKey: { type: "boolean", default: false },
+            altKey: { type: "boolean", default: false },
+            metaKey: { type: "boolean", default: false },
+            clicks: { type: "number", default: 1, description: "Repeat a full click this many times (2=double-click, 3=triple-click), with realistic click detail counts." },
+            detail: { type: "number", description: "Override MouseEvent detail/click count for click events. Normally inferred from clicks." },
           },
         },
       },
@@ -419,6 +508,10 @@ export function createStandardAutomationTools(ctx: StandardAutomationContext): M
         const y = (params.y as number) ?? surface.height / 2;
         const type = (params.type as string) ?? "click";
         const button = (params.button as number) ?? 0;
+        const mods = {
+          ctrlKey: !!params.ctrlKey, shiftKey: !!params.shiftKey,
+          altKey: !!params.altKey, metaKey: !!params.metaKey,
+        };
         const rect = surface.getBoundingClientRect();
         const clientX = rect.left + x;
         const clientY = rect.top + y;
@@ -433,16 +526,18 @@ export function createStandardAutomationTools(ctx: StandardAutomationContext): M
         if (type === "wheel") {
           const deltaX = (params.deltaX as number) ?? 0;
           const deltaY = (params.deltaY as number) ?? 120;
+          const deltaMode = (params.deltaMode as number) ?? 0;
           fire(new WheelEvent("wheel", {
-            bubbles: true, cancelable: true, clientX, clientY, deltaX, deltaY, deltaMode: 0,
+            bubbles: true, cancelable: true, clientX, clientY, deltaX, deltaY, deltaMode, ...mods,
           }));
-          return jsonResult({ dispatched: true, x, y, type, deltaX, deltaY });
+          return jsonResult({ dispatched: true, x, y, type, deltaX, deltaY, deltaMode, ...mods });
         }
         // Real pointer input produces the pointer* event before its compat
         // mouse* event. RendererInputBus listens on pointer*; older UI code
         // listens on mouse* — emit both so either sees a real click.
         const PtrEvent = (globalThis as any).PointerEvent;
         const downMask = MOUSE_BUTTON_MASK[button] ?? 1;
+        let currentDetail = 0;
         const fireOne = (name: string, isPointer: boolean, buttons: number) => {
           // movementX/Y: real MouseEvents default them to 0 — leaving them
           // undefined makes unguarded consumers (`yaw += e.movementX`) go
@@ -451,10 +546,10 @@ export function createStandardAutomationTools(ctx: StandardAutomationContext): M
             fire(new PtrEvent(name, {
               bubbles: true, cancelable: true, clientX, clientY, button, buttons,
               pointerId: 1, pointerType: "mouse", isPrimary: true,
-              movementX: 0, movementY: 0,
+              movementX: 0, movementY: 0, detail: currentDetail, ...mods,
             }));
           } else if (!isPointer) {
-            fire(new MouseEvent(name, { bubbles: true, cancelable: true, clientX, clientY, button, buttons, movementX: 0, movementY: 0 }));
+            fire(new MouseEvent(name, { bubbles: true, cancelable: true, clientX, clientY, button, buttons, movementX: 0, movementY: 0, detail: currentDetail, ...mods }));
           }
         };
         if (type === "click") {
@@ -462,21 +557,28 @@ export function createStandardAutomationTools(ctx: StandardAutomationContext): M
           // the pointerdown→pointerup pair to register press and click. The
           // native blitz doc hit-tests on pointer position, so a pointermove
           // must precede the pair to place the cursor on the target first.
-          fireOne("pointermove", true, 0);
-          fireOne("mousemove", false, 0);
-          fireOne("pointerdown", true, downMask);
-          fireOne("mousedown", false, downMask);
-          // Blitz registers the press on its frame tick — down and up in the
-          // same JS turn never cross a frame boundary, so no click fires.
-          // Hold the press across ~2 frames like a real click.
-          await new Promise((r) => setTimeout(r, 80));
-          fireOne("pointerup", true, 0);
-          fireOne("mouseup", false, 0);
-          fireOne("click", false, 0);
-          // Blitz resolves the press→click on the next pointer event, so a
-          // trailing move flushes the click through.
-          fireOne("pointermove", true, 0);
-          fireOne("mousemove", false, 0);
+          const clickCount = Math.max(1, Math.floor((params.clicks as number) ?? 1));
+          for (let clickNo = 1; clickNo <= clickCount; clickNo++) {
+            currentDetail = 0;
+            fireOne("pointermove", true, 0);
+            fireOne("mousemove", false, 0);
+            currentDetail = (params.detail as number) ?? clickNo;
+            fireOne("pointerdown", true, downMask);
+            fireOne("mousedown", false, downMask);
+            // Blitz registers the press on its frame tick — down and up in the
+            // same JS turn never cross a frame boundary, so no click fires.
+            // Hold the press across ~2 frames like a real click.
+            await new Promise((r) => setTimeout(r, 80));
+            fireOne("pointerup", true, 0);
+            fireOne("mouseup", false, 0);
+            fireOne("click", false, 0);
+            // Blitz resolves the press→click on the next pointer event, so a
+            // trailing move flushes the click through.
+            currentDetail = 0;
+            fireOne("pointermove", true, 0);
+            fireOne("mousemove", false, 0);
+            if (clickNo < clickCount) await new Promise((r) => setTimeout(r, 70));
+          }
         } else {
           const buttons = type === "mouseup" || type === "mousemove" ? 0 : downMask;
           const pointerType = POINTER_COMPANION[type];
@@ -489,6 +591,65 @@ export function createStandardAutomationTools(ctx: StandardAutomationContext): M
           targetTag: targetEl.tagName ?? targetEl.id ?? "surface",
           targetClass: targetEl.className?.toString().slice(0, 80),
         });
+      },
+    });
+  }
+
+  // ── dispatch_drag ──
+  if (want("dispatch_drag")) {
+    tools.push({
+      def: {
+        name: "dispatch_drag",
+        description: "Perform an atomic pointer drag with realistic pointer/mouse events, frame-spaced movement, optional modifiers, and configurable duration.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            x: { type: "number" }, y: { type: "number" },
+            x2: { type: "number" }, y2: { type: "number" },
+            button: { type: "number", default: 0 },
+            steps: { type: "number", default: 8 },
+            durationMs: { type: "number", default: 120 },
+            ctrlKey: { type: "boolean", default: false }, shiftKey: { type: "boolean", default: false },
+            altKey: { type: "boolean", default: false }, metaKey: { type: "boolean", default: false },
+          },
+          required: ["x", "y", "x2", "y2"],
+        },
+      },
+      handler: async (params: Record<string, unknown>) => {
+        const surface = resolveSurface(ctx.surface);
+        if (!surface) return errorResult("Surface not available");
+        const rect = surface.getBoundingClientRect();
+        const target = surface as unknown as EventTarget;
+        const fire = (ev: Event) => { target.dispatchEvent(ev); (window as any).dispatchEvent?.(ev); };
+        const button = (params.button as number) ?? 0;
+        const downMask = MOUSE_BUTTON_MASK[button] ?? 1;
+        const mods = {
+          ctrlKey: !!params.ctrlKey, shiftKey: !!params.shiftKey,
+          altKey: !!params.altKey, metaKey: !!params.metaKey,
+        };
+        const PtrEvent = (globalThis as any).PointerEvent;
+        const fireAt = (name: string, x: number, y: number, buttons: number) => {
+          const clientX = rect.left + x, clientY = rect.top + y;
+          const init = { bubbles: true, cancelable: true, clientX, clientY, button, buttons, movementX: 0, movementY: 0, ...mods };
+          if (PtrEvent && name.startsWith("pointer")) {
+            fire(new PtrEvent(name, { ...init, pointerId: 1, pointerType: "mouse", isPrimary: true }));
+          }
+          fire(new MouseEvent(name.replace("pointer", "mouse"), init));
+        };
+        const x = Number(params.x), y = Number(params.y), x2 = Number(params.x2), y2 = Number(params.y2);
+        const steps = Math.max(1, Math.floor((params.steps as number) ?? 8));
+        const durationMs = Math.max(0, (params.durationMs as number) ?? 120);
+        fireAt("pointermove", x, y, 0);
+        fireAt("pointerdown", x, y, downMask);
+        await new Promise((r) => setTimeout(r, 30));
+        for (let i = 1; i <= steps; i++) {
+          const t = i / steps;
+          fireAt("pointermove", x + (x2 - x) * t, y + (y2 - y) * t, downMask);
+          if (durationMs) await new Promise((r) => setTimeout(r, durationMs / steps));
+        }
+        fireAt("pointerup", x2, y2, 0);
+        fireAt("pointermove", x2, y2, 0);
+        return jsonResult({ dispatched: true, x, y, x2, y2, steps, ...mods });
       },
     });
   }
@@ -711,6 +872,30 @@ export function createStandardAutomationTools(ctx: StandardAutomationContext): M
         } catch (e) {
           return errorResult((e as Error).message);
         }
+      },
+    });
+  }
+
+  if (want("clipboard_read") && ctx.clipboard?.read) {
+    tools.push({
+      def: {
+        name: "clipboard_read",
+        description: "Read the app-provided clipboard bridge. Returns plain text or the bridge's structured rich clipboard object.",
+        inputSchema: { type: "object", properties: {} },
+      },
+      handler: async () => jsonResult({ ok: true, clipboard: await ctx.clipboard!.read!() }),
+    });
+  }
+  if (want("clipboard_write") && ctx.clipboard?.write) {
+    tools.push({
+      def: {
+        name: "clipboard_write",
+        description: "Write plain text through the app-provided clipboard bridge.",
+        inputSchema: { type: "object", properties: { text: { type: "string" } }, required: ["text"] },
+      },
+      handler: async (params) => {
+        await ctx.clipboard!.write!(String(params.text ?? ""));
+        return jsonResult({ ok: true, written: String(params.text ?? "").length });
       },
     });
   }
