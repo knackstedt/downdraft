@@ -611,10 +611,10 @@ fn pump_create_window(el: &winit::event_loop::ActiveEventLoop) {
     }
 }
 
-/// Flush the deferred create ack. `settle` = a window event just arrived —
-/// the initial state report has landed and the reply can go immediately;
-/// without it, only the deadline releases the ack. Restores Wait control
-/// flow once the ack is consumed.
+/// Flush the deferred create ack. `settle` = an initial size/scale configure
+/// just arrived — the compositor's placement state has landed and the reply
+/// can go immediately; without it, only the deadline releases the ack.
+/// Restores Wait control flow once the ack is consumed.
 #[cfg(all(not(target_os = "android"), not(target_os = "macos")))]
 fn flush_create_ack(el: &winit::event_loop::ActiveEventLoop, settle: bool) {
     let ack = {
@@ -721,6 +721,10 @@ impl ApplicationHandler<LoopCmd> for Pump {
         // unwraps X11 errors — e.g. touching a window the OS already tore
         // down) must neither kill the pump thread nor leave the loop
         // silently dropping every later OS event.
+        let initial_configure = matches!(
+            &ev,
+            WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. }
+        );
         let mut guard = ctx_guard();
         if let Some(ctx) = guard.as_mut() {
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -728,9 +732,11 @@ impl ApplicationHandler<LoopCmd> for Pump {
             }));
         }
         drop(guard);
-        // First window event = the compositor's initial state report —
-        // release the deferred create ack.
-        flush_create_ack(el, true);
+        // Only an initial size/scale configure proves the compositor's
+        // placement state landed. Cursor/focus noise must not release the
+        // create ack early and re-create the launch-time extent race; the
+        // deadline remains as the no-configure fallback.
+        flush_create_ack(el, initial_configure);
     }
 
     fn about_to_wait(&mut self, el: &winit::event_loop::ActiveEventLoop) {
@@ -1905,6 +1911,75 @@ pub extern "C" fn dd_window_get_display_info(refresh_out: *mut c_int, scale_out:
             }
         }
     });
+}
+
+#[no_mangle]
+pub extern "C" fn dd_window_get_display_info_precise(
+    refresh_millihertz_out: *mut c_int,
+    scale_out: *mut f32,
+) {
+    ffi!((), {
+        let mut refresh_millihertz = 0;
+        let mut scale = 1.0f32;
+        if let Some(w) = win() {
+            if let Some(m) = w.current_monitor() {
+                if let Some(mhz) = m.refresh_rate_millihertz() {
+                    refresh_millihertz = mhz as c_int;
+                }
+                scale = m.scale_factor() as f32;
+            }
+        }
+        unsafe {
+            if !refresh_millihertz_out.is_null() {
+                *refresh_millihertz_out = refresh_millihertz;
+            }
+            if !scale_out.is_null() {
+                *scale_out = scale;
+            }
+        }
+    });
+}
+
+#[no_mangle]
+pub extern "C" fn dd_window_get_monitor_count() -> c_int {
+    ffi!(0, {
+        win()
+            .map(|w| w.available_monitors().count() as c_int)
+            .unwrap_or(0)
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn dd_window_get_monitor_bounds(
+    index: c_int,
+    x_out: *mut c_int,
+    y_out: *mut c_int,
+    width_out: *mut c_int,
+    height_out: *mut c_int,
+) -> c_int {
+    ffi!(0, {
+        let Some(w) = win() else { return 0 };
+        let Some(m) = w.available_monitors().nth(index.max(0) as usize) else {
+            return 0;
+        };
+        let pos = m.position();
+        let size = m.size();
+        unsafe {
+            if !x_out.is_null() {
+                *x_out = pos.x;
+            }
+            if !y_out.is_null() {
+                *y_out = pos.y;
+            }
+            if !width_out.is_null() {
+                *width_out = size.width as c_int;
+            }
+            if !height_out.is_null() {
+                *height_out = size.height as c_int;
+            }
+        }
+        1
+    })
 }
 
 #[no_mangle]

@@ -1,12 +1,12 @@
 // ============================================================================
 // host-lifecycle.ts — native host lifecycle features:
 //
-//   - single-instance lock (per-appId singleton.lock in userData)
+//   - optional single-instance lock (per-appId singleton.lock in userData)
 //   - window-state persistence (size/position restored across runs)
 //   - error dialogs (native message box + stderr/clipboard mirror)
 //
 // Wired into createNativeHost when appId is set; deterministic/test mode and
-// DOWNDRAFT_MULTI_INSTANCE=1 opt out of the single-instance lock so e2e and
+// DOWNDRAFT_MULTI_INSTANCE=1 opt out of the opt-in single-instance lock so e2e and
 // dev workflows can still run concurrent instances.
 // ============================================================================
 
@@ -97,14 +97,19 @@ function statePath(appId: string): string {
 // Positive-but-degenerate sizes are almost always damage from a resize storm
 // (minimized/monitors-torn-down windows can report 1×1 or single-digit px),
 // not a bounds the user meant to persist. Ignore them rather than reseeding
-// the collapse on every launch.
+// the collapse on every launch. This is deliberately lower than the visibility
+// threshold below — small utility windows are legitimate and must persist.
 const MIN_PERSISTED_WINDOW_DIM = 8;
+// A restored position has to leave a meaningful slice on an attached monitor.
+// Smaller overlaps are usually output-teardown debris, not deliberate placement.
+const MIN_VISIBLE_SLICE_DIM = 64;
 
 export function loadWindowState(appId: string): NativeWindowState | null {
   try {
     const s = JSON.parse(readFileSync(statePath(appId), "utf-8")) as NativeWindowState;
-    if (typeof s.width === "number" && s.width >= MIN_PERSISTED_WINDOW_DIM
-      && typeof s.height === "number" && s.height >= MIN_PERSISTED_WINDOW_DIM) return s;
+    if (Number.isFinite(s.x) && Number.isFinite(s.y)
+      && Number.isFinite(s.width) && s.width >= MIN_PERSISTED_WINDOW_DIM
+      && Number.isFinite(s.height) && s.height >= MIN_PERSISTED_WINDOW_DIM) return s;
   } catch { /* no saved state */ }
   return null;
 }
@@ -116,7 +121,8 @@ function saveWindowState(appId: string, window: NativeWindow): void {
     const pos = window.getWindowPos();
     const size = window.getWindowSize();
     const maximized = window.isMaximized();
-    if (size.width < MIN_PERSISTED_WINDOW_DIM || size.height < MIN_PERSISTED_WINDOW_DIM) return;
+    if (!Number.isFinite(pos.x) || !Number.isFinite(pos.y)
+      || size.width < MIN_PERSISTED_WINDOW_DIM || size.height < MIN_PERSISTED_WINDOW_DIM) return;
     // Maximized bounds are the monitor's — persisting them would grow the
     // normal-mode restore on every run. Keep the last saved normal bounds
     // and only flip the flag; the first run maximized falls back to the
@@ -130,9 +136,61 @@ function saveWindowState(appId: string, window: NativeWindow): void {
   } catch { /* best-effort — window may be gone during teardown */ }
 }
 
+interface Rect { x: number; y: number; width: number; height: number }
+
+function overlap(a: Rect, b: Rect): { width: number; height: number } {
+  const width = Math.max(0, Math.min(a.x + a.width, b.x + b.width) - Math.max(a.x, b.x));
+  const height = Math.max(0, Math.min(a.y + a.height, b.y + b.height) - Math.max(a.y, b.y));
+  return { width, height };
+}
+
+/** Clamp/discard persisted geometry against the monitors attached NOW.
+ *  Saved state commonly survives output teardown, VM reconfiguration, and
+ *  fractional-scale changes. A size is still useful when its position is
+ *  gone, so the two are validated independently; position only has to keep
+ *  a meaningful slice visible on some monitor. */
+export function sanitizeWindowState(saved: NativeWindowState, window: NativeWindow): { state: NativeWindowState; restorePosition: boolean } | null {
+  const monitors = window.getMonitorBounds();
+  let width = Math.floor(saved.width);
+  let height = Math.floor(saved.height);
+  if (width < MIN_PERSISTED_WINDOW_DIM || height < MIN_PERSISTED_WINDOW_DIM) return null;
+  let restorePosition = true;
+
+  if (monitors.length > 0) {
+    const maxWidth = Math.max(...monitors.map((m) => m.width));
+    const maxHeight = Math.max(...monitors.map((m) => m.height));
+    width = Math.min(width, maxWidth);
+    height = Math.min(height, maxHeight);
+    const rect = { x: Math.round(saved.x), y: Math.round(saved.y), width, height };
+    // A straddling multi-monitor position is fine; a position with no
+    // meaningful visible slice is output-teardown debris and must not be
+    // restored (the WM's default centering is safer). Small windows only
+    // need their own full extent visible — a fixed 64×64 requirement would
+    // make every legitimate sub-64px utility window unrestorable.
+    restorePosition = monitors.some((m) => {
+      const o = overlap(rect, m);
+      return o.width >= Math.min(MIN_VISIBLE_SLICE_DIM, width)
+        && o.height >= Math.min(MIN_VISIBLE_SLICE_DIM, height);
+    });
+  }
+
+  return {
+    state: {
+      x: Math.round(saved.x),
+      y: Math.round(saved.y),
+      width,
+      height,
+      maximized: saved.maximized,
+    },
+    restorePosition,
+  };
+}
+
 /** Restore saved bounds and persist them (debounced) on move/resize/close. */
 export function installWindowStatePersistence(appId: string, window: NativeWindow): void {
-  const saved = loadWindowState(appId);
+  const loaded = loadWindowState(appId);
+  const restored = loaded ? sanitizeWindowState(loaded, window) : null;
+  const saved = restored?.state ?? null;
   if (saved) {
     // Stale local shim builds may predate dd_window_set_size.
     try {
@@ -156,7 +214,9 @@ export function installWindowStatePersistence(appId: string, window: NativeWindo
       applied = true;
       clearInterval(poll);
       clearTimeout(fallback);
-      try { window.setWindowPos(saved.x, saved.y); } catch { /* best-effort */ }
+      if (restored?.restorePosition) {
+        try { window.setWindowPos(saved.x, saved.y); } catch { /* best-effort */ }
+      }
       // Re-maximize after the normal-mode bounds land — unmaximize then
       // returns to the remembered size/position instead of a default.
       if (saved.maximized) {

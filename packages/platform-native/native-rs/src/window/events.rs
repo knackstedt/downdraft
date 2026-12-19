@@ -527,13 +527,20 @@ pub fn translate_window_event(
         }
 
         WindowEvent::Resized(size) => {
-            push(
-                wid,
-                Ev::Resize {
-                    w: size.width as i32,
-                    h: size.height as i32,
-                },
-            );
+            // Minimization/output-teardown transients can report 0×0. That is
+            // occlusion state, not a real drawable extent: forwarding it lets
+            // the coalescer clobber a legitimate resize and wedges surfaces at
+            // 1×1. The next non-zero resize (or extent reconcile) is the only
+            // useful signal.
+            if size.width > 0 && size.height > 0 {
+                push(
+                    wid,
+                    Ev::Resize {
+                        w: size.width as i32,
+                        h: size.height as i32,
+                    },
+                );
+            }
         }
 
         WindowEvent::Moved(pos) => {

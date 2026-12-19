@@ -57,6 +57,7 @@ import {
     win,
     winDesktop,
     winClipboardExt,
+    winDisplayExt,
     winExt,
     winMulti,
     wireButtonsToDom
@@ -259,7 +260,16 @@ export class NativeWindow extends MiniEventTarget {
   // Latest window resize, coalesced — the native pump emits one event per pixel during a
   // drag (and a burst on maximize); only the newest dims are applied, once
   // per loop iteration, so listeners + the surface see a single resize.
-  private pendingResize: { width: number; height: number } | null = null;
+  private pendingResize: { width: number; height: number; source: "event" | "reconcile" } | null = null;
+
+  /** Queue a resize, preserving event-derived data over a same-iteration
+   *  reconcile snapshot. Reconcile is ground truth on its own iteration, but
+   *  it must not clobber a newer native resize that is already queued. */
+  private queuePendingResize(width: number, height: number, source: "event" | "reconcile"): void {
+    if (!(width > 0) || !(height > 0)) return;
+    if (source === "reconcile" && this.pendingResize?.source === "event") return;
+    this.pendingResize = { width, height, source };
+  }
   // Extent-reconcile cadence (see the runLoop check) — resizes can be missed
   // entirely when the platform moves/resizes the window outside winit's
   // event stream (monitor disconnect re-homing, WM re-tiles on output
@@ -328,6 +338,15 @@ export class NativeWindow extends MiniEventTarget {
 
   constructor(config: NativeWindowConfig) {
     super();
+    // Width/height are public config input: NaN, zero, negatives, and huge
+    // values otherwise reach native creation, where clamping silently turns
+    // them into 1px or WM-specific geometry. Normalize to a sane positive
+    // integer before any create/early-host path consumes them.
+    config = {
+      ...config,
+      width: Number.isFinite(config.width) ? Math.max(1, Math.min(16384, Math.round(config.width))) : 1280,
+      height: Number.isFinite(config.height) ? Math.max(1, Math.min(16384, Math.round(config.height))) : 720,
+    };
     // 1. Create the native window — identity/icon must land before create (the
     // winit attrs bake them in); env-based DD_APP_ID/DD_APP_ICON covers
     // launcher-exported env, these cover runtimes whose process.env writes
@@ -419,8 +438,21 @@ export class NativeWindow extends MiniEventTarget {
 
     // 3. Create NativeSurface — the scale-factor getter feeds its CSS-px
     //    clientWidth/clientHeight (the window polyfill doesn't exist yet).
+    //    Seed from the real post-create extent, not the requested logical
+    //    dimensions: KWin placement/scaling/restored state may already have
+    //    changed them, and a stale first swapchain causes the launch-time
+    //    resize/reconfigure churn seen on Plasma.
+    let surfaceWidth = config.width;
+    let surfaceHeight = config.height;
+    try {
+      const actual = this.getWindowSize();
+      if (actual.width > 0 && actual.height > 0) {
+        surfaceWidth = actual.width;
+        surfaceHeight = actual.height;
+      }
+    } catch { /* pre-size libs — requested dims are the only fallback */ }
     this.surface = new NativeSurface(
-      config.width, config.height, this.surfacePtr,
+      surfaceWidth, surfaceHeight, this.surfacePtr,
       () => this.getDisplayInfo().scaleFactor,
     );
     this.startTime = performance.now();
@@ -646,15 +678,47 @@ export class NativeWindow extends MiniEventTarget {
     if (this.windowHandle === 0) win.dd_window_set_size(width, height);
   }
 
-  /** Refresh rate (Hz) and content scale factor of the display the window is on. */
-  getDisplayInfo(): { refreshRate: number; scaleFactor: number } {
+  /** Precise refresh rate (millihertz) and content scale factor of the
+   *  display the window is on. Millihertz matters on mixed-refresh desktops:
+   *  truncating 99.98/143.98Hz to integer Hz measurably mis-paces software
+   *  rAF and compounds FIFO backpressure at launch. */
+  getDisplayMetrics(): { refreshMillihertz: number; scaleFactor: number } {
     const refresh = new Int32Array(1);
     const scale = new Float32Array(1);
-    win.dd_window_get_display_info(refresh as any, scale as any);
-    const hz = refresh[0]! > 0 ? refresh[0]!
-      : this.vsyncIntervalMs > 0 ? 1000 / this.vsyncIntervalMs
+    const precise = winDisplayExt.dd_window_get_display_info_precise;
+    if (precise) {
+      precise(refresh as any, scale as any);
+    } else {
+      win.dd_window_get_display_info(refresh as any, scale as any);
+      refresh[0] = refresh[0]! * 1000;
+    }
+    const mhz = refresh[0]! > 0 ? refresh[0]!
+      : this.vsyncIntervalMs > 0 ? Math.round(1000_000 / this.vsyncIntervalMs)
       : 0;
-    return { refreshRate: hz, scaleFactor: scale[0] ?? 1.0 };
+    return { refreshMillihertz: mhz, scaleFactor: scale[0] ?? 1.0 };
+  }
+
+  /** Refresh rate (Hz) and content scale factor of the display the window is on. */
+  getDisplayInfo(): { refreshRate: number; scaleFactor: number } {
+    const metrics = this.getDisplayMetrics();
+    return { refreshRate: metrics.refreshMillihertz / 1000, scaleFactor: metrics.scaleFactor };
+  }
+
+  /** Physical bounds of every currently attached monitor, best-effort. */
+  getMonitorBounds(): { x: number; y: number; width: number; height: number }[] {
+    const countFn = winDisplayExt.dd_window_get_monitor_count;
+    const boundsFn = winDisplayExt.dd_window_get_monitor_bounds;
+    if (!countFn || !boundsFn) return [];
+    const count = Math.max(0, countFn());
+    const out: { x: number; y: number; width: number; height: number }[] = [];
+    for (let i = 0; i < count; i++) {
+      const v = new Int32Array(4);
+      if (boundsFn(i, v.subarray(0, 1) as any, v.subarray(1, 2) as any, v.subarray(2, 3) as any, v.subarray(3, 4) as any) === 1
+        && v[2]! > 0 && v[3]! > 0) {
+        out.push({ x: v[0]!, y: v[1]!, width: v[2]!, height: v[3]! });
+      }
+    }
+    return out;
   }
 
   /** Push DD_EVENT_QUIT so the event loop exits through the normal close path. */
@@ -725,9 +789,10 @@ export class NativeWindow extends MiniEventTarget {
     const now = performance.now();
     if (this.frameIntervalMs <= 0 || now - this.frameIntervalCheckedAt > NativeWindow.FRAME_INTERVAL_RECHECK_MS) {
       this.frameIntervalCheckedAt = now;
-      const hz = this.getDisplayInfo().refreshRate;
-      if (hz > 0) {
-        const interval = 1000 / hz;
+      const mhz = this.getDisplayMetrics().refreshMillihertz;
+      const hz = mhz / 1000;
+      if (mhz > 0) {
+        const interval = 1000_000 / mhz;
         // current_monitor() flaps when the window straddles displays with
         // different refresh rates (e.g. 360Hz + 100Hz) — each flap used to
         // re-pace the loop every recheck. Require two consecutive agreeing
@@ -870,12 +935,12 @@ export class NativeWindow extends MiniEventTarget {
           if (sz.width !== this.surface.width || sz.height !== this.surface.height) {
             log.warn("native-window",
               `extent reconcile: surface ${this.surface.width}x${this.surface.height} ≠ window ${sz.width}x${sz.height} — re-syncing`);
-            this.pendingResize = { width: sz.width, height: sz.height };
+            this.queuePendingResize(sz.width, sz.height, "reconcile");
           } else if (!this.pendingResize) {
             // Same physical extent — still nudge so a silent scale-factor
             // drift recomputes the surface's CSS dims (deduped inside
             // resize()), but never clobber a real queued resize.
-            this.pendingResize = { width: sz.width, height: sz.height };
+            this.queuePendingResize(sz.width, sz.height, "reconcile");
           }
         }
       }
@@ -1197,7 +1262,7 @@ export class NativeWindow extends MiniEventTarget {
         // re-homing). Nudge pendingResize so the surface recomputes its CSS
         // dims against the live factor — deduped when nothing changed.
         const sz = this.getWindowSize();
-        if (sz.width > 0 && sz.height > 0) this.pendingResize = { width: sz.width, height: sz.height };
+        if (sz.width > 0 && sz.height > 0) this.queuePendingResize(sz.width, sz.height, "reconcile");
         this.dispatchEvent({ type: "moved", x: eventView[0], y: eventView[1] });
         break;
       }
@@ -1209,7 +1274,7 @@ export class NativeWindow extends MiniEventTarget {
         // recomputes and re-fires "resize" even when no Resized arrives.
         // (Also re-fires CanvasResizeWatcher, which re-reads the live DPR.)
         const sz = this.getWindowSize();
-        if (sz.width > 0 && sz.height > 0) this.pendingResize = { width: sz.width, height: sz.height };
+        if (sz.width > 0 && sz.height > 0) this.queuePendingResize(sz.width, sz.height, "reconcile");
         this.dispatchEvent({ type: "scale-changed", scaleFactor: floatView[0] });
         break;
       }
@@ -1433,7 +1498,12 @@ export class NativeWindow extends MiniEventTarget {
 
       case DD_EVENT_RESIZE:
         // Coalesced — applied once per loop iteration by flushPendingResize().
-        this.pendingResize = { width: eventView[0], height: eventView[1] };
+        // Older native libs can still forward 0×0 minimize transients; those
+        // are occlusion, not a real resize, and must never clobber a valid
+        // queued extent.
+        if (eventView[0]! > 0 && eventView[1]! > 0) {
+          this.queuePendingResize(eventView[0]!, eventView[1]!, "event");
+        }
         break;
 
       case DD_EVENT_TEXT_INPUT: {
@@ -1552,7 +1622,7 @@ export class NativeWindow extends MiniEventTarget {
           this.surface?.rebindSurface(this.surfacePtr);
           const sz = this.getWindowSize();
           if (sz.width > 0 && sz.height > 0) {
-            this.pendingResize = { width: sz.width, height: sz.height };
+            this.queuePendingResize(sz.width, sz.height, "reconcile");
           }
         }
         this.surfaceSuspended = false;

@@ -119,6 +119,42 @@ export interface WindowClipboardExtSymbols {
   dd_window_set_clipboard_file: (path: string) => number;
 }
 
+// Precision display/monitor-introspection symbols. Kept as their own probe
+// group: missing monitor APIs must not disable clipboard or multi-window
+// support on older native libraries.
+const WINDOW_DISPLAY_SPEC: Record<string, CFunction> = {
+  dd_window_get_display_info_precise: { args: ["ptr", "ptr"], returns: "void" },
+  dd_window_get_monitor_count: { args: [], returns: "i32" },
+  dd_window_get_monitor_bounds: { args: ["i32", "ptr", "ptr", "ptr", "ptr"], returns: "i32" },
+};
+
+let _displayExt: Partial<WindowDisplayExtSymbols> | null = null;
+
+function loadWindowDisplayExt(): Partial<WindowDisplayExtSymbols> {
+  if (_displayExt) return _displayExt;
+  try {
+    const libPath = windowLibPath();
+    const { symbols } = dlopen(libPath, WINDOW_DISPLAY_SPEC);
+    _displayExt = symbols as unknown as Partial<WindowDisplayExtSymbols>;
+  } catch {
+    _displayExt = {};
+  }
+  return _displayExt;
+}
+
+/** Optional precision display/monitor symbols — absent on older libs. */
+export const winDisplayExt: Partial<WindowDisplayExtSymbols> = new Proxy({} as Partial<WindowDisplayExtSymbols>, {
+  get(_target, prop: string) {
+    return (loadWindowDisplayExt() as any)[prop];
+  },
+});
+
+export interface WindowDisplayExtSymbols {
+  dd_window_get_display_info_precise: (refreshMillihertzOut: ptr, scaleOut: ptr) => void;
+  dd_window_get_monitor_count: () => number;
+  dd_window_get_monitor_bounds: (index: number, xOut: ptr, yOut: ptr, widthOut: ptr, heightOut: ptr) => number;
+}
+
 // Multi-window symbols (0.4.5+): secondary windows for overlays/splitscreen.
 // Separate probe group so a lib predating them still satisfies the core spec.
 const WINDOW_MULTI_SPEC: Record<string, CFunction> = {
