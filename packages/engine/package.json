@@ -294,6 +294,21 @@
       "downdraft-source": "./libraries/controller/src/*.ts",
       "default": "./dist/libraries/controller/src/*.js"
     },
+    "./libraries/game-world": {
+      "types": "./libraries/game-world/src/index.ts",
+      "downdraft-source": "./libraries/game-world/src/index.ts",
+      "default": "./dist/libraries/game-world/src/index.js"
+    },
+    "./libraries/game-world/*": {
+      "types": "./libraries/game-world/src/*.ts",
+      "downdraft-source": "./libraries/game-world/src/*.ts",
+      "default": "./dist/libraries/game-world/src/*.js"
+    },
+    "./libraries/game-world/*.ts": {
+      "types": "./libraries/game-world/src/*.ts",
+      "downdraft-source": "./libraries/game-world/src/*.ts",
+      "default": "./dist/libraries/game-world/src/*.js"
+    },
     "./libraries/gaussian-splats": {
       "types": "./libraries/gaussian-splats/src/index.ts",
       "downdraft-source": "./libraries/gaussian-splats/src/index.ts",
