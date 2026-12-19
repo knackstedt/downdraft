@@ -238,8 +238,10 @@ export function assertWgslStructMatches(wgslSource: string, def: WgslStruct): vo
 }
 
 function isStrict(): boolean {
-  return (
-    process?.env?.DOWNDRAFT_STRICT_DIAGNOSTICS === "1" ||
-    (typeof import.meta !== "undefined" && (import.meta as any).env?.DEV)
-  );
+  const override = process?.env?.DOWNDRAFT_STRICT_DIAGNOSTICS;
+  if (override === "1") return true;
+  if (override === "0") return false;
+  const metaEnv = typeof import.meta !== "undefined" ? (import.meta as any).env : undefined;
+  // Bun exposes DEV=true while running tests; test mode is not a dev shell.
+  return !!metaEnv?.DEV && metaEnv?.MODE !== "test";
 }
