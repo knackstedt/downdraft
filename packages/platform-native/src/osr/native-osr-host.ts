@@ -27,6 +27,7 @@ const log = createLogger("info");
 interface PanelState {
   id: string;
   html: string;
+  renderedHtml: string;
   rect: AtlasPanelRect;
 }
 
@@ -52,7 +53,7 @@ function buildAtlasHtml(r: RendererState): string {
   if (r.panels.size === 0) return EMPTY_HTML;
   let body = "";
   for (const p of r.panels.values()) {
-    body += `<div data-panel="${p.id}" style="position:absolute;left:${p.rect.x}px;top:${p.rect.y}px;width:${p.rect.w}px;height:${p.rect.h}px;overflow:hidden;">${p.html}</div>`;
+    body += `<div data-panel="${p.id}" style="position:absolute;left:${p.rect.x}px;top:${p.rect.y}px;width:${p.rect.w}px;height:${p.rect.h}px;overflow:hidden;">${p.renderedHtml}</div>`;
   }
   return `<html><body style="margin:0;padding:0;background:transparent;width:${r.config.width}px;height:${r.config.height}px;overflow:hidden;">${body}</body></html>`;
 }
@@ -142,7 +143,7 @@ export function createNativeOsrHost(): NativeOsrHost {
         ? { x: 0, y: 0, w: config.width, h: config.height }
         : packPanel(r, config.width, config.height);
       if (!rect) return null;
-      r.panels.set(config.id, { id: config.id, html: config.html, rect });
+      r.panels.set(config.id, { id: config.id, html: config.html, renderedHtml: config.html, rect });
       refreshAtlas(r);
       return rect;
     },
@@ -163,6 +164,7 @@ export function createNativeOsrHost(): NativeOsrHost {
       const p = r?.panels.get(panelId);
       if (!r || !p) return;
       p.html = html;
+      p.renderedHtml = html;
       refreshAtlas(r);
     },
 
@@ -180,7 +182,10 @@ export function createNativeOsrHost(): NativeOsrHost {
         if (next !== html) changed = true;
         html = next;
       }
-      if (changed) refreshAtlas(r);
+      if (changed) {
+        p.renderedHtml = html;
+        refreshAtlas(r);
+      }
     },
 
     setContent: async (rendererId, html) => {
