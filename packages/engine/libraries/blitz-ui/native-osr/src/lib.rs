@@ -1378,7 +1378,17 @@ fn write_bound_frame_banded(d: &mut OsrDoc, rect: [u32; 4]) -> c_int {
     // every ordering converges: poll-first uploads the union (correct,
     // pre-banding behavior), message-first uploads the small bands and the
     // poll dedupes on the unchanged seq.
-    if write_bound_header(d, rect) != 0 {
+    // The header names the LAST band, not the union. Frame messages are the
+    // reliable delivery channel for every band (postMessage ordering is
+    // guaranteed); the header exists for the poll latency shortcut and for
+    // emitSabFrame's unbanded fallback. A union header loses every race:
+    // the poll fires per render frame — 60fps in animated views — while
+    // messages wait for a macrotask, so poll-first was the common case and
+    // the union got uploaded every time, negating the banding entirely.
+    // Rows outside the header rect still land in the same transaction, so
+    // whenever the messages are processed their content is already correct.
+    let header_rect = if bands.len() > 1 { *bands.last().unwrap() } else { rect };
+    if write_bound_header(d, header_rect) != 0 {
         return -3;
     }
     for b in &bands {
