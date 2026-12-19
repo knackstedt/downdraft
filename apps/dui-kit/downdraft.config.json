@@ -1,0 +1,11 @@
+{
+  "name": "dui-kit",
+  "version": "0.1.0",
+  "native": {
+    "appId": "downdraft-dui-kit",
+    "title": "DUI Kit"
+  },
+  "gpu": {
+    "mode": "stability"
+  }
+}
