@@ -1276,74 +1276,57 @@ fn compute_bands(d: &OsrDoc, rect: [u32; 4]) -> Vec<[u32; 4]> {
     } else {
         (d.pixels.as_slice(), pw as usize, 0usize, 0usize)
     };
-    if cur_stride == 0 {
+    if cur_stride == 0 || w == 0 {
         return one();
     }
-    // Per-row [first,last] differing x within the rect, in frame coords.
-    let mut rows: Vec<Option<(u32, u32)>> = Vec::with_capacity(h as usize);
+    // Per-row change flags within the rect. Bands split vertically only —
+    // rows keep the union's x range: sparse text updates (a top readout + a
+    // bottom status line ticking together) are separated by hundreds of
+    // unchanged rows, so vertical splits capture nearly all the savings
+    // without per-row x-extent bookkeeping.
+    let mut changed: Vec<bool> = Vec::with_capacity(h as usize);
     unsafe {
         let base = buf.ptr;
         for r in 0..h {
-            let fy = y + r; // frame-space row
-            let sab_row = base.add(FRAME_HEADER + fy as usize * stride);
-            let cur_off = ((fy as usize - cy) * cur_stride) * 4;
-            if cur_off + (x as usize - cx + w as usize) * 4 > cur.len() {
+            let fy = (y + r) as usize;
+            let cur_off = (fy - cy) * cur_stride * 4 + (x as usize - cx) * 4;
+            if cur_off + w as usize * 4 > cur.len() {
                 return one();
             }
             let cur_row = cur.as_ptr().add(cur_off);
-            let mut first: Option<u32> = None;
-            let mut last = 0u32;
-            for i in 0..w {
-                let fx = x + i;
-                let ci = (fx as usize - cx) * 4;
-                let si = fx as usize * 4;
-                let a = std::slice::from_raw_parts(cur_row.add(ci), 4);
-                let b = std::slice::from_raw_parts(sab_row.add(si), 4);
-                if a != b {
-                    if first.is_none() {
-                        first = Some(fx);
-                    }
-                    last = fx;
-                }
-            }
-            rows.push(first.map(|f| (f, last)));
+            let sab_row = base.add(FRAME_HEADER + fy * stride + x as usize * 4);
+            let a = std::slice::from_raw_parts(cur_row, w as usize * 4);
+            let b = std::slice::from_raw_parts(sab_row, w as usize * 4);
+            changed.push(a != b);
         }
     }
-    // Group rows into bands, merging gaps smaller than BAND_MERGE_GAP.
+    // Group changed rows into bands, merging gaps below BAND_MERGE_GAP.
     let mut bands: Vec<[u32; 4]> = Vec::new();
-    let mut cur_band: Option<[u32; 4]> = None; // [minx, y0, maxx, ylast]
+    let mut y0 = 0u32;
+    let mut ylast = 0u32;
+    let mut open = false;
     let mut gap = 0u32;
-    let flush = |band: &mut Option<[u32; 4]>, out: &mut Vec<[u32; 4]>| {
-        if let Some([minx, y0, maxx, ylast]) = band.take() {
-            out.push([minx, y0, maxx + 1 - minx, ylast + 1 - y0]);
-        }
-    };
-    for (r, ext) in rows.iter().enumerate() {
+    for (r, ch) in changed.iter().enumerate() {
         let fy = y + r as u32;
-        match ext {
-            Some((f, l)) => {
-                match cur_band.as_mut() {
-                    Some(b) => {
-                        b[0] = b[0].min(*f);
-                        b[2] = b[2].max(*l);
-                        b[3] = fy;
-                    }
-                    None => cur_band = Some([*f, fy, *l, fy]),
-                }
+        if *ch {
+            if !open {
+                y0 = fy;
+                open = true;
+            }
+            ylast = fy;
+            gap = 0;
+        } else if open {
+            gap += 1;
+            if gap > BAND_MERGE_GAP {
+                bands.push([x, y0, w, ylast + 1 - y0]);
+                open = false;
                 gap = 0;
             }
-            None => {
-                if cur_band.is_some() {
-                    gap += 1;
-                    if gap > BAND_MERGE_GAP {
-                        flush(&mut cur_band, &mut bands);
-                        gap = 0;
-                    }
-                }
-            }
         }
     }
-    flush(&mut cur_band, &mut bands);
+    if open {
+        bands.push([x, y0, w, ylast + 1 - y0]);
+    }
     if bands.len() <= 1 {
         return one();
     }
@@ -1359,11 +1342,7 @@ fn compute_bands(d: &OsrDoc, rect: [u32; 4]) -> Vec<[u32; 4]> {
             }
         }
         let (a, b) = (bands[best], bands[best + 1]);
-        let nx = a[0].min(b[0]);
-        let ny = a[1];
-        let nx2 = (a[0] + a[2]).max(b[0] + b[2]);
-        let ny2 = (a[1] + a[3]).max(b[1] + b[3]);
-        bands[best] = [nx, ny, nx2 - nx, ny2 - ny];
+        bands[best] = [x, a[1], w, (b[1] + b[3]) - a[1]];
         bands.remove(best + 1);
     }
     // Coverage guard: bands that together cover most of the union aren't

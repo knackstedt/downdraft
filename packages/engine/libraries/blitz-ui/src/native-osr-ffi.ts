@@ -511,10 +511,10 @@ export class OsrDoc {
     if (!this.lib.dd_osr_frame_bands) return null;
     const p = this.lib.dd_osr_frame_bands(this.handle) as number | bigint;
     if (!p) return null;
-    const head = new Uint32Array(readMappedRange(p, 4));
-    const n = head[0];
+    const bytes = readMappedRange(p, 4 + 8 * 16);
+    const flat = new Uint32Array(bytes.buffer, bytes.byteOffset, 1 + 8 * 4);
+    const n = flat[0];
     if (!n || n > 8) return null;
-    const flat = new Uint32Array(readMappedRange(p, 4 + n * 16));
     const out: { x: number; y: number; w: number; h: number }[] = [];
     for (let i = 0; i < n; i++) {
       out.push({ x: flat[1 + i * 4], y: flat[2 + i * 4], w: flat[3 + i * 4], h: flat[4 + i * 4] });
