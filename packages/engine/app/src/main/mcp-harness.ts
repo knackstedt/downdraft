@@ -112,7 +112,7 @@ export function createMcpHarness(opts: McpHarnessOptions): void {
   }
 
   downdraft.onMcpRequest(async (request) => handleRequest(request as McpRequest));
-  log.info("mcp", `${serverName} registered; tools: ${tools.map((t) => t.def.name).join(", ")}`);
+  log.debug("mcp", `${serverName} registered; tools: ${tools.map((t) => t.def.name).join(", ")}`);
 }
 
 // ── Shared MCP tool helpers ──────────────────────────────────────────────────

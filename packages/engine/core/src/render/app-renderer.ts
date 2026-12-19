@@ -557,7 +557,7 @@ export class AppRenderer implements CanvasResizeHandler {
       // Initial viewport layout
       this.updateViewports(1);
 
-      log.info("app-renderer", "initialized");
+      log.debug("app-renderer", "initialized");
       return true;
     } catch (err) {
       log.error("app-renderer", `Init failed: ${err}`);

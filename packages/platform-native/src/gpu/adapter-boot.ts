@@ -62,7 +62,7 @@ export async function acquireAdapterAndDevice(
   const plan = planGpuBoot({ appId: opts.appId, appDir: opts.appDir });
   const { policy } = plan;
 
-  log.info("gpu",
+  log.debug("gpu",
     `gpu policy: adapter=${policy.adapter} backend=${policy.backend} ` +
     `softwareFallback=${policy.softwareFallback} glFallback=${policy.glFallback} (${policy.source})`);
 
@@ -253,7 +253,7 @@ function finish(
   if (usedSoftware) {
     log.warn("gpu", `running on the software adapter — ${info?.name ?? "?"} (slower; no hardware acceleration)`);
   } else {
-    log.info("gpu", `adapter: ${info?.name ?? "?"} (driver ${info?.driver ?? "?"}, backend ${info?.backend ?? "?"})`);
+    log.debug("gpu", `adapter: ${info?.name ?? "?"} (driver ${info?.driver ?? "?"}, backend ${info?.backend ?? "?"})`);
   }
   return { adapter, device, gpu, info, softwareFallback: usedSoftware, plan };
 }

@@ -232,7 +232,7 @@ export class NativeCanvasContext {
       if (texPtr !== 0n) {
         if (!NativeCanvasContext.loggedFirstAcquire) {
           NativeCanvasContext.loggedFirstAcquire = true;
-          log.info("surface", `first swapchain acquire ok — fmt=${this.format} ${this.width}x${this.height}`);
+          log.debug("surface", `first swapchain acquire ok — fmt=${this.format} ${this.width}x${this.height}`);
           // A presented frame proves the GPU stack healthy — disarm the
           // hardware-boot crash sentinel (see gpu/adapter-policy.ts).
           try { (globalThis as { __ddGpuBootHealthy?: () => void }).__ddGpuBootHealthy?.(); }

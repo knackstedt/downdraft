@@ -271,7 +271,7 @@ export async function runNativeAppModule<Sim extends SimWorker, R extends AppRen
     };
 
     await startApp(wrapped);
-    log.info("native-app-module", `AppModule started (${opts.title})`);
+    log.debug("native-app-module", `AppModule started (${opts.title})`);
     // The session is booted — any pending hot-reload restore state has been
     // consumed by the boot sims. Under the dev shell this is the real
     // "boot done" moment: the supervisor's finishSessionBoot fires after

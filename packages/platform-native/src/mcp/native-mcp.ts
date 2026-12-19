@@ -165,6 +165,6 @@ export async function startNativeMcpServer(
   process.on("SIGINT", () => { cleanup(); process.exit(130); });
   process.on("SIGTERM", () => { cleanup(); process.exit(143); });
 
-  log.info("mcp", `Native MCP server listening on 127.0.0.1:${port}${transport.getAuthToken() ? " (auth required)" : ""}`);
+  log.debug("mcp", `Native MCP server listening on 127.0.0.1:${port}${transport.getAuthToken() ? " (auth required)" : ""}`);
   return { port, stop: async () => transport.stop() };
 }

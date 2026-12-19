@@ -53,7 +53,7 @@ async function loadAudioLib(): Promise<AudioLib | null> {
       optional: true,
     });
     if (!libPath) {
-      log.info("audio-kira", "Using JS audio backend (no native library available).");
+      log.debug("audio-kira", "Using JS audio backend (no native library available).");
       return null;
     }
     const s = dlopen(libPath, {
@@ -100,7 +100,7 @@ async function loadAudioLib(): Promise<AudioLib | null> {
       isPlaying: (id) => s.dd_audio_is_playing(id),
     };
   } catch (e) {
-    log.info("audio-kira", `Native audio unavailable (${e}) — using JS backend.`);
+    log.debug("audio-kira", `Native audio unavailable (${e}) — using JS backend.`);
     return null;
   }
 }

@@ -57,7 +57,7 @@ export function createImportCacheStore(dbPath: string): ImportCacheStore {
         updated_at REAL NOT NULL
       )
     `);
-    log.info("import-cache", `SQLite cache opened at ${dbPath}`);
+    log.debug("import-cache", `SQLite cache opened at ${dbPath}`);
   } catch (err) {
     log.warn("import-cache", `node:sqlite unavailable, using in-memory fallback: ${err}`);
     memoryFallback = new Map();
