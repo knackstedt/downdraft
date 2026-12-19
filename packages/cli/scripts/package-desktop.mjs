@@ -219,6 +219,24 @@ function bundlePath(absPath) {
     .split("/").map((s) => (s === ".." ? "_.._" : s)).join("/");
 }
 
+// ESM entry shim shared by the bundle-tree runtimes (node/deno). The
+// compile-cache prelude MUST run before the dynamic import so the whole
+// module graph is covered — a static import would hoist past it.
+// enableCompileCache is feature-detected (node >= 22.8 API; absent on older
+// node and deno) and never throws, but the import itself is guarded for
+// runtimes without node:module. No directory argument: the default
+// ($TMPDIR/node-compile-cache or NODE_COMPILE_CACHE) is version-keyed and
+// self-limiting — the first launch after boot pays full compile, later
+// launches skip it. NODE_DISABLE_COMPILE_CACHE=1 is the kill switch.
+function entryShim(entryRel) {
+  return `try {
+  const { enableCompileCache } = await import("node:module");
+  enableCompileCache?.();
+} catch { /* runtime without compile-cache support — best effort */ }
+await import("./${entryRel}");
+`;
+}
+
 function assetRel(absPath) {
   const rel = relative(repoRoot, absPath).replace(/\\/g, "/");
   if (!rel.startsWith("..")) return rel;
@@ -642,7 +660,7 @@ if (runtime === "bun") {
 
   // Entry shim + type:module marker (same pattern as package-mobile).
   const entryRel = bundlePath(resolve(entry));
-  writeFileSync(join(bundleDir, "index.js"), `await import("./${entryRel}");\n`);
+  writeFileSync(join(bundleDir, "index.js"), entryShim(entryRel));
   writeFileSync(join(bundleDir, "package.json"), JSON.stringify({ type: "module" }) + "\n");
 
   // koffi + platform prebuild — node's FFI fallback needs real files.
