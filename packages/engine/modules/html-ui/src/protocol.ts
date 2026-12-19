@@ -118,6 +118,11 @@ export type WorkerToUi =
        *  the cdylib supports it; absent/zero when nothing editable has
        *  focus. The host draws an animated caret overlay from this. */
       caret?: { x: number; y: number; w: number; h: number } }
+  /** Caret geometry changed without a rasterized frame. Caret-only movement
+   *  (arrow/word navigation in an input whose native caret is transparent)
+   *  produces no pixel damage, so frames alone can't track it. Doc CSS px;
+   *  null means no editable caret is active. */
+  | { type: "caret"; id: string; caret: { x: number; y: number; w: number; h: number } | null }
   /** Bind/rebind the per-doc SAB frame staging buffer. Always emitted on
    *  (re)bind so the host's copy stays current — `gpuFallback: true` marks
    *  the "worker dropped GPU-direct" emits where the host must also resume

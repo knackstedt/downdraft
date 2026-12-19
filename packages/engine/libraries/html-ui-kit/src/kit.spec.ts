@@ -67,7 +67,10 @@ function docPanel(html: string, w = 400, h = 300): DocPanel {
         focus: (t) => mutate([{ op: "focus", ...(t === undefined ? {} : tgt(t)) }]),
         setMaxFps: (maxFps) => send({ type: "fps", id: "p", maxFps }),
         setRect: () => {},
+        setSprite: () => {},
         setZ: () => {},
+        watchRects: () => {},
+        trackedRect: () => null,
         onEvent: (fn) => { handlers.add(fn); return () => { handlers.delete(fn); }; },
         getAttr: (t, name) => new Promise((r) => {
             const q = ++reqId; reqs.set(q, r as (v: unknown) => void);

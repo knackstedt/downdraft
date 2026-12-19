@@ -769,12 +769,13 @@ export class HtmlUiHost {
   private markDirty(): void { this.uiDirty = true; this.onDamage?.(); }
 
   // ── Animated caret overlay (Salticus-style blink + eased slide) ──
-  // The worker attaches the focused editable's caret rect (doc CSS px) to
-  // every emitted frame; the in-raster caret is suppressed via
-  // caret-color:transparent when the cdylib exports dd_osr_caret_rect. The
-  // host owns the animation: blink alpha runs on a wall-clock period that
-  // RESETS on every caret move (OS convention), and position eases toward
-  // the target so typing/clicking slides the caret instead of jumping.
+  // Raster frames carry the focused editable's caret rect (doc CSS px);
+  // caret-only movement, which produces no pixel damage once the in-raster
+  // caret is suppressed via caret-color:transparent, arrives on the sideband
+  // "caret" channel. The host owns the animation: blink alpha runs on a
+  // wall-clock period that RESETS on every caret move (OS convention), and
+  // position eases toward the target so typing/clicking slides the caret
+  // instead of jumping.
 
   /** Shown caret position in doc CSS px + the doc-space target it eases
    *  toward. `panelId` tracks which panel's caret is live — only one
@@ -1203,7 +1204,7 @@ export class HtmlUiHost {
       }
       case "gpuReady": {
         this.gpuReady = m.ok;
-        log.info("html-ui", `doc backend: ${this.backend.kind}${m.ok ? " (gpu-direct)" : ""}`);
+        log.debug("html-ui", `doc backend: ${this.backend.kind}${m.ok ? " (gpu-direct)" : ""}`);
         if (m.ok) {
           this.panels.forEach((p) => this.bindPanelTex(p));
         }
@@ -1241,6 +1242,13 @@ export class HtmlUiHost {
           if (p.postedBindPtr === ptr) p.postedBindPtr = null;
           if (p.boundPtr === ptr) { p.boundPtr = null; p.gpuBound = false; }
         }
+        break;
+      }
+      case "caret": {
+        const p = this.panels.get(m.id);
+        if (!p) return;
+        p.caret = m.caret;
+        this.markDirty();
         break;
       }
       case "frame": {

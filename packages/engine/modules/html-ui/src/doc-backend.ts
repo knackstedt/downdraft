@@ -251,14 +251,14 @@ export function createDocCore(emit: (m: WorkerToUi) => void, gpuHooks?: DocGpuHo
     const seq = Atomics.load(u, H_SEQ);
     const bands = s.doc.frameBands?.() ?? null;
     if (bands && bands.length > 1) {
-      for (const b of bands) {
+      bands.forEach((b) => {
         emit({
           type: "frame", id, seq,
           x: b.x, y: b.y, w: b.w, h: b.h,
           pw: u[H_PW], ph: u[H_PH], stride: u[H_STRIDE],
           caret: syncCaret(s),
         });
-      }
+      });
       emitWatchedRects(id, s);
       return;
     }
@@ -283,25 +283,26 @@ export function createDocCore(emit: (m: WorkerToUi) => void, gpuHooks?: DocGpuHo
   function emitFrame(id: string, s: DocState): void {
     if (!s.sabU32) return;
     const g = s.gpuTex;
-    if (g && gpuView) {
+    const view = gpuView;
+    if (g && view) {
       const u = s.sabU32;
       const x = u[H_X], y = u[H_Y], w = u[H_W], h = u[H_H];
       const pw = u[H_PW], ph = u[H_PH], stride = u[H_STRIDE];
-      if (gpuView.isValid() && pw === g.w && ph === g.h) {
+      if (view.isValid() && pw === g.w && ph === g.h) {
         try {
           const bands = s.doc.frameBands?.() ?? null;
           const rects = bands && bands.length > 1 ? bands : [{ x, y, w, h }];
-          for (const b of rects) {
-            gpuView.queue.writeTexture(
+          rects.forEach((b) => {
+            view.queue.writeTexture(
               { texture: g.tex, origin: [b.x, b.y, 0] },
               s.sab!,
               { offset: 64 + b.y * stride + b.x * 4, bytesPerRow: stride, rowsPerImage: b.h },
               { width: b.w, height: b.h, depthOrArrayLayers: 1 },
             );
-          }
-          for (const b of rects) {
+          });
+          rects.forEach((b) => {
             emit({ type: "frame", id, x: b.x, y: b.y, w: b.w, h: b.h, pw, ph, gpu: true, texPtr: g.ptr, caret: syncCaret(s) });
-          }
+          });
           emitWatchedRects(id, s);
           return;
         } catch {

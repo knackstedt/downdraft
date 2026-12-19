@@ -198,6 +198,27 @@ describe.skipIf(!hasLib)("html-ui doc core", () => {
     core.dispose();
   });
 
+  test("caret-only word navigation emits caret geometry without a frame", () => {
+    const { msgs, emit } = collect();
+    const core = createDocCore(emit);
+    core.handle({ type: "create", id: "p1", cssW: 240, cssH: 60, scale: 1, html: `${CSS}<input id="inp" value="one two three" style="width:220px;height:40px">` });
+    core.handle({ type: "input", id: "p1", msg: { kind: "down", x: 20, y: 20, button: "left" } });
+    core.handle({ type: "input", id: "p1", msg: { kind: "up", x: 20, y: 20, button: "left" } });
+    const before = [...msgs].reverse().find((m): m is Extract<WorkerToUi, { type: "caret" }> => m.type === "caret")?.caret
+      ?? [...msgs].reverse().find((m): m is FrameMsg => m.type === "frame")?.caret
+      ?? null;
+    expect(before).toBeTruthy();
+    msgs.length = 0;
+    core.handle({ type: "input", id: "p1", msg: { kind: "key", down: true, key: "ArrowRight", code: "ArrowRight", mods: ["ctrl"] } });
+    core.handle({ type: "input", id: "p1", msg: { kind: "key", down: false, key: "ArrowRight", code: "ArrowRight", mods: ["ctrl"] } });
+    const caretMsg = msgs.find((m): m is Extract<WorkerToUi, { type: "caret" }> => m.type === "caret");
+    expect(caretMsg).toBeTruthy();
+    expect(caretMsg!.caret).toBeTruthy();
+    expect(caretMsg!.caret!.x).toBeGreaterThan(before!.x);
+    expect(msgs.some((m) => m.type === "frame")).toBe(false);
+    core.dispose();
+  });
+
   test("getAttr resolves through the request/response path", () => {
     const { msgs, emit } = collect();
     const core = createDocCore(emit);
@@ -253,11 +274,12 @@ describe.skipIf(!hasLib)("html-ui doc core", () => {
     core.handle({ type: "input", id: "p1", msg: { kind: "move", x: 100, y: 100 } });
     msgs.length = 0;
     core.handle({ type: "input", id: "p1", msg: { kind: "wheel", x: 100, y: 100, deltaX: 0, deltaY: 100 } });
-    // The first tick applies an eased fraction, not the full 100px jump.
+    // The first tick applies a large eased fraction (the gesture is back-
+    // dated for immediate response), but never the full 100px jump.
     const first = scrollTops(msgs);
     expect(first.length).toBeGreaterThanOrEqual(1);
     expect(first[0]!).toBeGreaterThan(0);
-    expect(first[0]!).toBeLessThan(50);
+    expect(first[0]!).toBeLessThan(100);
     // The remainder drains on the pump timer and converges on the full delta.
     await new Promise((r) => setTimeout(r, 400));
     const all = scrollTops(msgs);
@@ -683,6 +705,18 @@ describe("html-ui host zoom keys", () => {
     expect(down).toBeTruthy();
     expect((down!.msg as { x: number }).x).toBeCloseTo(20);
     expect((down!.msg as { y: number }).y).toBeCloseTo(10);
+    host.dispose();
+  });
+});
+
+describe("html-ui host caret channel", () => {
+  test("caret messages update the overlay target and mark damage", () => {
+    const { host } = fakeHost();
+    host.mount({ id: "p", rect: { x: 0, y: 0, w: 100, h: 50 }, scale: 1, html: "<input value='x'>" });
+    const caret = { x: 12, y: 8, w: 1.5, h: 18 };
+    (host as unknown as { handleMessage(m: WorkerToUi): void }).handleMessage({ type: "caret", id: "p", caret });
+    const panel = (host as unknown as { panels: Map<string, { caret: unknown }> }).panels.get("p")!;
+    expect(panel.caret).toEqual(caret);
     host.dispose();
   });
 });
