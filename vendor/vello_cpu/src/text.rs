@@ -101,7 +101,9 @@ fn ensure_page(
     page_index: usize,
 ) {
     while pixmaps.len() <= page_index {
-        pixmaps.push(Arc::new(Pixmap::new(page_width, page_height)));
+        let len = usize::from(page_width) * usize::from(page_height);
+        let data = bytemuck::allocation::zeroed_vec(len);
+        pixmaps.push(Arc::new(Pixmap::from_parts(data, page_width, page_height)));
     }
 }
 

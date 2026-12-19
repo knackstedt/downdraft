@@ -21,9 +21,9 @@ use core_maths::CoreFloat as _;
 use kurbo::{Affine, BezPath, Rect, Shape};
 use peniko::color::palette::css::BLACK;
 use peniko::color::{AlphaColor, Srgb};
-use peniko::{Extend, ImageQuality, ImageSampler};
-#[cfg(feature = "freetype")]
+#[cfg(feature = "mask")]
 use peniko::{BlendMode, Compose, Mix};
+use peniko::{Extend, ImageQuality, ImageSampler};
 use vello_common::paint::{Image, ImageSource, Tint, TintMode};
 
 /// Outcome of a cache-first render attempt.
@@ -550,7 +550,7 @@ fn render_outline_glyph_from_atlas(
 ///
 /// DownDraft patch: used instead of `insert_and_render_outline` when the
 /// `freetype` feature is enabled and FreeType produced a mask.
-#[cfg(feature = "freetype")]
+#[cfg(feature = "mask")]
 pub(crate) fn insert_and_render_ft_mask(
     renderer: &mut impl GlyphRenderer,
     mask: Arc<Pixmap>,
@@ -582,7 +582,7 @@ pub(crate) fn insert_and_render_ft_mask(
 /// Net effect: `dst.c = dst.c*(1-mask.c) + color.c*mask.c` — the standard
 /// LCD blend. Both masks carry `a = max(subpixel coverage)` so semi-covered
 /// edge columns attenuate rather than punching opaque holes.
-#[cfg(feature = "freetype")]
+#[cfg(feature = "mask")]
 pub(crate) fn render_lcd_from_atlas(
     renderer: &mut impl GlyphRenderer,
     mask_slot: AtlasSlot,
@@ -595,12 +595,7 @@ pub(crate) fn render_lcd_from_atlas(
         tx.floor() + mask_slot.bearing_x as f64,
         ty.floor() + mask_slot.bearing_y as f64,
     ));
-    let area = Rect::new(
-        0.0,
-        0.0,
-        mask_slot.width as f64,
-        mask_slot.height as f64,
-    );
+    let area = Rect::new(0.0, 0.0, mask_slot.width as f64, mask_slot.height as f64);
     let mk_image = |image| Image {
         image,
         sampler: ImageSampler {
@@ -643,7 +638,7 @@ pub(crate) fn render_lcd_from_atlas(
 
 /// Insert an LCD mask pair into the atlas (two slots under variant keys) and
 /// render via [`render_lcd_from_atlas`]. DownDraft patch.
-#[cfg(feature = "freetype")]
+#[cfg(feature = "mask")]
 #[expect(clippy::too_many_arguments, reason = "mirrors insert_and_render_*")]
 pub(crate) fn insert_and_render_lcd(
     renderer: &mut impl GlyphRenderer,

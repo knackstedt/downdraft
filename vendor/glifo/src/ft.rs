@@ -18,7 +18,11 @@
 //! it into color fringes, so grayscale masks are the default.
 //!
 //! Runtime toggles: `DD_FREETYPE_TEXT=0` disables this module entirely,
-//! `DD_LCD_TEXT=1` enables the LCD variant (grayscale masks are default).
+//! `DD_LCD_TEXT=1` enables the LCD variant (grayscale masks are default),
+//! `DD_TEXT_BACKEND=swash|direct` (with the `swash` feature, or the legacy
+//! `DD_SWASH_TEXT=1` for swash) routes grayscale masks through a pure-Rust
+//! backend in [`crate::sw`] — FreeType stays the fallback on failure and
+//! remains the only LCD source.
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -29,49 +33,9 @@ use freetype_sys as ft;
 
 use crate::Pixmap;
 use crate::atlas::RasterMetrics;
+use crate::mask::FtMask;
 use crate::peniko::FontData;
 use crate::peniko::color::PremulRgba8;
-
-/// A glyph mask produced by FreeType.
-pub(crate) enum FtMask {
-    /// Glyph has no ink (space, zero-width marks, etc.) — render nothing.
-    Empty,
-    /// Coverage mask ready to upload into an atlas slot.
-    Mask {
-        /// Premultiplied RGBA8 coverage (alpha channel is what AlphaMask uses).
-        pixmap: Arc<Pixmap>,
-        /// Atlas metrics in the same convention the outline path produces:
-        /// `bearing_y` is the (negative) top edge in glyph space.
-        metrics: RasterMetrics,
-    },
-    /// Pair of RGB subpixel masks for LCD compositing:
-    /// `mask` has (r,g,b) = subpixel coverage, `inv` has (r,g,b) = 255-coverage.
-    /// Both use `a = max(r,g,b)` so blended fills respect coverage.
-    Lcd {
-        /// `mask.rgb` = per-subpixel coverage.
-        mask: Arc<Pixmap>,
-        /// `inv.rgb` = 1 - coverage (for the Multiply pass).
-        inv: Arc<Pixmap>,
-        /// Metrics in whole pixels (the LCD bitmap is 3x wider internally).
-        metrics: RasterMetrics,
-    },
-}
-
-impl core::fmt::Debug for FtMask {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        match self {
-            Self::Empty => f.write_str("FtMask::Empty"),
-            Self::Mask { metrics, .. } => f
-                .debug_struct("FtMask::Mask")
-                .field("metrics", metrics)
-                .finish_non_exhaustive(),
-            Self::Lcd { metrics, .. } => f
-                .debug_struct("FtMask::Lcd")
-                .field("metrics", metrics)
-                .finish_non_exhaustive(),
-        }
-    }
-}
 
 /// A live FreeType face plus the font blob that backs its memory region.
 struct FtFaceEntry {
@@ -103,8 +67,12 @@ unsafe impl Sync for FtLib {}
 
 static FT_LIB: OnceLock<Option<FtLib>> = OnceLock::new();
 static FACES: Mutex<Option<HashMap<u64, FtFaceEntry>>> = Mutex::new(None);
-static ENABLED: OnceLock<bool> = OnceLock::new();
-static LCD_ENABLED: OnceLock<bool> = OnceLock::new();
+
+/// Whether the FreeType library initialized — checked by the mask dispatch
+/// before routing work here.
+pub(crate) fn available() -> bool {
+    library().is_some()
+}
 
 fn library() -> Option<ft::FT_Library> {
     FT_LIB
@@ -122,39 +90,6 @@ fn library() -> Option<ft::FT_Library> {
             Some(FtLib(lib))
         })
         .map(|l| l.0)
-}
-
-/// Whether the FreeType path should be used for hinted text glyphs.
-pub(crate) fn enabled() -> bool {
-    *ENABLED.get_or_init(|| {
-        let on = match std::env::var("DD_FREETYPE_TEXT") {
-            Ok(v) => !matches!(v.as_str(), "0" | "false" | "off"),
-            Err(_) => true,
-        };
-        if on && library().is_none() {
-            log::warn!("DD_FREETYPE_TEXT enabled but FT_Init_FreeType failed");
-            return false;
-        }
-        on
-    })
-}
-
-/// Whether LCD subpixel masks should be produced (implies [`enabled`]).
-///
-/// Opt-in only: `DD_LCD_TEXT=1`. Auto-detection (fontconfig `rgba`, the
-/// signal Chrome follows) was considered but is an incomplete path —
-/// fontconfig reports a global preference, not the subpixel order of the
-/// monitor the window is actually on; we also can't prove the composited
-/// texture lands 1:1 (zoom/scale/fractional offsets scramble the subpixel
-/// phases) or that the doc dst is opaque (the two-pass blend is wrong over
-/// transparency). Until all three are verifiable per-surface, grayscale
-/// masks are the only safe default.
-pub(crate) fn lcd_enabled() -> bool {
-    enabled()
-        && *LCD_ENABLED.get_or_init(|| match std::env::var("DD_LCD_TEXT") {
-            Ok(v) => matches!(v.as_str(), "1" | "true" | "on"),
-            Err(_) => false,
-        })
 }
 
 /// A rendered FreeType bitmap copied out of the glyph slot, normalized to
@@ -328,8 +263,10 @@ pub(crate) fn rasterize(font: &FontData, glyph_id: u32, ppem: f32, x_phase: f32)
         return None;
     }
 
+    let boost = crate::mask::font_boost(font);
     let mut px: Vec<PremulRgba8> = Vec::with_capacity(bmp.width * bmp.rows);
     for &v in &bmp.data {
+        let v = crate::mask::apply_boost(v, boost);
         px.push(PremulRgba8 {
             r: v,
             g: v,

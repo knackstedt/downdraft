@@ -54,12 +54,28 @@ std = [
     "vello_common/std",
     "skrifa/std",
 ]
-# DownDraft patch: rasterize text glyph masks with the real FreeType
-# rasterizer (full TrueType hinting) instead of skrifa outlines. Optional so
-# the crate stays no_std-capable and freetype-free for other consumers.
-freetype = [
+# DownDraft patch: glyph coverage-mask backends (see src/mask.rs). `mask` is
+# the shared dispatch/enum layer each backend implies — enabling any backend
+# turns it on. Runtime selection via DD_TEXT_BACKEND.
+mask = [
     "std",
+]
+# Real FreeType masks (FT_Render_Glyph) — the only backend that can emit
+# LCD subpixel masks, and the only one dragging in a C dependency.
+freetype = [
+    "mask",
     "dep:freetype-sys",
+]
+# swash scaler + zeno coverage raster.
+swash = [
+    "mask",
+    "dep:swash",
+]
+# glifo's own skrifa hinting + zeno coverage raster — pure Rust, smallest
+# dependency footprint (skrifa is already a dep; zeno is leaf).
+direct = [
+    "mask",
+    "dep:zeno",
 ]
 
 [lib]
@@ -105,6 +121,18 @@ default-features = false
 [dependencies.png]
 version = "0.18.1"
 optional = true
+
+[dependencies.zeno]
+version = "0.3.3"
+optional = true
+default-features = false
+features = ["eval", "std"]
+
+[dependencies.swash]
+version = "0.2.10"
+optional = true
+default-features = false
+features = ["scale", "render", "std"]
 
 [dependencies.skrifa]
 version = "0.44.0"

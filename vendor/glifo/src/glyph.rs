@@ -11,8 +11,8 @@ only break in edge cases, and some of them are also only related to conversions 
 
 use crate::Pixmap;
 use crate::atlas::AtlasSlot;
-use crate::atlas::key::subpixel_offset;
 use crate::atlas::GlyphCacheKey;
+use crate::atlas::key::subpixel_offset;
 use crate::atlas::key::{SUBPIXEL_BITMAP, SUBPIXEL_COLR, pack_color};
 use crate::atlas::{GlyphAtlas, ImageCache};
 use crate::color::PremulRgba8;
@@ -628,15 +628,15 @@ impl<'a, 'b, Glyphs: Iterator<Item = Glyph> + Clone> GlyphRunRenderer<'a, 'b, Gl
             // FreeType engine (full TrueType X+Y hinting) instead of
             // skrifa outlines. Masks land in the same atlas/cache path —
             // the LCD variant occupies two slots under `variant` keys.
-            #[cfg(feature = "freetype")]
+            #[cfg(feature = "mask")]
             if hinted
                 && normalized_coords.is_empty()
                 && let Some(ref key) = outline_cache_key
                 && let AtlasCacher::Enabled(glyph_atlas, image_cache) = &mut self.atlas_cacher
-                && crate::ft::enabled()
+                && crate::mask::enabled()
             {
                 let phase = subpixel_offset(key.subpixel_x);
-                if crate::ft::lcd_enabled() {
+                if crate::mask::lcd_enabled() {
                     // Cache-hit fast path for the two LCD slots.
                     let mut key_mask = key.clone();
                     key_mask.variant = 1;
@@ -654,14 +654,14 @@ impl<'a, 'b, Glyphs: Iterator<Item = Glyph> + Clone> GlyphRunRenderer<'a, 'b, Gl
                         );
                         continue;
                     }
-                    match crate::ft::rasterize_lcd(
+                    match crate::mask::rasterize_lcd(
                         &self.prepared_run.font,
                         glyph.id,
                         draw_props.font_size,
                         phase,
                     ) {
-                        Some(crate::ft::FtMask::Empty) => continue,
-                        Some(crate::ft::FtMask::Lcd { mask, inv, metrics }) => {
+                        Some(crate::mask::FtMask::Empty) => continue,
+                        Some(crate::mask::FtMask::Lcd { mask, inv, metrics }) => {
                             if crate::renderer::insert_and_render_lcd(
                                 renderer,
                                 mask,
@@ -680,14 +680,14 @@ impl<'a, 'b, Glyphs: Iterator<Item = Glyph> + Clone> GlyphRunRenderer<'a, 'b, Gl
                         _ => {}
                     }
                 } else {
-                    match crate::ft::rasterize(
+                    match crate::mask::rasterize(
                         &self.prepared_run.font,
                         glyph.id,
                         draw_props.font_size,
                         phase,
                     ) {
-                        Some(crate::ft::FtMask::Empty) => continue,
-                        Some(crate::ft::FtMask::Mask { pixmap, metrics }) => {
+                        Some(crate::mask::FtMask::Empty) => continue,
+                        Some(crate::mask::FtMask::Mask { pixmap, metrics }) => {
                             if crate::renderer::insert_and_render_ft_mask(
                                 renderer,
                                 pixmap,
@@ -1734,11 +1734,11 @@ fn prepare_glyph_run<'a>(run: GlyphRun<'a>, hint_cache: &'a mut HintCache) -> Pr
     // of coverage-AA stems at ~1x density. Skipped when the FreeType mask
     // path is active — real hinting produces correct stem density already.
     let ft_on = {
-        #[cfg(feature = "freetype")]
+        #[cfg(feature = "mask")]
         {
-            crate::ft::enabled()
+            crate::mask::enabled()
         }
-        #[cfg(not(feature = "freetype"))]
+        #[cfg(not(feature = "mask"))]
         {
             false
         }
@@ -1781,7 +1781,7 @@ fn prepare_glyph_run<'a>(run: GlyphRun<'a>, hint_cache: &'a mut HintCache) -> Pr
 // mode hints stems to a subpixel grid for 3x horizontal decimation, which
 // vello_cpu's grayscale coverage rasterizer never resolves — Normal is the
 // correct target for grayscale output.
-const HINTING_OPTIONS: HintingOptions = HintingOptions {
+pub(crate) const HINTING_OPTIONS: HintingOptions = HintingOptions {
     engine: skrifa::outline::Engine::AutoFallback,
     target: skrifa::outline::Target::Smooth {
         mode: skrifa::outline::SmoothMode::Normal,

@@ -110,7 +110,7 @@ required-features = [
 
 [dependencies.bytemuck]
 version = "1.25.0"
-features = ["derive"]
+features = ["derive", "extern_crate_alloc"]
 
 [dependencies.crossbeam-channel]
 version = "0.5.15"
