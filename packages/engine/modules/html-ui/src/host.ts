@@ -1269,7 +1269,14 @@ export class HtmlUiHost {
           const fp = m.texPtr !== undefined ? BigInt(m.texPtr) : null;
           if (fp === null || fp !== cur) {
             if (p.gpuBound) { p.gpuBound = false; p.boundPtr = null; }
-            if (cur !== null && p.postedBindPtr !== cur) this.bindPanelTex(p);
+            // postedBindPtr only proves a bind was POSTED — the worker can
+            // silently drop it (no SAB scratch yet, gpu attach still in
+            // flight), and then the suppression here meant the bind was
+            // never reposted: permanent divergence, writes landing in a
+            // retired texture, black panels forever. Force the repost —
+            // FIFO delivery means the worker always ends on the newest
+            // bind, so this converges.
+            if (cur !== null) { p.postedBindPtr = null; this.bindPanelTex(p); }
             break;
           }
           // Confirmed: the worker uploads the displayed texture itself —
