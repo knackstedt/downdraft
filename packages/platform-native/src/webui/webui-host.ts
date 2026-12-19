@@ -88,6 +88,19 @@ function findBackendRuntimeDir(backend: WebUiBackend, libPath: string): string |
   return candidates.find((c) => existsSync(c));
 }
 
+/** Chromium stderr verbosity — the ABI levels are 0=verbose 1=info
+ *  2=warning 3=error 4=fatal. Default fatal: ERROR-level Chromium messages
+ *  are internal subsystem noise (they fire on normal init/shutdown), while
+ *  genuine failures surface through status/console events. */
+function webUiLogLevelEnv(): number {
+  const v = (process.env.DD_WEBUI_LOG ?? "").toLowerCase();
+  if (v === "verbose" || v === "1" || v === "true") return 0;
+  if (v === "info") return 1;
+  if (v === "warning" || v === "warn") return 2;
+  if (v === "error") return 3;
+  return 4;
+}
+
 // ── Per-backend host cache (forBackend reuses hosts) ──
 const hosts = new Map<WebUiBackend, WebUiHost | null>();
 
@@ -144,7 +157,13 @@ function buildHost(backend: WebUiBackend, initOpts: WebUiGlobalInitOpts = {}): W
     const runtimeDir = findBackendRuntimeDir(backend, entry.path);
     const init: WebUiGlobalInitOpts = {
       headless: true,
-      ...initOpts,
+      // Chromium subsystem errors (zygote shutdown noise, gpu-blocklist
+      // probing, network-service restarts) are not actionable app errors —
+      // fatal-only by default; real page errors arrive through the console
+      // event channel. DD_WEBUI_LOG=verbose|info|warning|error re-enables
+      // the spew when debugging the browser tier itself.
+      logLevel: webUiLogLevelEnv(),
+      ...Object.fromEntries(Object.entries(initOpts).filter(([, v]) => v !== undefined)),
     };
     if (backend === "cef") {
       init.cefDir = init.cefDir ?? runtimeDir;
