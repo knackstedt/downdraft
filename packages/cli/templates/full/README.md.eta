@@ -25,10 +25,17 @@ src/                    App source code
   native-entry.ts       Native runtime entry (draft dev)
   systems/              App systems (ECS)
   entities/             Entity definitions and prefabs
-assets/                 App assets
-  shaders/              Custom WGSL shaders
-  models/               3D models (GLTF, PLY, 3DS)
-  textures/             Textures (PNG, WebP, KTX2, DDS, HDR)
+assets/                 Game assets
+  music/                Music tracks
+  sfx/                  Sound effects
+  models/               3D models
+    characters/player/
+    characters/npcs/
+    props/
+  animations/           Mesh animation clips
+    humanoid/poses/
+  sprites/              Sprites and textures
+  packs/                Asset packs
 downdraft.config.json   Engine configuration
 ```
 

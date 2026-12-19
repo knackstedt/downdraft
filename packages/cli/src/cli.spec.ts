@@ -6,6 +6,18 @@ import { listTemplates } from "./scaffold";
 
 const TEST_DIR = join(tmpdir(), "downdraft-cli-test");
 const origCwd = process.cwd();
+const GAME_ASSET_DIRS = [
+  "music",
+  "sfx",
+  "models",
+  "sprites",
+  "packs",
+  "animations",
+  "models/characters/player",
+  "models/characters/npcs",
+  "models/props",
+  "animations/humanoid/poses",
+];
 
 function cleanup() {
   if (existsSync(TEST_DIR)) {
@@ -44,6 +56,10 @@ describe("CLI new — minimal template", () => {
     expect(existsSync(join(TEST_DIR, "src/native-entry.ts"))).toBe(true);
     expect(existsSync(join(TEST_DIR, "downdraft.config.json"))).toBe(true);
     expect(existsSync(join(TEST_DIR, "README.md"))).toBe(true);
+    GAME_ASSET_DIRS.forEach((dir) => {
+      expect(existsSync(join(TEST_DIR, "assets", ...dir.split("/")))).toBe(true);
+      expect(existsSync(join(TEST_DIR, "assets", ...dir.split("/"), ".gitkeep"))).toBe(true);
+    });
     expect(existsSync(join(TEST_DIR, ".gitignore"))).toBe(true);
     expect(existsSync(join(TEST_DIR, "tsconfig.json"))).toBe(true);
     expect(existsSync(join(TEST_DIR, "src/main.ts"))).toBe(false);
@@ -61,7 +77,7 @@ describe("CLI new — minimal template", () => {
     expect(pkg.scripts.mobile).toBeUndefined();
     expect(pkg.scripts.typecheck).toBe("tsc --noEmit");
     expect(pkg.scripts.lint).toBe("oxlint");
-    expect(pkg.scripts.test).toBe("npm test");
+    expect(pkg.scripts.test).toBe("bun test src");
     expect(pkg.scripts.postinstall).toBeUndefined();
   });
 
@@ -122,7 +138,7 @@ describe("CLI new — minimal template", () => {
     expect(settings["files.associations"]["*.wgsl"]).toBe("wgsl");
   });
 
-  it("should write valid tasks.json with draft CLI and QA tasks", async () => {
+  it("should write valid tasks.json with package-script tasks", async () => {
     const tasks = JSON.parse(readFileSync(join(TEST_DIR, ".vscode", "tasks.json"), "utf-8"));
     expect(tasks.version).toBe("2.0.0");
     const labels = tasks.tasks.map((t: any) => t.label);
@@ -133,7 +149,13 @@ describe("CLI new — minimal template", () => {
     expect(labels).toContain("Lint");
     expect(labels).toContain("Test");
     const devTask = tasks.tasks.find((t: any) => t.label === "Dev");
-    expect(devTask.command).toBe("draft dev");
+    expect(devTask.command).toBe("bun run dev");
+    const releaseTask = tasks.tasks.find((t: any) => t.label === "Release");
+    expect(releaseTask.command).toBe("bun run release --target=${input:releaseTarget} --mode=${input:buildMode}");
+    const buildTask = tasks.tasks.find((t: any) => t.label === "Build Only");
+    expect(buildTask.command).toBe("bun run build --mode=${input:buildMode}");
+    const typecheckTask = tasks.tasks.find((t: any) => t.label === "Typecheck");
+    expect(typecheckTask.command).toBe("bun run typecheck");
     expect(devTask.group.isDefault).toBe(true);
     const inputs = tasks.inputs.map((i: any) => i.id);
     expect(inputs).toContain("releaseTarget");
@@ -196,6 +218,10 @@ describe("CLI new — physics template", () => {
     expect(existsSync(join(TEST_DIR, "src/main.tsx"))).toBe(false);
     expect(existsSync(join(TEST_DIR, "src/native-entry.ts"))).toBe(true);
     expect(existsSync(join(TEST_DIR, "downdraft.config.json"))).toBe(true);
+    GAME_ASSET_DIRS.forEach((dir) => {
+      expect(existsSync(join(TEST_DIR, "assets", ...dir.split("/")))).toBe(true);
+      expect(existsSync(join(TEST_DIR, "assets", ...dir.split("/"), ".gitkeep"))).toBe(true);
+    });
     expect(existsSync(join(TEST_DIR, ".vscode", "tasks.json"))).toBe(true);
     expect(existsSync(join(TEST_DIR, "tsconfig.json"))).toBe(true);
   });
@@ -233,6 +259,9 @@ describe("CLI new — app template", () => {
 
     expect(existsSync(join(TEST_DIR, "src/native-entry.ts"))).toBe(true);
     expect(existsSync(join(TEST_DIR, "src/app-module.ts"))).toBe(true);
+    expect(existsSync(join(TEST_DIR, "assets"))).toBe(true);
+    expect(existsSync(join(TEST_DIR, "assets", ".gitkeep"))).toBe(true);
+    expect(existsSync(join(TEST_DIR, "assets", "music"))).toBe(false);
 
     const config = JSON.parse(readFileSync(join(TEST_DIR, "downdraft.config.json"), "utf-8"));
     expect(config.native.appId).toBe("downdraft-my-desktop-app");
@@ -268,7 +297,11 @@ describe("CLI new — full template", () => {
     expect(existsSync(join(TEST_DIR, "src/native-entry.ts"))).toBe(true);
     expect(existsSync(join(TEST_DIR, "src/systems"))).toBe(true);
     expect(existsSync(join(TEST_DIR, "src/entities"))).toBe(true);
-    expect(existsSync(join(TEST_DIR, "assets/shaders"))).toBe(true);
+    GAME_ASSET_DIRS.forEach((dir) => {
+      expect(existsSync(join(TEST_DIR, "assets", ...dir.split("/")))).toBe(true);
+      expect(existsSync(join(TEST_DIR, "assets", ...dir.split("/"), ".gitkeep"))).toBe(true);
+    });
+    expect(existsSync(join(TEST_DIR, "assets/shaders"))).toBe(false);
     expect(existsSync(join(TEST_DIR, ".vscode", "extensions.json"))).toBe(true);
     expect(existsSync(join(TEST_DIR, ".vscode", "tasks.json"))).toBe(true);
     expect(existsSync(join(TEST_DIR, "tsconfig.json"))).toBe(true);

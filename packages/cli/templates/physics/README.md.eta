@@ -23,7 +23,17 @@ npm run export
 ```
 src/          App source code
   native-entry.ts  Native runtime entry (draft dev)
-assets/       App assets (models, textures, shaders)
+assets/       Game assets
+  music/      Music tracks
+  sfx/        Sound effects
+  models/     3D models
+    characters/player/
+    characters/npcs/
+    props/
+  animations/ Mesh animation clips
+    humanoid/poses/
+  sprites/    Sprites and textures
+  packs/      Asset packs
 downdraft.config.json   Engine configuration (physics-rapier plugin enabled)
 ```
 

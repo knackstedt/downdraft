@@ -8,5 +8,5 @@
     "release": "draft release",
     "typecheck": "tsc --noEmit",
     "lint": "oxlint",
-    "test": "npm test"
+    "test": "bun test src"
   },

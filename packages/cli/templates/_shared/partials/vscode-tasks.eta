@@ -5,7 +5,7 @@
       "label": "Dev",
       "detail": "Start the app in dev mode with hot reload",
       "type": "shell",
-      "command": "draft dev",
+      "command": "bun run dev",
       "options": {
         "cwd": "${workspaceFolder}"
       },
@@ -20,7 +20,7 @@
       "label": "Release",
       "detail": "Build + package for a desktop target",
       "type": "shell",
-      "command": "draft release --target=${input:releaseTarget} --mode=${input:buildMode}",
+      "command": "bun run release --target=${input:releaseTarget} --mode=${input:buildMode}",
       "options": {
         "cwd": "${workspaceFolder}"
       },
@@ -37,7 +37,7 @@
       "label": "Build Only",
       "detail": "Bundle the app with Vite (no packaging)",
       "type": "shell",
-      "command": "draft release --stage=build --mode=${input:buildMode}",
+      "command": "bun run build --mode=${input:buildMode}",
       "options": {
         "cwd": "${workspaceFolder}"
       },
@@ -47,7 +47,7 @@
       "label": "Typecheck",
       "detail": "Run tsc --noEmit",
       "type": "shell",
-      "command": "npm run typecheck",
+      "command": "bun run typecheck",
       "options": {
         "cwd": "${workspaceFolder}"
       },
@@ -57,7 +57,7 @@
       "label": "Lint",
       "detail": "Run oxlint",
       "type": "shell",
-      "command": "npm run lint",
+      "command": "bun run lint",
       "options": {
         "cwd": "${workspaceFolder}"
       },
@@ -67,7 +67,7 @@
       "label": "Test",
       "detail": "Run tests",
       "type": "shell",
-      "command": "npm test",
+      "command": "bun run test",
       "options": {
         "cwd": "${workspaceFolder}"
       },
