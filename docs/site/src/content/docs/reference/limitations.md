@@ -49,7 +49,7 @@ The desktop surface (windows, menus, tray, dialogs, settings — see
   watcher (bare WM, minimal DE) makes `tray.create` return `false`.
   Flatpak packages need `--talk-name=org.kde.StatusNotifierWatcher`.
 - **Single primary window.** `AppWindow.create` opens secondary windows,
-  but the singleton primary boot path means document-style multi-window
+  but the process-oriented primary boot path means document-style multi-window
   apps (one OS window per document) aren't a first-class shape yet.
 - **No taskbar progress / dock badge**, no file-association or URL-scheme
   registration in the packaging pipeline yet.

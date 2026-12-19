@@ -3,7 +3,8 @@
   "version": "0.1.0",
   "native": {
     "appId": "downdraft-desktop-demo",
-    "title": "Desktop Demo"
+    "title": "Desktop Demo",
+    "singleInstance": true
   },
   "gpu": {
     "mode": "stability"

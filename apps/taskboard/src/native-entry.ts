@@ -13,6 +13,7 @@ const log = createLogger();
 await runNativeAppModule(appModule, {
   title: "Task Board",
   appId: "downdraft-taskboard",
+  singleInstance: true,
   // lastWindow: an accepted close quits the app — the veto lives in
   // onCloseRequest and is armed from the View menu / Settings page / MCP.
   closePolicy: "lastWindow",

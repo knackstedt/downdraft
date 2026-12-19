@@ -10,7 +10,9 @@ import { appModule } from "./app-module";
 //                               alive for tray/background use until
 //                               downdraft.quit()
 //   onCloseRequest — vetoable close hook (dirty-document prompts)
-//   focusOnSecondInstance — a second launch raises this window (default
+//   singleInstance — opt-in: later launches forward to this process and
+//                exit. Also set native.singleInstance in downdraft.config.json.
+//   focusOnSecondInstance — a forwarded launch raises this window (default
 //                true); set false to handle downdraft.onSecondInstance
 //                yourself
 await runNativeAppModule(appModule, {

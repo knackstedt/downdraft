@@ -123,11 +123,15 @@ Tray menu ids also appear on `downdraft.onMenuAction` prefixed `tray:`.
 
 ## Single instance
 
-Each `appId` holds a singleton lock (`<configDir>/singleton.lock`). A
-second launch forwards `{ argv, cwd }` to the primary instance
+Single-instance mode is opt-in: pass `singleInstance: true` to
+`runNativeAppModule` and set `native.singleInstance: true` in
+`downdraft.config.json` (the config copy lets the dev shell lock before its
+early window boots). The primary then creates `<configDir>/singleton.lock`.
+A second launch forwards `{ argv, cwd }` to the primary instance
 (`downdraft.onSecondInstance`) and exits; the default reaction raises and
 focuses the primary window. `DOWNDRAFT_MULTI_INSTANCE=1` and
-`DOWNDRAFT_DETERMINISTIC=1` bypass the lock.
+`DOWNDRAFT_DETERMINISTIC=1` bypass the lock. Without the opt-in, every
+launch is independent even when it uses the same appId.
 
 ## Dialogs, notifications, theme
 

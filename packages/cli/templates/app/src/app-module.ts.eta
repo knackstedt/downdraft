@@ -125,7 +125,7 @@ export const appModule: AppModule = {
       }),
     );
 
-    // ── Second instances forward {argv, cwd} — e.g. open files passed on
+    // ── With singleInstance enabled, second instances forward {argv, cwd} — e.g. open files passed on
     //    relaunch. The window already raised itself; use the payload. ──
     downdraft.onSecondInstance?.(({ argv }) => {
       const fileArg = argv.find((a) => a.endsWith(".txt"));

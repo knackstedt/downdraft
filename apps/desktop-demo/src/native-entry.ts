@@ -12,6 +12,7 @@ const log = createLogger();
 await runNativeAppModule(appModule, {
   title: "Desktop Demo",
   appId: "downdraft-desktop-demo",
+  singleInstance: true,
   // lastWindow: an accepted close quits the app — the demo's veto lives in
   // onCloseRequest and is armed/disarmed from the UI or MCP.
   closePolicy: "lastWindow",

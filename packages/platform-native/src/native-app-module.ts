@@ -80,10 +80,15 @@ export interface RunNativeAppModuleOptions {
    *  hide under explicit). Runs before the policy default; an app-side
    *  `closerequest` listener with its own preventDefault still wins. */
   onCloseRequest?: (win: AppWindow) => boolean | Promise<boolean>;
+  /** Opt into one OS process per appId. Default false — ordinary games and
+   *  tools are independent per launch. When true, later launches forward
+   *  `{argv,cwd}` to the primary and exit. For dev-shell early-boot accuracy
+   *  also set `native.singleInstance` in downdraft.config.json. */
+  singleInstance?: boolean;
   /** Raise + focus the primary window when a second instance forwards its
-   *  launch context (default true). Set false for apps that handle
-   *  `downdraft.onSecondInstance` differently (e.g. only show a
-   *  notification). */
+   *  launch context (default true, only meaningful with singleInstance).
+   *  Set false for apps that handle `downdraft.onSecondInstance`
+   *  differently (e.g. only show a notification). */
   focusOnSecondInstance?: boolean;
   /** Engine/app version stamped into saves + the feature log. */
   engineVersion?: string;
@@ -146,6 +151,7 @@ export async function runNativeAppModule<Sim extends SimWorker, R extends AppRen
         iconPath: opts.iconPath,
       },
       appId: opts.appId,
+      singleInstance: opts.singleInstance === true,
       engineVersion: opts.engineVersion,
       mcp: opts.mcp,
       ...opts.host,

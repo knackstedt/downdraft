@@ -3,7 +3,8 @@
   "version": "0.1.0",
   "native": {
     "appId": "downdraft-taskboard",
-    "title": "Task Board"
+    "title": "Task Board",
+    "singleInstance": true
   },
   "gpu": {
     "mode": "stability"

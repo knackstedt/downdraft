@@ -69,6 +69,7 @@ async function startEarlyHost(appConfig: any): Promise<any> {
       },
       appId: n.appId,
       splash: n.splash,
+      singleInstance: n.singleInstance === true,
     });
     return parts;
   } catch (e) {

@@ -105,7 +105,7 @@ Renames get the project compiling; these adopt the new capabilities. Check `apps
 
 ### 1. Lifecycle & windows
 
-- `runNativeAppModule(module, { title, appId })` — `appId` (e.g. `downdraft-myapp`) is required for per-app storage, the singleton lock, and window-state persistence.
+- `runNativeAppModule(module, { title, appId })` — `appId` (e.g. `downdraft-myapp`) is required for per-app storage and window-state persistence; `singleInstance:true` is required only for apps that want single-instance behavior.
 - `closePolicy: "lastWindow"` (default) quits when the last window closes; `"explicit"` hides the window so tray-resident apps stay alive until `downdraft.quit()`.
 - `onCloseRequest: (win) => boolean | Promise<boolean>` — return `false` to veto (unsaved-changes prompts). Lower level: `window.setCloseIntercept(true)` + a cancelable `"closerequest"` event.
 - `AppWindow.primary()` / `list()` / `create(opts)` — uniform runtime controls (`setTitle`, `setSize`, `minimize`, `maximize`, `setAlwaysOnTop`, `setFullscreen`, `requestAttention`, …) on the primary (handle 0) and secondary windows.
@@ -120,7 +120,7 @@ Renames get the project compiling; these adopt the new capabilities. Check `apps
 
 ### 3. Second-instance forwarding
 
-- With `appId` set, a second launch forwards `{argv, cwd}` to the primary over `<configDir>/instance.sock` (named pipe on Windows) instead of silently dying — handle file-open-on-relaunch via `downdraft.onSecondInstance(({ argv, cwd }) => …)`. The primary raises/focuses itself by default (`focusOnSecondInstance:false` opts out). `DOWNDRAFT_MULTI_INSTANCE=1` and deterministic mode bypass the lock.
+- With `singleInstance:true`, a second launch forwards `{argv, cwd}` to the primary over `<configDir>/instance.sock` (named pipe on Windows) instead of starting independently — handle file-open-on-relaunch via `downdraft.onSecondInstance(({ argv, cwd }) => …)`. The primary raises/focuses itself by default (`focusOnSecondInstance:false` opts out). `DOWNDRAFT_MULTI_INSTANCE=1` and deterministic mode bypass the lock.
 
 ### 4. Settings & paths
 

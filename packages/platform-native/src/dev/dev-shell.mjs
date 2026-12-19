@@ -790,6 +790,7 @@ async function main() {
         },
         appId: n.appId,
         splash: n.splash,
+        singleInstance: n.singleInstance === true,
       })).catch((e) => {
         logErr(`early host boot failed (entry will create its own): ${e?.message ?? e}`);
         return null;

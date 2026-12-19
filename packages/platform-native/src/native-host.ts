@@ -92,6 +92,9 @@ export interface NativeHostConfig {
    *  makes `startApp()`, saves, MCP, and the standard automation tools work
    *  with zero per-app wiring. Omit only for bespoke debug harnesses. */
   appId?: string;
+  /** Opt into one OS process per appId. Default false — appId scopes
+   *  storage and window identity, but does not by itself serialize launches. */
+  singleInstance?: boolean;
   /** Engine version stamped into save files / feature log. */
   engineVersion?: string;
   /** Start the in-process MCP HTTP server (PID-file discoverable).
@@ -292,10 +295,11 @@ export async function createNativeHost(config: NativeHostConfig): Promise<Native
   installAssetGlob();
   mark("polyfills");
 
-  // Single-instance lock — second instances quit. Deterministic/test
-  // mode and DOWNDRAFT_MULTI_INSTANCE=1 opt out so e2e/dev can overlap.
+  // Optional single-instance lock — second instances quit only when the
+  // app explicitly opted in. Deterministic/test mode and
+  // DOWNDRAFT_MULTI_INSTANCE=1 still bypass it so e2e/dev can overlap.
   const deterministic = process.env.DOWNDRAFT_DETERMINISTIC === "1";
-  if (config.appId && !deterministic) {
+  if (config.appId && config.singleInstance === true && !deterministic) {
     let lockOk: boolean;
     try {
       lockOk = await acquireSingleInstanceLock(config.appId);

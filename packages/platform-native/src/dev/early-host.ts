@@ -57,13 +57,14 @@ export async function bootEarlyHost(cfg: {
   window: EarlyHostWindowConfig;
   appId?: string;
   splash?: boolean;
+  singleInstance?: boolean;
 }): Promise<EarlyHostParts | null> {
-  // Single-instance BEFORE the window: a refused second instance must exit
-  // without ever mapping one (an orphan window + a wedged process.exit was
-  // the old failure shape). createNativeHost re-acquires — same PID is a
-  // no-op reclaim.
+  // Optional single-instance BEFORE the window: a refused second instance
+  // must exit without ever mapping one. createNativeHost re-acquires — same
+  // PID is a no-op reclaim. The lock is opt-in; appId alone only scopes
+  // storage and window identity.
   const deterministic = process.env.DOWNDRAFT_DETERMINISTIC === "1";
-  if (cfg.appId && !deterministic && !(await acquireSingleInstanceLock(cfg.appId))) {
+  if (cfg.appId && cfg.singleInstance === true && !deterministic && !(await acquireSingleInstanceLock(cfg.appId))) {
     return null;
   }
   let window: NativeWindow | null = null;
