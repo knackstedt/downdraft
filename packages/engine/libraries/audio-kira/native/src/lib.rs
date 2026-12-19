@@ -39,6 +39,14 @@ pub extern "C" fn dd_audio_init(sample_rate: c_int, _buffer_size: c_int) -> c_in
 pub extern "C" fn dd_audio_destroy() -> c_int {
     ffi(|| {
         let mut state = AUDIO_STATE.lock().unwrap();
+        if let Some(engine) = state.as_mut() {
+            for sound in engine.sounds.values_mut() {
+                sound.stop(kira::Tween {
+                    duration: std::time::Duration::ZERO,
+                    ..Default::default()
+                });
+            }
+        }
         *state = None;
         0
     })
