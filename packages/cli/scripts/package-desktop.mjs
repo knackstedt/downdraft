@@ -19,7 +19,8 @@
 //     --node-bin=<path>         node binary to ship (default: PATH lookup)
 //     --deno-bin=<path>         deno binary to ship (default: PATH lookup)
 //     --mcp                     retain the MCP automation endpoint
-//     --bytecode                embed pre-compiled bytecode in the bun binary (faster startup)
+//     --bytecode                embed pre-compiled bytecode in the bun binary (default — the flag is a no-op kept for compatibility)
+//     --no-bytecode             opt out of bytecode embedding (smaller binary, slower cold start)
 //
 // Runtime matrix — what the "binary" actually is per --runtime:
 //   bun   → `bun build --compile` via package-native.mjs — one self-contained
@@ -115,9 +116,11 @@ for (const f of formats.values()) {
 }
 const mode = flagValue("mode") ?? "prod";
 const retainMcp = hasFlag("mcp");
-// --bytecode forwards to package-native.mjs for the bun runtime (embedded
-// pre-compiled bytecode — faster startup). Meaningless for node/deno trees.
+// Bytecode embedding is package-native.mjs's default for the bun runtime —
+// --bytecode is a compatibility no-op, --no-bytecode opts back out.
+// Meaningless for node/deno trees.
 const useBytecode = hasFlag("bytecode");
+const noBytecode = hasFlag("no-bytecode");
 
 const titleize = (s) => String(s).replace(/-/g, " ").replace(/\b\w/g, (c) => c.toUpperCase());
 const productName = flagValue("product-name") ?? pkg.productName ?? build.productName ?? titleize(pkg.name ?? basename(appDir));
@@ -610,6 +613,7 @@ if (runtime === "bun") {
     `--product-version=${version}`,
     ...(retainMcp ? ["--mcp"] : []),
     ...(useBytecode ? ["--bytecode"] : []),
+    ...(noBytecode ? ["--no-bytecode"] : []),
     resolve(entry),
     join(appdir, exeName),
   ], { cwd: repoRoot });

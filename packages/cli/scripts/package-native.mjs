@@ -6,9 +6,13 @@
 //   bun scripts/package-native.mjs --mcp <entry> <outfile>   # retain the MCP endpoint
 //   --target=win|linux|mac   cross-compile (default: host)
 //   --mode=dev|debug|prod    prod minifies (default: prod)
-//   --bytecode               embed pre-compiled bytecode (faster startup)
-//   --aot                    ahead-of-time machine-code compile (no JIT) —
-//                            host platform only, requires bun >= AOT_MIN_BUN
+//   --no-bytecode            opt out of pre-compiled bytecode embedding
+//                            (on by default — faster startup, slightly larger)
+//   --aot                    EXPERIMENTAL ahead-of-time machine-code compile
+//                            (no JIT) — host platform only; on Linux the
+//                            runtime's PR_SET_MDWE hardening breaks software
+//                            Vulkan (llvmpipe) — hardware-GPU-only, see
+//                            oven-sh/bun#51324
 //   --product-name=<name>    PE/branding product name (win target)
 //   --product-version=<v>    PE/branding version (win target)
 //   --icon=<path>            .ico/.png icon to stamp (win target)
@@ -81,17 +85,27 @@ const retainMcp = argv.includes("--mcp");
 const targetArg = argv.find((a) => a.startsWith("--target="))?.split("=")[1];
 // --mode=<dev|debug|prod> — prod minifies; dev/debug leave the bundle readable.
 const modeArg = argv.find((a) => a.startsWith("--mode="))?.split("=")[1] ?? "prod";
-// --bytecode embeds pre-compiled JavaScriptCore bytecode into the binary —
-// the runtime skips parsing entirely at startup. Orthogonal to the JIT:
-// hot code still tiers up, and there is no module-system strictness.
-const useBytecode = argv.includes("--bytecode");
-// --aot compiles to machine code ahead of time (bun compile). 1.5.0 shipped
-// the experimental compiler but the produced binary segfaults in downdraft's
-// FFI-in-worker render path (upstream: oven-sh/bun#51201), so
-// the gate pins the first bun version verified to run a packaged app — bump
-// it once a fixed release lands and has been smoke-tested here.
-const AOT_MIN_BUN = "1.6.0";
+// --bytecode (the default) embeds pre-compiled JavaScriptCore bytecode into
+// the binary — the runtime skips parsing entirely at startup. Orthogonal to
+// the JIT: hot code still tiers up, and there is no module-system strictness.
+// Cross-compiled bytecode caches are portable since bun 1.5.0
+// (oven-sh/bun#40270). --no-bytecode opts out (smaller binary, slower cold
+// start) — the escape hatch if a future bun regression breaks the cache.
+// --aot compiles to machine code ahead of time (bun compile). Experimental:
+// host platform only, and on Linux the AOT runtime enables PR_SET_MDWE
+// hardening that refuses new executable memory — in-process GPU driver JITs
+// break under it (Mesa llvmpipe crashes outright; NVIDIA falls back with
+// nonfatal "JIT session error" warnings). Treat AOT output as
+// hardware-GPU-only until upstream provides an MDWE opt-out
+// (oven-sh/bun#51324). The compiler first shipped in bun 1.5.0 — the version
+// verified end-to-end here (the earlier segfault attribution to AOT,
+// oven-sh/bun#51201, was withdrawn: that crash was a downstream native
+// cdylib ABI mismatch, not a bun defect).
+const AOT_MIN_BUN = "1.5.0";
 const useAot = argv.includes("--aot");
+// AOT emits machine code — there is no bytecode to cache, so it wins over
+// the default bytecode embedding.
+const useBytecode = !useAot && !argv.includes("--no-bytecode");
 function semverLt(a, b) {
   const pa = a.split(".").map(Number), pb = b.split(".").map(Number);
   for (let i = 0; i < 3; i++) {
@@ -99,13 +113,15 @@ function semverLt(a, b) {
   }
   return false;
 }
-if (useAot && semverLt(Bun.version, AOT_MIN_BUN) && !process.env.DD_AOT_UNVERIFIED) {
-  console.error(`--aot requires bun >= ${AOT_MIN_BUN} (running ${Bun.version}) — the experimental AOT compiler in earlier releases miscompiles downdraft's FFI-in-worker workload and the binary segfaults at runtime (oven-sh/bun#51201). Bump AOT_MIN_BUN only after a fixed release is verified end-to-end. DD_AOT_UNVERIFIED=1 overrides the gate for verification runs.`);
+if (useAot && semverLt(Bun.version, AOT_MIN_BUN)) {
+  console.error(`--aot requires bun >= ${AOT_MIN_BUN} (running ${Bun.version}) — the ahead-of-time compiler first shipped in ${AOT_MIN_BUN}.`);
   process.exit(1);
 }
-if (useAot && useBytecode) {
-  console.error("--aot and --bytecode are mutually exclusive — AOT emits machine code, there is no bytecode to cache");
-  process.exit(1);
+if (useAot) {
+  console.warn("warning: --aot is experimental — host-platform-only, and on Linux the binary's PR_SET_MDWE hardening breaks in-process GPU driver JITs (llvmpipe software rendering crashes, NVIDIA logs nonfatal 'JIT session error' warnings). Treat the output as hardware-GPU-only until oven-sh/bun#51324 is resolved.");
+}
+if (useAot && argv.includes("--bytecode")) {
+  console.warn("warning: --bytecode is ignored under --aot — AOT emits machine code, there is no bytecode to cache");
 }
 // Branding flags — value may itself contain '=' so split on the first only.
 const flagValue = (name) => argv.find((a) => a.startsWith(`--${name}=`))?.slice(name.length + 3);
@@ -115,7 +131,7 @@ const iconFlag = flagValue("icon");
 const positional = argv.filter((a) => !a.startsWith("--"));
 const [entry, outfileArg] = positional;
 if (!entry || !outfileArg) {
-  console.error("usage: bun package-native.mjs [--mcp] [--bytecode] [--aot] [--target=win|linux|mac] [--mode=dev|debug|prod] <entry.ts> <outfile>");
+  console.error("usage: bun package-native.mjs [--mcp] [--no-bytecode] [--aot] [--target=win|linux|mac] [--mode=dev|debug|prod] <entry.ts> <outfile>");
   process.exit(1);
 }
 
@@ -565,8 +581,8 @@ const result = await Bun.build({
   splitting: false,
   sourcemap: "none",
   minify: modeArg === "prod",
-  // bytecode: skip source parsing at startup (JIT compile only — AOT emits
-  // machine code and rejects the combination at the arg check above).
+  // bytecode: skip source parsing at startup (JIT compile only — useBytecode
+  // is already false under --aot, which emits machine code instead).
   // Bytecode defaults to the cjs output format, which rejects top-level
   // await (ffi-adapter's runtime-gated koffi import) — esm is the documented
   // combination with --compile and matches how compile mode already treats

@@ -56,6 +56,7 @@ interface ReleaseArgs {
   out: string;
   retainMcp: boolean;
   bytecode: boolean;
+  noBytecode: boolean;
   verbose: boolean;
   runtime: string | null;
   format: string | null;
@@ -103,6 +104,7 @@ function parseReleaseArgs(args: string[]): ReleaseArgs {
     out: (parsed.flags.out as string) || "release",
     retainMcp: parsed.flags.mcp as boolean,
     bytecode: parsed.flags.bytecode as boolean,
+    noBytecode: parsed.flags["no-bytecode"] as boolean,
     verbose: parsed.flags.verbose as boolean,
     runtime: (parsed.flags.runtime as string) || null,
     format: (parsed.flags.format as string) || null,
@@ -278,6 +280,7 @@ function packageNative(
           ...(opts.webui ? [`--webui=${opts.webui}`] : []),
           ...(opts.retainMcp ? ["--mcp"] : []),
           ...(opts.bytecode ? ["--bytecode"] : []),
+          ...(opts.noBytecode ? ["--no-bytecode"] : []),
           entry,
           resolve(opts.out),
         ];
@@ -303,6 +306,7 @@ function packageNative(
         ...(opts.webui ? [`--webui=${opts.webui}`] : []),
         ...(opts.retainMcp ? ["--mcp"] : []),
         ...(opts.bytecode ? ["--bytecode"] : []),
+        ...(opts.noBytecode ? ["--no-bytecode"] : []),
         entry,
         outfile,
       ];
