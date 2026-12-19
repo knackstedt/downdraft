@@ -184,12 +184,11 @@ export function createWebUi(options: WebUiOptions): RendererModule {
         bus.onPointerDown((e, ctrl) => {
           const p = panelAt(e.clientX, e.clientY);
           if (!p) {
-            log.warn("webui", `pointerdown miss @(${e.clientX},${e.clientY}) panels=${panels.map((q) => `${q.id}@${JSON.stringify(q.comp.rect)}`).join("|")}`);
             if (focusedPanel) { bridge?.setFocus(focusedPanel, false); focusedPanel = null; }
             return;
           }
           const c = local(p, e);
-          log.warn("webui", `pointerdown hit ${p.id} @(${e.clientX},${e.clientY}) → local(${c.x.toFixed(1)},${c.y.toFixed(1)})`);
+          log.debug("webui", `pointerdown hit ${p.id} @(${e.clientX},${e.clientY}) → local(${c.x.toFixed(1)},${c.y.toFixed(1)})`);
           ctrl.stopPropagation();
           pointerDownOn = p.id;
           focusedPanel = p.id;
