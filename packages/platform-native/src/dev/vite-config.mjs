@@ -120,7 +120,7 @@ export function metaDirPlugin() {
     name: "downdraft-meta-dir",
     transform: {
       filter: { id: /\.[cm]?[tj]sx?$/ },
-      handler(code, id) {
+      handler(code) {
         if (this.environment?.name !== "native" && this.environment) return;
         if (!NEEDS.test(code)) return;
         const banner =
@@ -145,7 +145,7 @@ export function metaGlobShimPlugin() {
     name: "downdraft-meta-glob-shim",
     transform: {
       filter: { id: /\.[cm]?[tj]sx?$/ },
-      handler(code, id) {
+      handler(code) {
         if (this.environment?.name !== "native" && this.environment) return;
         let out = code;
         // Parenthesized/TS-asserted forms: (import.meta as any).glob
