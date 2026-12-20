@@ -117,6 +117,15 @@ export function createWebUi(options: WebUiOptions): RendererModule {
       const device = ctx.getDevice();
       const format = ctx.getFormat();
       const surface = ctx.getSurface();
+      /** Damage-gate state for the module compositor. Browser pixels are
+       *  pulled in beforeFrame even on skipped ticks; a successful pull (or a
+       *  panel lifecycle/rect mutation) exactly represents output damage, so
+       *  an idle static tier must not keep the renderer hot. */
+      let frameDirty = false;
+      const markDirty = () => {
+        frameDirty = true;
+        ctx.requestFrame();
+      };
       // surface.scaleFactor is a () => number accessor, not a field — and a
       // non-finite/garbage scale crashes backends that assert its range.
       const dpr = () => {
@@ -169,6 +178,7 @@ export function createWebUi(options: WebUiOptions): RendererModule {
         return m;
       };
       const send = (id: string, ev: Parameters<WebUiHostBridge["sendInputEvent"]>[1]) => {
+        pixelPollFastUntil = performance.now() + 500;
         bridge?.sendInputEvent(id, { ...ev });
       };
 
@@ -231,6 +241,11 @@ export function createWebUi(options: WebUiOptions): RendererModule {
       const compositor: ScreenUiCompositor = {
         order: options.compositorOrder ?? 0,
         hasContent: () => panels.length > 0,
+        takeDirty: () => {
+          const d = frameDirty;
+          frameDirty = false;
+          return d;
+        },
         render: (pass, surfaceW, surfaceH) => {
           if (!blit || panels.length === 0) return;
           // comp rects live in the input space (backing-buffer px — what
@@ -248,25 +263,60 @@ export function createWebUi(options: WebUiOptions): RendererModule {
       };
       unregCompositor = ctx.registerUiCompositor?.(compositor) ?? null;
 
-      // ── Frame pull: upload dirty frames every frame ──
-      unsubs.push(ctx.onFrame("beforeFrame", () => {
-        if (!bridge) return;
-        const b = bridge;
-        panels.forEach((p) => {
-          try {
-            // 2 = texture recreated on resize — the bind group holds the
-            // old texture and must be rebuilt.
-            if (p.src.update(b) === 2) rebuildBindGroup(p);
-          } catch (err) {
-            log.warn("webui", `frame pull failed for "${p.id}": ${(err as Error).message}`);
-          }
-        });
-      }));
-
       const rebuildBindGroup = (p: PanelState) => {
         if (!blit) return;
         p.comp.bindGroup = blit.createBindGroup(p.src.getTexture(), p.comp.ubo, p.src.srgbFormat);
       };
+
+      // ── Frame pull: upload dirty frames every frame. Browser painting is
+      // asynchronous and has no host→renderer invalidation callback, so while
+      // a panel exists poll it independently of the damage loop: fast after
+      // input/recent pixels, then back off for static pages. Polling discovers
+      // damage without forcing unrelated GPU presents at display rate. ──
+      let pixelPollTimer: ReturnType<typeof setTimeout> | null = null;
+      let pixelPollFastUntil = 0;
+      const pullPanels = () => {
+        if (!bridge) return;
+        const b = bridge;
+        let changed = false;
+        panels.forEach((p) => {
+          try {
+            // 2 = texture recreated on resize — the bind group holds the
+            // old texture and must be rebuilt.
+            const updated = p.src.update(b);
+            if (updated !== 0) {
+              frameDirty = true;
+              changed = true;
+            }
+            if (updated === 2) rebuildBindGroup(p);
+          } catch (err) {
+            log.warn("webui", `frame pull failed for "${p.id}": ${(err as Error).message}`);
+          }
+        });
+        if (changed) {
+          pixelPollFastUntil = performance.now() + 1000;
+          ctx.requestFrame();
+        }
+      };
+      const pollPixels = () => {
+        pixelPollTimer = null;
+        if (!bridge || panels.length === 0) return;
+        pullPanels();
+        const fast = performance.now() < pixelPollFastUntil;
+        pixelPollTimer = setTimeout(pollPixels, fast ? 16 : 250);
+      };
+      const syncPixelPolling = () => {
+        if (bridge && panels.length > 0) {
+          if (pixelPollTimer === null) {
+            pixelPollFastUntil = performance.now() + 1000;
+            pixelPollTimer = setTimeout(pollPixels, 0);
+          }
+        } else if (pixelPollTimer !== null) {
+          clearTimeout(pixelPollTimer);
+          pixelPollTimer = null;
+        }
+      };
+      unsubs.push(ctx.onFrame("beforeFrame", pullPanels));
 
       // ── mount() ──
       const mount = async (spec: WebUiPanelSpec): Promise<WebUiViewHandle | null> => {
@@ -323,8 +373,16 @@ export function createWebUi(options: WebUiOptions): RendererModule {
           navigate: (op) => bridge?.navigate(id, op),
           setZoom: (f) => bridge?.setZoom(id, f),
           setRect: (rect) => {
+            const cur = comp.rect;
+            if (cur.x === rect.x && cur.y === rect.y && cur.w === rect.w && cur.h === rect.h) return;
+            // Position moves are compositor-only — the browser raster size is
+            // unchanged, so don't pay a backend relayout/raster for every
+            // pan/zoom frame. Resize only when the rounded CSS size changes.
+            const cssW = Math.round(rect.w / scale), cssH = Math.round(rect.h / scale);
+            const resized = cssW !== Math.round(cur.w / scale) || cssH !== Math.round(cur.h / scale);
             comp.rect = { ...rect };
-            bridge?.resize(id, Math.round(rect.w / scale), Math.round(rect.h / scale), scale);
+            if (resized) bridge?.resize(id, cssW, cssH, scale);
+            markDirty();
           },
           setInteractive: (on) => {
             state.spec.interactive = on;
@@ -333,14 +391,18 @@ export function createWebUi(options: WebUiOptions): RendererModule {
           destroy: async () => {
             unsubs.forEach((u) => u());
             panels = panels.filter((q) => q !== state);
+            syncPixelPolling();
             if (focusedPanel === id) focusedPanel = null;
             if (pointerDownOn === id) pointerDownOn = null;
             src.destroy();
+            markDirty();
             await bridge?.destroyView(id);
           },
         };
         panels.push(state);
         panels.sort((a, b) => (a.spec.order ?? 0) - (b.spec.order ?? 0));
+        syncPixelPolling();
+        markDirty();
         return handle;
       };
 
@@ -363,6 +425,10 @@ export function createWebUi(options: WebUiOptions): RendererModule {
         unregCompositor = null;
         panels.forEach((p) => { p.unsubs.forEach((u) => u()); p.src.destroy(); });
         panels = [];
+        if (pixelPollTimer !== null) {
+          clearTimeout(pixelPollTimer);
+          pixelPollTimer = null;
+        }
         blit = null;
         bridge = null;
       });
