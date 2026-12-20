@@ -25,7 +25,7 @@ import type {
     IslandInfo,
     VehicleWheelState
 } from "@downdraft/engine";
-import { dlopen, ptr, resolveNativeLibrary, type CFunction } from "@downdraft/platform-native";
+import { assertNativeAbi, dlopen, EXPECTED_PHYSICS_ABI, formatNativeLibraryError, ptr, resolveNativeLibrary, type CFunction } from "@downdraft/platform-native";
 import { findPackageRoot } from "@downdraft/engine/platform/pkg-root";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -149,7 +149,14 @@ export function loadFfiPhysicsLib(): Promise<FfiPhysicsLib> {
 }
 
 function buildLib(): FfiPhysicsLib {
-  const lib = dlopen(findPhysicsLibrary(), PHYSICS_SPEC);
+  const path = findPhysicsLibrary();
+  let lib: ReturnType<typeof dlopen>;
+  try {
+    assertNativeAbi(path, "downdraft_physics", EXPECTED_PHYSICS_ABI);
+    lib = dlopen(path, PHYSICS_SPEC);
+  } catch (e) {
+    throw new Error(formatNativeLibraryError(path, "downdraft_physics", e));
+  }
   const s = lib.symbols;
 
   // Per-realm app-bodyId → Entity (native returns bodyIds; entities never

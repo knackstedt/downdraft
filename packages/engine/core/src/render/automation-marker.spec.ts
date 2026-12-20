@@ -23,11 +23,11 @@ describe("isAutomationHarness", () => {
 
   it("is true for each harness signal", () => {
     withEnv(() => {
-      for (const key of KEYS) {
+      KEYS.forEach((key) => {
         KEYS.forEach((k) => delete process.env[k]);
         process.env[key] = "1";
         expect(isAutomationHarness()).toBe(true);
-      }
+      });
     });
   });
 

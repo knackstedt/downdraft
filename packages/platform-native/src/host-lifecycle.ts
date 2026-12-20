@@ -19,6 +19,7 @@ import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { resolveNativeUserDataDir } from "./bridge/user-data-dir";
+import { assertNativeAbi, EXPECTED_AUDIO_ABI } from "./ffi/abi";
 import { dlopen } from "./ffi/ffi-adapter";
 import { resolveNativeLibrary } from "./ffi/lib-paths";
 import { isPackaged } from "./packaged";
@@ -58,6 +59,7 @@ function resolveAudioDestroyFn(): AudioDestroyFn | null {
       optional: true,
     });
     if (!libPath) return null;
+    assertNativeAbi(libPath, "downdraft_audio", EXPECTED_AUDIO_ABI);
     audioDestroyFn = dlopen(libPath, {
       dd_audio_destroy: { args: [], returns: "i32" },
     }).symbols.dd_audio_destroy as AudioDestroyFn;

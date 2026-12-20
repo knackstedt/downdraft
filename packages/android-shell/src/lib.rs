@@ -22,6 +22,11 @@ use std::path::{Path, PathBuf};
 use android_activity::AndroidApp;
 use ndk::asset::AssetManager;
 
+// Force the statically linked platform object's dd_abi_version export into
+// this cdylib — JS dlopens libdowndraft_android.so as the platform library.
+#[used]
+static RETAIN_PLATFORM_ABI_EXPORT: extern "C" fn() -> u32 = downdraft_platform::dd_abi_version;
+
 // node::Start is C++ ABI — resolved by its Itanium-mangled symbol.
 // Signature: int node::Start(int argc, char** argv).
 const NODE_START_SYM: &CStr = c"_ZN4node5StartEiPPc";

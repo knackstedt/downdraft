@@ -11,10 +11,14 @@
 // ============================================================================
 
 import { findPackageRoot } from "@downdraft/engine/platform/pkg-root";
+import { createLogger } from "@downdraft/engine/util/logger";
+import { assertNativeAbi, EXPECTED_OSR_ABI, formatNativeLibraryError } from "@downdraft/platform-native/ffi/abi";
 import { dlopen, ptr, readMappedRange, type CFunction } from "@downdraft/platform-native/ffi/ffi-adapter";
 import { resolveNativeLibrary } from "@downdraft/platform-native/ffi/lib-paths";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+
+const log = createLogger("info");
 
 const _dirname =
   typeof (globalThis as any).__dirname !== "undefined"
@@ -171,15 +175,29 @@ export function registerOsrResource(url: string, bytes: Uint8Array | ArrayBuffer
   ) as number) === 0;
 }
 
-let cached: { symbols: OsrSymbols; append: OsrAppendSymbols | null; caret: OsrCaretSymbols | null; vello: OsrVelloSymbols | null; path: string } | null = null;
+type LoadedOsrLib = { symbols: OsrSymbols; append: OsrAppendSymbols | null; caret: OsrCaretSymbols | null; vello: OsrVelloSymbols | null; path: string };
+
+let cached: LoadedOsrLib | null = null;
+let loadFailed = false;
+let loadError: string | null = null;
+
+/** Diagnostic for the last artifact load failure, or null when absent/loaded. */
+export function osrLoadError(): string | null {
+  return loadError;
+}
 
 /** dlopen the Blitz OSR cdylib. Returns null when the artifact is absent
- *  (not built / not staged) so hosts can disable OSR instead of crashing. */
-export function loadOsrLib(): { symbols: OsrSymbols; append: OsrAppendSymbols | null; caret: OsrCaretSymbols | null; vello: OsrVelloSymbols | null; path: string } | null {
+ *  (not built / not staged) or incompatible so hosts can disable OSR instead
+ *  of crashing. ABI/spec failures warn once with the exact stale-artifact
+ *  diagnosis — silently swallowing them turns every later document create
+ *  into an unexplained null. */
+export function loadOsrLib(): LoadedOsrLib | null {
   if (cached) return cached;
+  if (loadFailed) return null;
   const path = findOsrLibrary();
   if (!path) return null;
   try {
+    assertNativeAbi(path, "downdraft_blitz_osr", EXPECTED_OSR_ABI);
     const symbols = dlopen(path, OSR_SPEC).symbols as OsrSymbols;
     let append: OsrAppendSymbols | null = null;
     try {
@@ -195,7 +213,10 @@ export function loadOsrLib(): { symbols: OsrSymbols; append: OsrAppendSymbols | 
     } catch { /* older cdylib — CPU raster only */ }
     cached = { symbols, append, caret, vello, path };
     return cached;
-  } catch {
+  } catch (e) {
+    loadError = formatNativeLibraryError(path, "downdraft_blitz_osr", e);
+    loadFailed = true;
+    log.warn("blitz-osr", loadError);
     return null;
   }
 }

@@ -161,6 +161,11 @@ for (const { name: pkgName, libDir } of staged.values()) {
     }
     const wanted = new Set();
     for (const { symbols } of fileSpecs.values()) for (const s of symbols.values()) wanted.add(s);
+    // Every shippable cdylib carries the ABI handshake export — this is what
+    // lets runtime loaders reject stale fetched/dev artifacts before binding
+    // the full spec. It is not part of the feature spec tables because the
+    // loader probes it alone first.
+    wanted.add("dd_abi_version");
     const missing = [...wanted].filter((s) => !exported.has(s));
     checked++;
     if (missing.length) {
@@ -169,6 +174,26 @@ for (const { name: pkgName, libDir } of staged.values()) {
       console.error(`[check-native-symbols] ${pkgName}/${lib}: MISSING ${missing.length} symbol(s): ${missing.join(", ")}  (declared in ${files})`);
     } else if (!quiet) {
       console.log(`[check-native-symbols] ${pkgName}/${lib}: ${wanted.size} symbols OK`);
+    }
+  }
+
+  // Some cdylibs resolve their library name indirectly (notably webui's
+  // per-backend LIB_NAME map), so the spec scanner cannot associate their
+  // feature tables with a staged file. The ABI handshake is still mandatory
+  // for every shipped cdylib even when the feature-symbol pass cannot run.
+  for (const [lib, libPath] of libFiles.entries()) {
+    if (byLib.has(lib)) continue;
+    const exported = exportedSymbols(libPath);
+    if (!exported) {
+      console.warn(`[check-native-symbols] ${pkgName}: cannot inspect ${libPath} — ABI check skipped`);
+      continue;
+    }
+    checked++;
+    if (!exported.has("dd_abi_version")) {
+      failures++;
+      console.error(`[check-native-symbols] ${pkgName}/${lib}: MISSING dd_abi_version`);
+    } else if (!quiet) {
+      console.log(`[check-native-symbols] ${pkgName}/${lib}: dd_abi_version OK`);
     }
   }
 }

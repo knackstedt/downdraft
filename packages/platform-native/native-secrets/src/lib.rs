@@ -131,3 +131,15 @@ pub unsafe extern "C" fn dd_sec_del(service: *const c_char, account: *const c_ch
         }
     }
 }
+
+/// ABI version — bump whenever this cdylib's exported symbol surface or wire
+/// layout changes in a way the JS FFI layer cannot safely consume. The JS side
+/// binds `dd_abi_version` before the full spec so stale fetched/dev artifacts
+/// fail loudly instead of missing symbols or corrupting calls.
+pub const DD_SECRETS_ABI_VERSION: u32 = 1;
+
+/// ABI handshake export — the only symbol whose name must never change.
+#[no_mangle]
+pub extern "C" fn dd_abi_version() -> u32 {
+    DD_SECRETS_ABI_VERSION
+}

@@ -22,13 +22,15 @@
 
 /// ABI version — bump whenever the exported symbol surface changes in a
 /// breaking way (symbol renames, signature changes, event wire-format
-/// changes). The JS side asserts this at dlopen time
+/// changes) or the JS layer begins requiring a newly added export. The JS side asserts this at dlopen time
 /// (packages/platform-native/src/ffi/abi.ts) so a stale .so fails loudly at
 /// load instead of producing blank windows or corrupt calls.
 /// v2: the Vulkan ICD filter defers llvmpipe (lvp) to a dedicated software-
 /// tier instance — pre-v2 JS requests the fallback adapter on the primary
 /// instance and silently fails when lvp isn't enumerated there.
-pub const DD_ABI_VERSION: u32 = 2;
+/// v3: the required JS FFI surface gained clipboard-file/image, precise
+/// monitor, and vello-encoding exports; v2 artifacts may lack them.
+pub const DD_ABI_VERSION: u32 = 3;
 
 /// ABI handshake export — the only symbol whose name must never change.
 #[no_mangle]

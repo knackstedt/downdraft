@@ -53,7 +53,7 @@ export function createWorkerBackend(worker: Worker): DocBackend {
 
 // ── Shared doc core — used by both the worker script and the local backend ──
 
-import { OsrDoc, registerOsrResource } from "@downdraft/engine/libraries/blitz-ui/native-osr-ffi";
+import { OsrDoc, osrLoadError, registerOsrResource } from "@downdraft/engine/libraries/blitz-ui/native-osr-ffi";
 
 /** Appended to doc HTML when the cdylib exports caret geometry — the host
  *  draws an animated caret overlay instead, so the in-raster caret is made
@@ -492,7 +492,7 @@ export function createDocCore(emit: (m: WorkerToUi) => void, gpuHooks?: DocGpuHo
           old?.doc.destroy();
           if (/float\s*:/.test(m.html)) emit({ type: "error", id: m.id, message: "CSS float hangs Blitz layout — use flex instead" });
           const doc = OsrDoc.create(m.cssW * m.scale, m.cssH * m.scale, m.scale, withCaretCss(m.html));
-          if (!doc) { emit({ type: "error", id: m.id, message: "OsrDoc.create failed" }); return; }
+          if (!doc) { emit({ type: "error", id: m.id, message: osrLoadError() ?? "OsrDoc.create failed" }); return; }
           const s: DocState = {
             doc, scale: m.scale, cssW: m.cssW, cssH: m.cssH,
             maxFps: m.maxFps ?? 0, lastFrame: -1e9,

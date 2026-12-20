@@ -14,7 +14,7 @@
 
 import { createLogger } from "@downdraft/engine/util/logger";
 import type { HostOsrAPI } from "@downdraft/engine/app/shared/types";
-import { OsrDoc } from "@downdraft/engine/libraries/blitz-ui/native-osr-ffi";
+import { OsrDoc, osrLoadError } from "@downdraft/engine/libraries/blitz-ui/native-osr-ffi";
 import type {
     AtlasLayout,
     AtlasPanelRect,
@@ -72,7 +72,7 @@ export function createNativeOsrHost(): NativeOsrHost {
   const probe = OsrDoc.create(8, 8, 1, EMPTY_HTML);
   const available = probe !== null;
   probe?.destroy();
-  if (!available) {
+  if (!available && !osrLoadError()) {
     log.warn("osr", "libdowndraft_blitz_osr not found — OSR panels disabled (cargo build --release in libraries/blitz-ui/native-osr)");
   }
 

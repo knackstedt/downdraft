@@ -25,7 +25,7 @@ An app boots from `src/native-entry.ts` → `runNativeAppModule(...)`. There is 
 
 **Removed stacks — do not resurrect:** Electron (`core/ipc.ts`, `electron-osr`, `raw-input`), Capacitor (`mobile-shell`), the pixi/imui UI stacks. See `docs/adr/0001-native-runtime.md` and `CHANGELOG.md`.
 
-Native ABI is versioned: every cdylib exports `dd_abi_version`, checked at load — bump it on incompatible FFI changes. Native FFI exports use the `dd_*` prefix (`dd_window_*` windowing, `dd_hotkey_*` input, `wgpu_shim_*` GPU).
+Native ABI is versioned: every cdylib exports `dd_abi_version`, checked before the full FFI spec is bound. Each crate has a `DD_*_ABI_VERSION` constant whose JS twin is the corresponding `EXPECTED_*_ABI` in `packages/platform-native/src/ffi/abi.ts` (the Android shell statically links and preserves the platform ABI export instead of defining a separate one); bump both together on incompatible FFI changes, including promoting a previously optional symbol into the required core surface. Genuinely optional extension groups may remain capability probes. `packages/platform-native/test/native-abi-sync.spec.ts` keeps the Rust/TS pairs synchronized. Native FFI exports use the `dd_*` prefix (`dd_window_*` windowing, `dd_hotkey_*` input, `wgpu_shim_*` GPU).
 
 App detection: a directory is an app when it has `downdraft.config.json` or `src/native-entry.ts`.
 

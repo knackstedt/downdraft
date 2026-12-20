@@ -8,7 +8,6 @@
     "skipLibCheck": true,
     "resolveJsonModule": true,
     "isolatedModules": true,
-    "allowImportingTsExtensions": true,
     "paths": {
       "@shared/*": [
         "./packages/engine/app/src/shared/*"

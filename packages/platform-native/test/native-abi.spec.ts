@@ -230,6 +230,13 @@ describe("downdraft_platform ABI", () => {
     expect(symbols.dd_abi_version()).toBe(EXPECTED_PLATFORM_ABI);
   });
 
+  itIf(!!libPath)("assertNativeAbi diagnoses a version mismatch", async () => {
+    const { assertNativeAbi, EXPECTED_PLATFORM_ABI, probeNativeAbi } = await import("../src/ffi/abi");
+    const wrong = EXPECTED_PLATFORM_ABI + 100;
+    expect(probeNativeAbi(libPath!, wrong)).toMatchObject({ status: "mismatch", version: EXPECTED_PLATFORM_ABI });
+    expect(() => assertNativeAbi(libPath!, "downdraft_platform", wrong)).toThrow(/ABI version .*stale|ABI version/);
+  });
+
   for (let _i = 0, _it = Object.entries(GROUPS), _n = _it.length; _i < _n; _i++) {
     const [group, symbols] = _it[_i];
     itIf(!!libPath)(`exports all ${group} symbols`, () => {

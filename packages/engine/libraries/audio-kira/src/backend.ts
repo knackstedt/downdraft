@@ -40,12 +40,15 @@ interface AudioLib {
 }
 
 let audioLoadAttempted = false;
+let isNativeAbiError: ((e: unknown) => boolean) | undefined;
 
 async function loadAudioLib(): Promise<AudioLib | null> {
   if (audioLoadAttempted) return null;
   audioLoadAttempted = true;
   try {
-    const { dlopen, ptr, resolveNativeLibrary } = await import("@downdraft/platform-native");
+    const platform = await import("@downdraft/platform-native");
+    isNativeAbiError = platform.isNativeAbiError;
+    const { assertNativeAbi, dlopen, EXPECTED_AUDIO_ABI, ptr, resolveNativeLibrary } = platform;
     const libPath = resolveNativeLibrary("downdraft_audio", {
       envVars: ["AUDIO_NATIVE_PATH"],
       crateDir: join(findPackageRoot(dirname(fileURLToPath(import.meta.url))), "libraries", "audio-kira", "native"),
@@ -56,6 +59,7 @@ async function loadAudioLib(): Promise<AudioLib | null> {
       log.debug("audio-kira", "Using JS audio backend (no native library available).");
       return null;
     }
+    assertNativeAbi(libPath, "downdraft_audio", EXPECTED_AUDIO_ABI);
     const s = dlopen(libPath, {
       dd_audio_init: { args: ["i32", "i32"], returns: "i32" },
       dd_audio_destroy: { args: [], returns: "i32" },
@@ -100,7 +104,10 @@ async function loadAudioLib(): Promise<AudioLib | null> {
       isPlaying: (id) => s.dd_audio_is_playing(id),
     };
   } catch (e) {
-    log.debug("audio-kira", `Native audio unavailable (${e}) — using JS backend.`);
+    const stale = isNativeAbiError?.(e) === true;
+    const detail = stale ? (e as Error).message : `Native audio unavailable (${e}) — using JS backend.`;
+    if (stale) log.warn("audio-kira", `${detail} — using JS backend.`);
+    else log.debug("audio-kira", detail);
     return null;
   }
 }

@@ -12,6 +12,7 @@
 // ============================================================================
 
 import { findPackageRoot } from "@downdraft/engine/platform/pkg-root";
+import { assertNativeAbi, EXPECTED_WEBUI_ABI, formatNativeLibraryError } from "@downdraft/platform-native/ffi/abi";
 import { dlopen, ptr, readMappedRange, type CFunction } from "@downdraft/platform-native/ffi/ffi-adapter";
 import { resolveNativeLibrary } from "@downdraft/platform-native/ffi/lib-paths";
 import { dirname, join } from "node:path";
@@ -152,12 +153,13 @@ export function loadWebUiLib(backend: WebUiBackend): LoadedLib | null {
   const path = findWebUiLibrary(backend);
   if (!path) { cache.set(backend, null); return null; }
   try {
+    assertNativeAbi(path, LIB_NAME[backend], EXPECTED_WEBUI_ABI);
     const symbols = dlopen(path, WEBUI_SPEC).symbols as WebUiSymbols;
     const entry = { symbols, path };
     cache.set(backend, entry);
     return entry;
   } catch (e) {
-    loadErrors.set(backend, `${path}: ${(e as Error).message ?? e}`);
+    loadErrors.set(backend, formatNativeLibraryError(path, LIB_NAME[backend], e));
     cache.set(backend, null);
     return null;
   }

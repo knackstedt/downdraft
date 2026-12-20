@@ -12,6 +12,7 @@
 
 import { createLogger } from "@downdraft/engine/util/logger";
 import { join } from "node:path";
+import { assertNativeAbi, EXPECTED_SECRETS_ABI, formatNativeLibraryError } from "../ffi/abi";
 import { dlopen, ptr } from "../ffi/ffi-adapter";
 import { packageRoot, resolveNativeLibrary } from "../ffi/lib-paths";
 
@@ -51,13 +52,14 @@ export function initNativeSecrets(): SecretsStore | null {
 
   let lib: { symbols: SecSymbols };
   try {
+    assertNativeAbi(path, "downdraft_secrets", EXPECTED_SECRETS_ABI);
     lib = dlopen(path, {
       dd_sec_set: { args: ["cstring", "cstring", "cstring"], returns: "i32" },
       dd_sec_get: { args: ["cstring", "cstring", "ptr", "usize"], returns: "i32" },
       dd_sec_del: { args: ["cstring", "cstring"], returns: "i32" },
     }) as unknown as { symbols: SecSymbols };
   } catch (e) {
-    log.warn("secrets", `failed to load ${path}: ${e}`);
+    log.warn("secrets", formatNativeLibraryError(path, "downdraft_secrets", e));
     return (active = null);
   }
   const sym = lib.symbols;
