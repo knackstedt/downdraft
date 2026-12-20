@@ -46,7 +46,7 @@ import { captureScreenshot, captureScreenshotPixels } from "./screenshot/screens
 import { initNativeSecrets } from "./secrets/index";
 import { createHostServices, type HostServices } from "./services/host-services";
 import { NativeSurface } from "./window/native-surface";
-import { NativeWindow, type NativeWindowConfig } from "./window/native-window";
+import { isHeadlessWindowRequested, NativeWindow, type NativeWindowConfig } from "./window/native-window";
 import { SplashScreen } from "./window/splash-screen";
 
 const log = createLogger("info");
@@ -336,12 +336,13 @@ export async function createNativeHost(config: NativeHostConfig): Promise<Native
 
   // 2. Create native window — adopt the early-boot window when present
   //    (reconcile title/size/focus against the caller's real config).
+  const windowConfig = isHeadlessWindowRequested() ? { ...config.window, hidden: true } : config.window;
   let window: NativeWindow;
   if (earlyWindowOk) {
     window = early!.window!;
-    reconcileWindowConfig(window, config.window, config.splash);
+    reconcileWindowConfig(window, windowConfig, config.splash);
   } else {
-    window = new NativeWindow(config.window);
+    window = new NativeWindow(windowConfig);
     partial.window = window;
   }
   mark("window");

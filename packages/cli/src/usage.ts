@@ -170,7 +170,7 @@ export const COMMANDS: CommandEntry[] = [
         { name: "app", alias: "g", type: "string", description: "run action: app name (apps/<name>)" },
         { name: "entry", type: "string", description: "run action: explicit native entry file" },
         { name: "headed", type: "boolean", description: "run action: show the app window" },
-        { name: "gpu", type: "string", enum: ["auto", "hardware", "swiftshader"], description: "run action: WebGPU backend (default: swiftshader)" },
+        { name: "gpu", type: "string", enum: ["auto", "hardware", "swiftshader"], description: "run action: WebGPU backend (default: auto)" },
         { name: "deterministic", type: "boolean", description: "run action: DOWNDRAFT_DETERMINISTIC=1 (fixed seed, paused render loop)" },
         { name: "port", alias: "p", type: "number", description: "run action: pin the MCP port (default: auto)" },
         { name: "timeout", type: "number", description: "Per-request timeout ms; readiness budget for run" },

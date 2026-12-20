@@ -134,6 +134,10 @@ export interface NativeWindowConfig {
   maxHeight?: number;
 }
 
+export function isHeadlessWindowRequested(): boolean {
+  return process.env.DOWNDRAFT_HEADLESS === "1" && process.env.DOWNDRAFT_HEADED !== "1";
+}
+
 type RAFCallback = (time: number) => void;
 
 // setImmediate is Node/Bun-only — Deno and browser-likes use setTimeout(0).

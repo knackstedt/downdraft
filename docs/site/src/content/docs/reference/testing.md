@@ -95,9 +95,9 @@ draft test --renderer=cpu --spec tests/e2e/my-app.spec.ts
 - `--app <name>` — App to test. Resolves `apps/<name>` or `examples/<name>` from the engine root, or the app dir from cwd. Resolves spec to `tests/e2e/<app>-smoke.spec.ts`.
 - `--spec <path>` — Override the spec file path.
 - `--port <n>` — MCP port (default: `0` = auto-assign a free port).
-- `--no-deterministic` — Disable fixed seed / render loop pause / window hiding.
+- `--no-deterministic` — Disable fixed seed / render loop pause. Window visibility is controlled by `--headed`.
 
-`draft test` sets the env vars in the consolidated table below (`DOWNDRAFT_DETERMINISTIC`, `DOWNDRAFT_GPU`, `DOWNDRAFT_HEADED`, `MCP_PORT`, `MCP_TIMEOUT_MS`).
+`draft test` sets the env vars in the consolidated table below (`DOWNDRAFT_DETERMINISTIC`, `DOWNDRAFT_GPU`, `DOWNDRAFT_HEADED`/`DOWNDRAFT_HEADLESS`, `MCP_PORT`, `MCP_TIMEOUT_MS`).
 
 **Headless / CI without a display:** The CLI auto-detects missing `DISPLAY` and wraps in `xvfb-run` if available. Install it with `sudo apt install xvfb`. winit still needs an X server even when the window is hidden — wgpu renders to the window surface via SwiftShader when `DOWNDRAFT_GPU=swiftshader`.
 
@@ -125,7 +125,8 @@ The CLI reads and sets a number of environment variables. This is the complete l
 | `MCP_TIMEOUT_MS` | `120000` | MCP proxy IPC round-trip timeout (ms) — must exceed the longest `wait_for_condition` call |
 | `DOWNDRAFT_GPU` | `swiftshader` \| `hardware` \| `auto` | Read by the GPU adapter policy (`platform-native/src/gpu/adapter-policy.ts`): `swiftshader` forces wgpu's fallback/software adapter (SwiftShader/lavapipe/llvmpipe), `hardware` insists on the real adapter (no software failover), `auto` tries hardware first and falls back when the driver is denied/fails (default for `draft dev`). Also forwarded to the app env as the harness's `gpu:` launch option |
 | `DOWNDRAFT_DETERMINISTIC` | `1` | Skip autosave, no devtools auto-open/error dialogs, paused render loop (on-demand via `set_test_state`/`capture_screenshot`). Reaches the app as `downdraft.deterministic` on the bridge; sim seed stays app-supplied (`simConfig.seed`) |
-| `DOWNDRAFT_HEADED` | `1` | Show the winit window in deterministic mode (without it `window.ts` suppresses `win.show()`) |
+| `DOWNDRAFT_HEADED` | `1` | Show the winit window for a headed test/debug run |
+| `DOWNDRAFT_HEADLESS` | `1` | Create the winit window unmapped for headless automation. Rendering and `capture_screenshot` still work; `DOWNDRAFT_HEADED=1` wins when both are present |
 | `DOWNDRAFT_TEST_BUILT` | `1` | Launch the built app instead of the dev server |
 
 **Read by the CLI:**

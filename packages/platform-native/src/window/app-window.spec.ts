@@ -8,7 +8,7 @@
 
 import { describe, expect, it } from "bun:test";
 import { AppWindow } from "./app-window";
-import { NativeWindow } from "./native-window";
+import { isHeadlessWindowRequested, NativeWindow } from "./native-window";
 import {
     DD_EVENT_CLOSE_REQUEST,
     DD_EVENT_OCCLUDED,
@@ -67,6 +67,27 @@ function routeNative(w: MockWindow, eventType: number, slots: Partial<Record<num
 }
 
 const tick = () => new Promise((r) => setTimeout(r, 0));
+
+describe("headless window env", () => {
+  it("requires DOWNDRAFT_HEADLESS and lets DOWNDRAFT_HEADED override it", () => {
+    const oldHeadless = process.env.DOWNDRAFT_HEADLESS;
+    const oldHeaded = process.env.DOWNDRAFT_HEADED;
+    try {
+      delete process.env.DOWNDRAFT_HEADLESS;
+      delete process.env.DOWNDRAFT_HEADED;
+      expect(isHeadlessWindowRequested()).toBe(false);
+      process.env.DOWNDRAFT_HEADLESS = "1";
+      expect(isHeadlessWindowRequested()).toBe(true);
+      process.env.DOWNDRAFT_HEADED = "1";
+      expect(isHeadlessWindowRequested()).toBe(false);
+    } finally {
+      if (oldHeadless === undefined) delete process.env.DOWNDRAFT_HEADLESS;
+      else process.env.DOWNDRAFT_HEADLESS = oldHeadless;
+      if (oldHeaded === undefined) delete process.env.DOWNDRAFT_HEADED;
+      else process.env.DOWNDRAFT_HEADED = oldHeaded;
+    }
+  });
+});
 
 describe("AppWindow", () => {
   it("wraps one AppWindow per NativeWindow handle", () => {

@@ -134,6 +134,8 @@ export async function runTest(args: string[]): Promise<void> {
   if (opts.headed) {
     // Show the window instead of running headless.
     env.DOWNDRAFT_HEADED = "1";
+  } else {
+    env.DOWNDRAFT_HEADLESS = "1";
   }
 
   // If no display is available, wrap in xvfb-run (common in CI).

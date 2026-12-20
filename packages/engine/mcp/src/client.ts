@@ -510,9 +510,10 @@ export interface LaunchAppOptions {
     port?: number;
     /** DOWNDRAFT_DETERMINISTIC=1 (fixed seed, paused render loop). */
     deterministic?: boolean;
-    /** DOWNDRAFT_GPU value. Default: parent env, else "swiftshader". */
+    /** DOWNDRAFT_GPU value. Default: parent env, else "auto" (hardware-first
+     *  with the adapter policy's software fallback). */
     gpu?: "auto" | "hardware" | "swiftshader";
-    /** DOWNDRAFT_HEADED=1 — show the window instead of headless. */
+    /** Show the window instead of headless. Defaults to headless automation. */
     headed?: boolean;
     /** Extra env vars, applied last. */
     env?: Record<string, string>;
@@ -655,9 +656,9 @@ export async function launchApp(opts: LaunchAppOptions = {}): Promise<LaunchedAp
         ...process.env,
         MCP_PORT: String(port),
         MCP_TIMEOUT_MS: String(DEFAULT_TIMEOUT_MS),
-        DOWNDRAFT_GPU: opts.gpu ?? process.env.DOWNDRAFT_GPU ?? "swiftshader",
+        DOWNDRAFT_GPU: opts.gpu ?? process.env.DOWNDRAFT_GPU ?? "auto",
         ...(opts.deterministic ? { DOWNDRAFT_DETERMINISTIC: "1" } : {}),
-        ...(opts.headed ? { DOWNDRAFT_HEADED: "1" } : {}),
+        ...(opts.headed ? { DOWNDRAFT_HEADED: "1" } : { DOWNDRAFT_HEADLESS: "1" }),
         ...opts.env,
     };
     const proc = spawn("bun", [entry], {

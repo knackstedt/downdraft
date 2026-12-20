@@ -19,7 +19,7 @@
 // ============================================================================
 
 import { acquireSingleInstanceLock } from "../bridge/singleton-lock";
-import { NativeWindow } from "../window/native-window";
+import { isHeadlessWindowRequested, NativeWindow } from "../window/native-window";
 import { SplashScreen } from "../window/splash-screen";
 // wgpu-device + adapter-boot stay DYNAMIC — they're the heavy end of the
 // shim graph, and the whole point of this module is that the window maps
@@ -74,6 +74,7 @@ export async function bootEarlyHost(cfg: {
       width: cfg.window.width ?? 1280,
       height: cfg.window.height ?? 720,
       focused: cfg.window.focused,
+      hidden: isHeadlessWindowRequested(),
       // Same appId that scopes userData — also the desktop identity baked
       // into the winit attrs (Wayland app_id / X11 WM_CLASS) so dev-run
       // apps don't all collapse into one taskbar group.

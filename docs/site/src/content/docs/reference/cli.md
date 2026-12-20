@@ -206,6 +206,7 @@ draft test --app=my-app --headed
 | `DOWNDRAFT_GPU` | `swiftshader` \| `hardware` | WebGPU adapter selection (`auto` = hardware-first with software failover) |
 | `DOWNDRAFT_DETERMINISTIC` | `1` | Fixed seed, paused render loop, no autosave |
 | `DOWNDRAFT_HEADED` | `1` | Show the window in deterministic mode |
+| `DOWNDRAFT_HEADLESS` | `1` | Create the window unmapped for headless automation (`DOWNDRAFT_HEADED=1` wins when both are present) |
 
 ### Read by the CLI
 
