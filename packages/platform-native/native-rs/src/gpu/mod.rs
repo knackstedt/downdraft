@@ -564,6 +564,52 @@ pub extern "C" fn wgpu_shim_set_icd_allowlist(ptr: *const u8, len: usize) {
     });
 }
 
+#[cfg(target_os = "linux")]
+static VULKAN_ICD_ENV_LOCK: Mutex<()> = Mutex::new(());
+
+/// Process-environment scope for the Vulkan ICD filter. The loader consults
+/// VK_DRIVER_FILES/VK_ICD_FILENAMES only while vkCreateInstance enumerates
+/// drivers, but the variables are process-global: leaving them installed
+/// leaks wgpu's hardware-specific narrowing into unrelated embedders in the
+/// same process (notably CEF/Chromium, which must remain free to select its
+/// bundled SwiftShader ICD). Serialize instance creation, snapshot the
+/// caller's environment, and restore it as soon as the instance exists.
+#[cfg(target_os = "linux")]
+struct ScopedVulkanIcdEnv {
+    _lock: std::sync::MutexGuard<'static, ()>,
+    driver_files: Option<std::ffi::OsString>,
+    icd_filenames: Option<std::ffi::OsString>,
+}
+
+#[cfg(target_os = "linux")]
+impl ScopedVulkanIcdEnv {
+    fn new(include_software: bool) -> Self {
+        let lock = VULKAN_ICD_ENV_LOCK.lock().unwrap();
+        let driver_files = std::env::var_os("VK_DRIVER_FILES");
+        let icd_filenames = std::env::var_os("VK_ICD_FILENAMES");
+        apply_vulkan_icd_filter(include_software);
+        Self {
+            _lock: lock,
+            driver_files,
+            icd_filenames,
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for ScopedVulkanIcdEnv {
+    fn drop(&mut self) {
+        match &self.driver_files {
+            Some(v) => std::env::set_var("VK_DRIVER_FILES", v),
+            None => std::env::remove_var("VK_DRIVER_FILES"),
+        }
+        match &self.icd_filenames {
+            Some(v) => std::env::set_var("VK_ICD_FILENAMES", v),
+            None => std::env::remove_var("VK_ICD_FILENAMES"),
+        }
+    }
+}
+
 /// Restrict the Vulkan loader's ICD set to drivers that can plausibly serve
 /// this machine. The loader enumerates every /usr/share/vulkan/icd.d entry at
 /// vkCreateInstance — on a typical distro that's 8-12 vendor drivers (radv,
@@ -591,14 +637,13 @@ pub extern "C" fn wgpu_shim_set_icd_allowlist(ptr: *const u8, len: usize) {
 fn apply_vulkan_icd_filter(include_software: bool) {
     use std::collections::BTreeSet;
 
-    // VK_DRIVER_FILES / VK_ICD_FILENAMES are set by this filter — a set env
-    // only blocks us when the USER set it (the software tier's second
-    // instance must be able to widen the list the primary instance wrote).
-    static ICD_ENV_OURS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    // A pre-existing loader configuration always wins. Because the scoped
+    // guard restores whatever this filter writes, any value visible here is
+    // the embedder's own configuration rather than a leak from an earlier
+    // downdraft instance.
     if std::env::var_os("VK_ADD_DRIVER_FILES").is_some()
-        || (!ICD_ENV_OURS.load(Ordering::Relaxed)
-            && (std::env::var_os("VK_DRIVER_FILES").is_some()
-                || std::env::var_os("VK_ICD_FILENAMES").is_some()))
+        || std::env::var_os("VK_DRIVER_FILES").is_some()
+        || std::env::var_os("VK_ICD_FILENAMES").is_some()
     {
         return;
     }
@@ -616,7 +661,6 @@ fn apply_vulkan_icd_filter(include_software: bool) {
         };
         std::env::set_var("VK_DRIVER_FILES", &list);
         std::env::set_var("VK_ICD_FILENAMES", &list); // pre-1.3.234 loaders
-        ICD_ENV_OURS.store(true, Ordering::Relaxed);
         return;
     }
 
@@ -720,7 +764,6 @@ fn apply_vulkan_icd_filter(include_software: bool) {
     let list = files.join(":");
     std::env::set_var("VK_DRIVER_FILES", &list);
     std::env::set_var("VK_ICD_FILENAMES", &list); // pre-1.3.234 loaders
-    ICD_ENV_OURS.store(true, Ordering::Relaxed);
 }
 
 /// backend_id flag bits for wgpu_shim_create_instance_ex (low byte is the
@@ -751,10 +794,11 @@ pub extern "C" fn wgpu_shim_create_instance_ex(backend_id: i32) -> Handle {
             // explicit _ex selector, so nothing needs GL on the primary path.
             desc.backends = Backends::PRIMARY;
         }
-        if desc.backends.contains(Backends::VULKAN) {
-            #[cfg(target_os = "linux")]
-            apply_vulkan_icd_filter(_include_software);
-        }
+        #[cfg(target_os = "linux")]
+        let _vulkan_icd_env = desc
+            .backends
+            .contains(Backends::VULKAN)
+            .then(|| ScopedVulkanIcdEnv::new(_include_software));
         // wgpu's GLES backend cannot present on Wayland without the
         // platform display handle (the EGL platform display comes from it).
         // GPU instances are created before the first window — the pump
