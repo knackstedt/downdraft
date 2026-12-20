@@ -37,7 +37,11 @@ export interface AcquireGpuOptions extends GpuPolicyInput {
   describeDevice?: (adapter: WgpuAdapter) => GPUDeviceDescriptor;
   /** Live window — the GL fallback tier rebinds its wgpu surface onto the
    *  winning instance (surfaces are instance-scoped). */
-  window?: { recreateGpuSurface?(instancePtr: ptr): void } | null;
+  window?: {
+    recreateGpuSurface?(instancePtr: ptr): void;
+    /** Primary-instance surface for surface-aware adapter selection. */
+    getSurface?: () => { getSurfacePtr?: () => ptr } | null | undefined;
+  } | null;
 }
 
 export interface AcquiredGpu {
@@ -66,8 +70,17 @@ export async function acquireAdapterAndDevice(
     `gpu policy: adapter=${policy.adapter} backend=${policy.backend} ` +
     `softwareFallback=${policy.softwareFallback} glFallback=${policy.glFallback} (${policy.source})`);
 
+  // The primary instance owns the window surface at this point. Passing it
+  // into the adapter request lets wgpu reject incompatible adapters and lets
+  // the native shim apply the Linux/Wayland output-GPU override where
+  // appropriate — power-preference sorting alone can pick the other
+  // hybrid-GPU adapter whose dmabufs the compositor cannot import.
+  // Secondary-instance paths below deliberately omit surfacePtr: the
+  // existing surface belongs to this primary instance, and those instances
+  // recreate it only after adoption.
+  const surfacePtr = opts.window?.getSurface?.()?.getSurfacePtr?.() ?? 0;
   const requestAdapter = (forceFallback: boolean) =>
-    gpu.requestAdapter({ powerPreference, forceFallbackAdapter: forceFallback });
+    gpu.requestAdapter({ powerPreference, forceFallbackAdapter: forceFallback, surfacePtr });
 
   let adapter: WgpuAdapter | null = null;
   let usedSoftware = false;

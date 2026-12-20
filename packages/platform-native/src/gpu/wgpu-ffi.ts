@@ -401,6 +401,34 @@ export interface WgpuExSymbols {
   wgpu_shim_set_icd_allowlist: (list: ptr, len: number) => void;
 }
 
+// ── Surface-aware adapter request symbols ──
+// Optional additions. These pass the window surface into wgpu's compatibility
+// filter and let the native side apply the Linux/Wayland output-GPU override
+// rules (hybrid graphics: the compositor may be unable to import dmabufs
+// from the adapter a power-preference sort would otherwise pick). Kept in a
+// separate optional group so a lib that predates
+// them loses only this refinement — the extended instance/fallback symbols
+// above remain available.
+const WGPU_SURFACE_ADAPTER_SPEC: Record<string, CFunction> = {
+  wgpu_shim_request_adapter_for_surface: { args: ["ptr", "ptr", "i32", "i32"], returns: "ptr" },
+  wgpu_shim_request_adapter_for_surface_async: { args: ["ptr", "ptr", "i32", "i32"], returns: "u64" },
+};
+
+export interface WgpuSurfaceAdapterSymbols {
+  wgpu_shim_request_adapter_for_surface: (
+    instance: ptr,
+    surface: ptr,
+    powerPreference: number,
+    forceFallback: number,
+  ) => ptr;
+  wgpu_shim_request_adapter_for_surface_async: (
+    instance: ptr,
+    surface: ptr,
+    powerPreference: number,
+    forceFallback: number,
+  ) => number | bigint;
+}
+
 // ── Vello scene-render symbols ──
 // wgpu_shim_vello_render imports a vello_encoding::Encoding produced by
 // libdowndraft_blitz_osr (dd_osr_frame_vello) and shades it into a texture
@@ -480,6 +508,7 @@ export interface WgpuAsyncSymbols {
 let _wgpu: WgpuShimSymbols | null = null;
 let _wgpuAsync: WgpuAsyncSymbols | null | undefined;
 let _wgpuEx: WgpuExSymbols | null | undefined;
+let _wgpuSurfaceAdapter: WgpuSurfaceAdapterSymbols | null | undefined;
 let _wgpuVello: WgpuVelloSymbols | null | undefined;
 
 function wgpuShimPath(): string {
@@ -529,6 +558,21 @@ export function loadWgpuEx(): WgpuExSymbols | null {
     _wgpuEx = null;
   }
   return _wgpuEx;
+}
+
+/**
+ * The optional surface-aware adapter-request symbols, or null when the
+ * resolved platform library predates them.
+ */
+export function loadWgpuSurfaceAdapter(): WgpuSurfaceAdapterSymbols | null {
+  if (_wgpuSurfaceAdapter !== undefined) return _wgpuSurfaceAdapter;
+  try {
+    const { symbols } = dlopen(wgpuShimPath(), WGPU_SURFACE_ADAPTER_SPEC);
+    _wgpuSurfaceAdapter = symbols as unknown as WgpuSurfaceAdapterSymbols;
+  } catch {
+    _wgpuSurfaceAdapter = null;
+  }
+  return _wgpuSurfaceAdapter;
 }
 
 /**

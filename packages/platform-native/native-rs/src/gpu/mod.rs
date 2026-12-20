@@ -343,6 +343,189 @@ fn backend_selector(id: i32) -> Option<Backends> {
     }
 }
 
+// ── Wayland output-GPU detection (Linux hybrid graphics) ──
+//
+// KWin and other Wayland compositors can fail to import dmabufs produced by
+// a GPU other than the one driving the session's outputs. wgpu's power
+// preference is only a device-class sort — it does not know which DRM card
+// owns the connected connectors — so on hybrid AMD/NVIDIA hosts a nominal
+// low-power (or badly ordered) pick can present once, poison the Wayland
+// connection with "importing the supplied dmabufs failed", and leave every
+// later surface capability query empty. sysfs tells us which PCI device
+// drives the connected outputs. The surface-aware adapter path below uses
+// that exact vendor/device pair for low-power/default requests, and for
+// high-performance requests when the output adapter is itself discrete;
+// dGPU rendering behind an iGPU compositor is valid PRIME offload and is
+// never downgraded by this override.
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DrmCardProbe {
+    vendor: u32,
+    device: u32,
+    connected_output: bool,
+}
+
+/// Pick the single unambiguous GPU model driving every connected output.
+/// Returns None when no output is connected, outputs span multiple cards, or
+/// another card of the same model exists (vendor+device can't disambiguate
+/// identical adapters in wgpu's AdapterInfo).
+#[cfg(target_os = "linux")]
+fn single_output_gpu_model(cards: &[DrmCardProbe]) -> Option<(u32, u32)> {
+    let outputs: Vec<DrmCardProbe> = cards
+        .iter()
+        .copied()
+        .filter(|c| c.connected_output)
+        .collect();
+    if outputs.len() != 1 {
+        return None;
+    }
+    let out = outputs[0];
+    let duplicate_model = cards
+        .iter()
+        .any(|c| !c.connected_output && c.vendor == out.vendor && c.device == out.device);
+    (!duplicate_model).then_some((out.vendor, out.device))
+}
+
+/// Whether the output-GPU override may win for this adapter. Low-power and
+/// unordered requests always follow the output (they would otherwise prefer
+/// the iGPU even on a dGPU-composited desktop). High-performance requests
+/// follow only another discrete GPU — never demote valid PRIME offload back
+/// onto an integrated output adapter.
+#[cfg(target_os = "linux")]
+fn follow_output_adapter(preference: PowerPreference, device_type: DeviceType) -> bool {
+    !matches!(preference, PowerPreference::HighPerformance)
+        || device_type == DeviceType::DiscreteGpu
+}
+
+#[cfg(target_os = "linux")]
+fn read_hex_id(path: &std::path::Path) -> Option<u32> {
+    let s = std::fs::read_to_string(path).ok()?;
+    u32::from_str_radix(s.trim().trim_start_matches("0x"), 16).ok()
+}
+
+/// Probe /sys/class/drm for PCI cards and whether at least one of their
+/// connectors is connected. Writeback connectors never report connected, so
+/// they naturally don't count as displays.
+#[cfg(target_os = "linux")]
+fn probe_drm_cards() -> Vec<DrmCardProbe> {
+    let mut out = Vec::new();
+    let Ok(entries) = std::fs::read_dir("/sys/class/drm") else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if !name.starts_with("card") || !name[4..].chars().all(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        let card = entry.path();
+        let device_dir = card.join("device");
+        let (Some(vendor), Some(device)) = (
+            read_hex_id(&device_dir.join("vendor")),
+            read_hex_id(&device_dir.join("device")),
+        ) else {
+            continue;
+        };
+        let connected_output = std::fs::read_dir(&card).is_ok_and(|connectors| {
+            connectors.flatten().any(|connector| {
+                std::fs::read_to_string(connector.path().join("status"))
+                    .is_ok_and(|status| status.trim() == "connected")
+            })
+        });
+        out.push(DrmCardProbe {
+            vendor,
+            device,
+            connected_output,
+        });
+    }
+    out
+}
+
+/// The compositor GPU model for a native Wayland session, when sysfs makes it
+/// unambiguous. An explicit X11 winit backend opt-out disables the override —
+/// the cross-GPU dmabuf import failure is specific to direct Wayland
+/// presentation.
+#[cfg(target_os = "linux")]
+fn wayland_output_gpu_model() -> Option<(u32, u32)> {
+    if std::env::var_os("WAYLAND_DISPLAY").is_none() {
+        return None;
+    }
+    if std::env::var("WINIT_UNIX_BACKEND").is_ok_and(|v| v.eq_ignore_ascii_case("x11")) {
+        return None;
+    }
+    single_output_gpu_model(&probe_drm_cards())
+}
+
+/// ICD base names for a PCI vendor id — the same names the sysfs filter
+/// below uses. Unknown vendors return None (never make a narrowing decision
+/// for hardware the filter doesn't understand).
+#[cfg(target_os = "linux")]
+fn icds_for_pci_vendor(vendor: u32) -> Option<&'static [&'static str]> {
+    Some(match vendor {
+        0x10de => &["nvidia_icd"],
+        0x1002 => &["radeon_icd"],
+        0x8086 => &["intel_icd", "intel_hasvk_icd"],
+        _ => return None,
+    })
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod output_gpu_tests {
+    use super::{follow_output_adapter, single_output_gpu_model, DrmCardProbe};
+    use wgpu::{DeviceType, PowerPreference};
+
+    fn card(vendor: u32, device: u32, connected_output: bool) -> DrmCardProbe {
+        DrmCardProbe {
+            vendor,
+            device,
+            connected_output,
+        }
+    }
+
+    #[test]
+    fn single_connected_output_card_wins() {
+        let cards = [card(0x1002, 0x13c0, false), card(0x10de, 0x2204, true)];
+        assert_eq!(single_output_gpu_model(&cards), Some((0x10de, 0x2204)));
+    }
+
+    #[test]
+    fn outputs_spanning_cards_are_ambiguous() {
+        let cards = [card(0x1002, 0x13c0, true), card(0x10de, 0x2204, true)];
+        assert_eq!(single_output_gpu_model(&cards), None);
+    }
+
+    #[test]
+    fn duplicate_output_model_is_ambiguous() {
+        let cards = [
+            card(0x10de, 0x2204, false),
+            card(0x10de, 0x2204, true),
+            card(0x1002, 0x13c0, false),
+        ];
+        assert_eq!(single_output_gpu_model(&cards), None);
+    }
+
+    #[test]
+    fn high_performance_never_downgrades_to_an_integrated_output_gpu() {
+        assert!(!follow_output_adapter(
+            PowerPreference::HighPerformance,
+            DeviceType::IntegratedGpu
+        ));
+        assert!(follow_output_adapter(
+            PowerPreference::HighPerformance,
+            DeviceType::DiscreteGpu
+        ));
+        assert!(follow_output_adapter(
+            PowerPreference::LowPower,
+            DeviceType::IntegratedGpu
+        ));
+        assert!(follow_output_adapter(
+            PowerPreference::None,
+            DeviceType::IntegratedGpu
+        ));
+    }
+}
+
 /// Host-pinned ICD allowlist — the JS side sets this before instance
 /// creation when a persisted adapter identity lets it skip enumerating ICDs
 /// for vendors that lost last boot (each probe dlopens the driver; mesa ICDs
@@ -485,16 +668,31 @@ fn apply_vulkan_icd_filter(include_software: bool) {
     }
     // Host-pinned narrowing: keep only the allowlisted ICDs, but never let
     // the pin empty the set — the pinned hardware may be gone, and full
-    // enumeration is the correct fallback, not "no adapters at all".
+    // enumeration is the correct fallback, not "no adapters at all". On
+    // Wayland the pin must also never hide the GPU driving the session's
+    // outputs: gpu-state.json records whichever adapter last reached
+    // requestDevice, and a pre-upgrade boot may have recorded the wrong
+    // hybrid-GPU half. Trusting that pin again would deterministically wedge
+    // every later boot behind the compositor's dmabuf import failure.
+    let output_icds =
+        wayland_output_gpu_model().and_then(|(vendor, _)| icds_for_pci_vendor(vendor));
     if let Ok(g) = ICD_ALLOWLIST.lock() {
         if let Some(allow) = g.as_ref() {
-            let kept: BTreeSet<&'static str> = want
-                .iter()
-                .filter(|icd| allow.iter().any(|a| a == *icd))
-                .copied()
-                .collect();
-            if !kept.is_empty() {
-                want = kept;
+            let hides_output_gpu = output_icds
+                .is_some_and(|icds| !icds.iter().any(|icd| allow.iter().any(|a| a == icd)));
+            if hides_output_gpu {
+                eprintln!(
+                    "[wgpu_shim] ignoring sticky ICD allowlist {allow:?} — it hides the Wayland output GPU"
+                );
+            } else {
+                let kept: BTreeSet<&'static str> = want
+                    .iter()
+                    .filter(|icd| allow.iter().any(|a| a == *icd))
+                    .copied()
+                    .collect();
+                if !kept.is_empty() {
+                    want = kept;
+                }
             }
         }
     }
@@ -618,6 +816,91 @@ fn do_request_adapter(instance: &Instance, power_preference: i32, force_fallback
     }
 }
 
+/// Surface-aware adapter request used by host boots. Besides passing the
+/// surface into wgpu's compatibility filter (the raw request path cannot
+/// prove presentability), Linux/Wayland hybrid graphics gets an exact
+/// output-GPU override: when sysfs says one unambiguous PCI model drives
+/// every connected output, pick that adapter out of the enumeration before
+/// the power-preference sort can choose a GPU whose dmabufs the compositor
+/// cannot import. High-performance requests follow the output adapter only
+/// when it is itself discrete, so valid dGPU offload behind an iGPU-driven
+/// panel is never downgraded. If the output adapter is absent (an explicit
+/// ICD pin, driver loss, or incompatible surface) the normal wgpu request
+/// ordering remains the fallback.
+fn do_request_adapter_for_surface(
+    instance: &Instance,
+    surface_handle: Handle,
+    power_preference: i32,
+    force_fallback: bool,
+) -> Handle {
+    let force = force_fallback || force_fallback_adapter();
+    let preference = enums::power_preference(power_preference as u32);
+    if surface_handle.is_null() {
+        return do_request_adapter(instance, power_preference, force);
+    }
+
+    // Hold the live-set lock across the request. wgpu::Surface is not Clone
+    // (unlike most wgpu handles), while release_surface removes the handle
+    // under this same lock before dropping its Box. That closes the
+    // async-request/window-teardown race without changing the surface's
+    // ownership model.
+    let live = G_LIVE_SURFACES.lock().unwrap();
+    if !live.contains(&(surface_handle as usize)) {
+        drop(live);
+        return do_request_adapter(instance, power_preference, force);
+    }
+    let surface = unsafe { obj::<Surface>(surface_handle) };
+
+    // High-performance requests may follow the output only to another
+    // discrete GPU. On a hybrid laptop whose panel/compositor is on the
+    // iGPU, rendering on the dGPU is valid PRIME offload and must not be
+    // overridden back onto the output GPU. Low-power/default ordering needs
+    // no such device-class guard: wgpu actively prefers the iGPU even when
+    // the desktop's outputs (and usually its compositor) belong to the dGPU
+    // — the direction whose dmabufs NVIDIA-composited KWin sessions reject.
+    #[cfg(target_os = "linux")]
+    if !force {
+        if let Some((vendor, device)) = wayland_output_gpu_model() {
+            if let Some(adapters) = block_on_gpu(instance.enumerate_adapters(Backends::all())) {
+                let chosen = adapters.into_iter().find(|adapter| {
+                    let info = adapter.get_info();
+                    info.vendor == vendor
+                        && info.device == device
+                        && !surface.get_capabilities(adapter).formats.is_empty()
+                });
+                if let Some(adapter) = chosen {
+                    let info = adapter.get_info();
+                    if follow_output_adapter(preference, info.device_type) {
+                        eprintln!(
+                            "[wgpu_shim] Wayland output adapter: {} ({vendor:#x}:{device:#x})",
+                            info.name
+                        );
+                        return boxed(adapter);
+                    }
+                }
+            }
+        }
+    }
+
+    let options = RequestAdapterOptions {
+        power_preference: preference,
+        force_fallback_adapter: force,
+        compatible_surface: Some(surface),
+        apply_limit_buckets: false,
+    };
+    match block_on_gpu(instance.request_adapter(&options)) {
+        Some(Ok(adapter)) => boxed(adapter),
+        Some(Err(e)) => {
+            eprintln!("[wgpu_shim] surface-compatible adapter request failed: {e}");
+            ptr::null_mut()
+        }
+        None => {
+            eprintln!("[wgpu_shim] surface-compatible adapter request timed out");
+            ptr::null_mut()
+        }
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn wgpu_shim_request_adapter(instance: Handle, power_preference: i32) -> Handle {
     wgpu_shim_request_adapter_ex(instance, power_preference, 0)
@@ -632,6 +915,25 @@ pub extern "C" fn wgpu_shim_request_adapter_ex(
     ffi!(ptr::null_mut(), unsafe {
         do_request_adapter(
             obj::<Instance>(instance),
+            power_preference,
+            force_fallback != 0,
+        )
+    })
+}
+
+/// Surface-compatible variant of wgpu_shim_request_adapter_ex. Optional FFI
+/// addition — older JS runtimes simply keep using the surface-less export.
+#[no_mangle]
+pub extern "C" fn wgpu_shim_request_adapter_for_surface(
+    instance: Handle,
+    surface: Handle,
+    power_preference: i32,
+    force_fallback: i32,
+) -> Handle {
+    ffi!(ptr::null_mut(), unsafe {
+        do_request_adapter_for_surface(
+            obj::<Instance>(instance),
+            surface,
             power_preference,
             force_fallback != 0,
         )
@@ -833,6 +1135,32 @@ pub extern "C" fn wgpu_shim_request_adapter_async_ex(
         let instance = obj::<Instance>(instance).clone();
         let force_fallback = force_fallback != 0;
         spawn_op(move || do_request_adapter(&instance, power_preference, force_fallback))
+    })
+}
+
+/// Async surface-compatible adapter request. The surface handle travels as
+/// usize because raw pointers are !Send; do_request_adapter_for_surface
+/// revalidates it under G_LIVE_SURFACES before dereferencing and holds that
+/// lock for the request so release_surface cannot free it mid-use.
+#[no_mangle]
+pub extern "C" fn wgpu_shim_request_adapter_for_surface_async(
+    instance: Handle,
+    surface: Handle,
+    power_preference: i32,
+    force_fallback: i32,
+) -> u64 {
+    ffi!(0, unsafe {
+        let instance = obj::<Instance>(instance).clone();
+        let surface = surface as usize;
+        let force_fallback = force_fallback != 0;
+        spawn_op(move || {
+            do_request_adapter_for_surface(
+                &instance,
+                surface as Handle,
+                power_preference,
+                force_fallback,
+            )
+        })
     })
 }
 

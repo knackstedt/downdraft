@@ -35,7 +35,7 @@ import {
 import { flushPipelineCache, initPipelineCache } from "./pipeline-cache";
 import { trackForRelease, untrack } from "./registry";
 import { WgpuCommandEncoder } from "./wgpu-encoder";
-import { loadWgpuAsync, loadWgpuEx, wgpu } from "./wgpu-ffi";
+import { loadWgpuAsync, loadWgpuEx, loadWgpuSurfaceAdapter, wgpu } from "./wgpu-ffi";
 import {
     WgpuBindGroup,
     WgpuBindGroupLayout,
@@ -198,7 +198,7 @@ export class WgpuGPU {
   }
 
   async requestAdapter(
-    options?: GPURequestAdapterOptions & { forceFallbackAdapter?: boolean },
+    options?: GPURequestAdapterOptions & { forceFallbackAdapter?: boolean; surfacePtr?: ptr },
   ): Promise<WgpuAdapter | null> {
     const powerPref = options?.powerPreference === "low-power" ? 1 : 2;
     // Per-request software-adapter flag — the software-fallback retry in
@@ -206,18 +206,41 @@ export class WgpuGPU {
     // them; on older libs the flag is silently dropped (the spawn-time
     // DOWNDRAFT_GPU env still forces fallback inside the shim).
     const forceFallback = options?.forceFallbackAdapter ? 1 : 0;
+    // A live window surface turns on the native surface-aware request: wgpu
+    // filters incompatible adapters, and the Rust shim applies the
+    // Linux/Wayland output-GPU override rules.
+    // Only pass surfaces owned by THIS instance (adapter-boot passes 0 for
+    // secondary-backend instances while the window surface is still bound to
+    // the primary instance).
+    const surfacePtr = options?.surfacePtr ?? 0;
     let adapterPtr: ptr = 0;
     const ex = loadWgpuEx();
+    const surfaceAware = surfacePtr ? loadWgpuSurfaceAdapter() : null;
     const asyncShim = loadWgpuAsync();
-    if (ex && asyncShim) {
+    if (surfaceAware && asyncShim) {
       // Async path: the GPU wait runs on a detached Rust thread — this
       // promise genuinely yields so module load and the event pump keep
       // running instead of blocking inside a synchronous FFI spin.
+      const token = surfaceAware.wgpu_shim_request_adapter_for_surface_async(
+        this.instancePtr,
+        surfacePtr,
+        powerPref,
+        forceFallback,
+      );
+      adapterPtr = (await awaitGpuOp(token, this.instancePtr)) ?? 0;
+    } else if (ex && asyncShim) {
       const token = ex.wgpu_shim_request_adapter_async_ex(this.instancePtr, powerPref, forceFallback);
       adapterPtr = (await awaitGpuOp(token, this.instancePtr)) ?? 0;
     } else if (asyncShim) {
       const token = asyncShim.wgpu_shim_request_adapter_async(this.instancePtr, powerPref);
       adapterPtr = (await awaitGpuOp(token, this.instancePtr)) ?? 0;
+    } else if (surfaceAware) {
+      adapterPtr = surfaceAware.wgpu_shim_request_adapter_for_surface(
+        this.instancePtr,
+        surfacePtr,
+        powerPref,
+        forceFallback,
+      );
     } else if (ex) {
       adapterPtr = ex.wgpu_shim_request_adapter_ex(this.instancePtr, powerPref, forceFallback);
     } else {
