@@ -77,16 +77,22 @@ function findBackendRuntimeDir(backend: WebUiBackend, libPath: string): string |
   const envVar = backend === "cef" ? "DD_WEBUI_CEF_DIR" : "DD_WEBUI_WPE_PREFIX";
   const env = process.env[envVar];
   if (env && existsSync(env)) return env;
+  const cefRuntimeFile = process.platform === "win32" ? "libcef.dll" : "libcef.so";
+  const complete = (dir: string) => existsSync(dir)
+    && (backend !== "cef" || existsSync(join(dir, cefRuntimeFile)));
+  // The optional npm package, build-native dist dir, and packaged app all
+  // keep the runtime flat beside the resolved cdylib.
+  const libDir = dirname(libPath);
+  if (complete(libDir)) return libDir;
   const dirName = backend === "cef" ? `cef-${platKey()}` : `wpe-${platKey()}`;
   const candidates = [
-    // Packaged layout: <exe>/native/cef (desktop packager stages the tree).
+    // Alternate nested layouts used by local experiments.
     join(dirname(process.execPath), "native", backend),
     // Dev layout: packages/engine/libraries/webui/vendor/<backend>-<plat>/
     join(findPackageRoot(_dirname), "libraries", "webui", "vendor", dirName),
-    // Sibling of the resolved cdylib (dist/<plat>-<arch>/<backend>/).
-    join(dirname(libPath), backend),
+    join(libDir, backend),
   ];
-  return candidates.find((c) => existsSync(c));
+  return candidates.find(complete);
 }
 
 /** Chromium stderr verbosity — the ABI levels are 0=verbose 1=info
@@ -169,7 +175,10 @@ function buildHost(backend: WebUiBackend, initOpts: WebUiGlobalInitOpts = {}): W
     if (backend === "cef") {
       init.cefDir = init.cefDir ?? runtimeDir;
       // The helper binary stages next to the cdylib (build-native `bins`).
-      init.helperPath = init.helperPath ?? join(dirname(entry.path), "downdraft_cef_helper");
+      init.helperPath = init.helperPath ?? join(
+        dirname(entry.path),
+        process.platform === "win32" ? "downdraft_cef_helper.exe" : "downdraft_cef_helper",
+      );
       // Per-app CEF profile — the native fallback is a single shared
       // tmp/downdraft-webui-cef dir whose SingletonLock makes the second
       // app's global_init fail ("Opening in existing browser session").

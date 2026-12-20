@@ -15,13 +15,27 @@ use std::env;
 use std::fs;
 use std::path::PathBuf;
 
+fn cef_dir_name(target: &str) -> Option<&'static str> {
+    match target {
+        "x86_64-unknown-linux-gnu" => Some("cef_linux_x86_64"),
+        "aarch64-unknown-linux-gnu" => Some("cef_linux_aarch64"),
+        "x86_64-pc-windows-msvc" => Some("cef_windows_x86_64"),
+        "aarch64-pc-windows-msvc" => Some("cef_windows_aarch64"),
+        "x86_64-apple-darwin" => Some("cef_macos_x86_64"),
+        "aarch64-apple-darwin" => Some("cef_macos_aarch64"),
+        _ => None,
+    }
+}
+
 fn main() {
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let vendor = manifest.join("../vendor/cef");
+    let target = env::var("TARGET").unwrap_or_default();
     println!("cargo:rerun-if-changed={}", vendor.display());
 
-    // Pick the single versioned dist dir — fetch-cef.mjs only stages the
-    // pinned version; if several exist take the lexically greatest.
+    // Pick the versioned dist dir for this target — fetch-cef.mjs can keep
+    // several host platforms beneath the same versioned vendor root.
+    let wanted = cef_dir_name(&target);
     let cef_dir = fs::read_dir(&vendor)
         .ok()
         .into_iter()
@@ -36,6 +50,11 @@ fn main() {
         })
         .map(|e| e.path())
         .filter(|p| p.join("archive.json").exists())
+        .filter(|p| {
+            wanted
+                .map(|w| p.file_name().and_then(|n| n.to_str()) == Some(w))
+                .unwrap_or(true)
+        })
         .max();
 
     match cef_dir {
@@ -57,10 +76,15 @@ fn main() {
     // $ORIGIN rpath: the cdylib links libcef.so dynamically; the runtime
     // tree is staged beside it in dist/<plat>-<arch>/ and in packaged
     // output. Without this the loader only searches system paths.
-    if env::var("TARGET")
-        .map(|t| t.contains("linux"))
-        .unwrap_or(false)
-    {
+    if target.contains("linux") {
         println!("cargo:rustc-link-arg=-Wl,-rpath,$ORIGIN");
+    }
+
+    // Windows has no rpath/$ORIGIN. Delay-load libcef.dll so the cdylib can
+    // first preload it by absolute path with LOAD_WITH_ALTERED_SEARCH_PATH;
+    // otherwise loading downdraft_webui_cef.dll from a bun/node executable
+    // outside the runtime directory would fail before any Rust code runs.
+    if target.contains("windows") {
+        println!("cargo:rustc-link-arg-cdylib=/DELAYLOAD:libcef.dll");
     }
 }

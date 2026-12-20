@@ -49,20 +49,22 @@ bun add @downdraft/webui-cef
 ```
 
 That package carries no Chromium payload itself. Its optional dependencies
-select `@downdraft/native-webui-cef-linux-x64` or
-`@downdraft/native-webui-cef-linux-arm64`; unsupported platforms skip the
-implementation package. The runtime package contains
-`libdowndraft_webui_cef.so`, `downdraft_cef_helper`, `libcef.so`, and the
-Chromium resource tree beside one another (the cdylib uses `$ORIGIN` so no
-`LD_LIBRARY_PATH` setup is required). If the package is absent, webui
-continues to degrade gracefully and `createWebUi` reports the tier as
-unavailable.
+select `@downdraft/native-webui-cef-linux-x64`,
+`@downdraft/native-webui-cef-linux-arm64`, or
+`@downdraft/native-webui-cef-win32-x64`; unsupported platforms skip the
+implementation package. The runtime package contains the backend cdylib
+(`libdowndraft_webui_cef.so`/`downdraft_webui_cef.dll`), the subprocess
+helper, `libcef`, and the Chromium resource tree beside one another. Linux
+uses the cdylib's `$ORIGIN` rpath; Windows delay-loads `libcef.dll` and
+preloads it by absolute path with the altered DLL search path. If the
+package is absent, webui continues to degrade gracefully and `createWebUi`
+reports the tier as unavailable.
 
-`draft release` detects the installed Linux implementation package and copies
-the complete runtime into the packaged app's sibling `native/` directory, so
-CEF-backed packaged apps are self-contained (helper, Chromium resources, and
-SwiftShader/Vulkan loader files included). Windows/macOS currently have no
-implementation package and therefore no CEF-backed webui tier.
+`draft release` detects the installed Linux/Windows implementation package
+and copies the complete runtime into the packaged app's sibling `native/`
+directory, so CEF-backed packaged apps are self-contained (helper, Chromium
+resources, and SwiftShader/Vulkan loader files included). macOS currently
+has no implementation package and therefore no CEF-backed webui tier.
 
 ## ABI (`dd_webui_*`)
 

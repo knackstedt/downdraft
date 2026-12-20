@@ -31,7 +31,6 @@
 //! observed in dev (node) runs and recovers on retry.
 
 #![allow(non_snake_case)]
-
 #[path = "bridge.rs"]
 pub mod bridge;
 
@@ -43,19 +42,19 @@ use cef::{
     wrap_context_menu_handler, wrap_dialog_handler, wrap_display_handler, wrap_jsdialog_handler,
     wrap_life_span_handler, wrap_load_handler, wrap_permission_handler, wrap_render_handler,
     wrap_request_handler, App, Browser, BrowserSettings, CefString, CefStringList,
-    CefStringUserfree, Client, CommandLine, ContextMenuHandler, ContextMenuParams, CursorInfo,
-    CursorType, DialogHandler, DisplayHandler, FileDialogCallback, FileDialogMode, Frame, ImplApp,
-    ImplBrowser, ImplBrowserHost, ImplClient, ImplCommandLine, ImplContextMenuHandler,
-    ImplDialogHandler, ImplDictionaryValue, ImplDisplayHandler, ImplFileDialogCallback, ImplFrame,
-    ImplJsdialogHandler, ImplLifeSpanHandler, ImplListValue, ImplLoadHandler,
-    ImplMediaAccessCallback, ImplMenuModel, ImplPermissionHandler, ImplPermissionPromptCallback,
-    ImplProcessMessage, ImplRenderHandler, ImplRequestHandler, JsdialogCallback, JsdialogHandler,
-    JsdialogType, KeyEvent, KeyEventType, LifeSpanHandler, LoadHandler, LogSeverity,
-    MediaAccessCallback, MenuModel, MouseButtonType, MouseEvent, PaintElementType,
-    PermissionHandler, PermissionPromptCallback, PermissionRequestResult, PointerType, ProcessId,
-    ProcessMessage, Rect as CefRect, RenderHandler, RequestHandler, ScreenInfo, Settings,
-    TerminationStatus, TouchEvent, TouchEventType, WindowInfo, WrapApp, WrapClient,
-    WrapContextMenuHandler, WrapDialogHandler, WrapDisplayHandler, WrapJsdialogHandler,
+    CefStringUserfree, Client, CommandLine, ContextMenuHandler, ContextMenuParams, CursorHandle,
+    CursorInfo, CursorType, DialogHandler, DisplayHandler, FileDialogCallback, FileDialogMode,
+    Frame, ImplApp, ImplBrowser, ImplBrowserHost, ImplClient, ImplCommandLine,
+    ImplContextMenuHandler, ImplDialogHandler, ImplDictionaryValue, ImplDisplayHandler,
+    ImplFileDialogCallback, ImplFrame, ImplJsdialogHandler, ImplLifeSpanHandler, ImplListValue,
+    ImplLoadHandler, ImplMediaAccessCallback, ImplMenuModel, ImplPermissionHandler,
+    ImplPermissionPromptCallback, ImplProcessMessage, ImplRenderHandler, ImplRequestHandler,
+    JsdialogCallback, JsdialogHandler, JsdialogType, KeyEvent, KeyEventType, LifeSpanHandler,
+    LoadHandler, LogSeverity, MediaAccessCallback, MenuModel, MouseButtonType, MouseEvent,
+    PaintElementType, PermissionHandler, PermissionPromptCallback, PermissionRequestResult,
+    PointerType, ProcessId, ProcessMessage, Rect as CefRect, RenderHandler, RequestHandler,
+    ScreenInfo, Settings, TerminationStatus, TouchEvent, TouchEventType, WindowInfo, WrapApp,
+    WrapClient, WrapContextMenuHandler, WrapDialogHandler, WrapDisplayHandler, WrapJsdialogHandler,
     WrapLifeSpanHandler, WrapLoadHandler, WrapPermissionHandler, WrapRenderHandler,
     WrapRequestHandler,
 };
@@ -245,7 +244,17 @@ fn opt_bool(json: &str, key: &str) -> Option<bool> {
 
 static INITIALIZED: AtomicBool = AtomicBool::new(false);
 
-/// Where libcef.so + resources live at runtime. Resolution order:
+#[cfg(target_os = "windows")]
+const CEF_RUNTIME_FILE: &str = "libcef.dll";
+#[cfg(not(target_os = "windows"))]
+const CEF_RUNTIME_FILE: &str = "libcef.so";
+
+#[cfg(target_os = "windows")]
+const HELPER_FILE: &str = "downdraft_cef_helper.exe";
+#[cfg(not(target_os = "windows"))]
+const HELPER_FILE: &str = "downdraft_cef_helper";
+
+/// Where libcef + resources live at runtime. Resolution order:
 /// opts.cefDir → DD_CEF_RUNTIME_DIR → a complete runtime beside this cdylib
 /// (packaged/staged layout) → the build-time vendored prefix. The sibling
 /// wins over the compiled-in developer path so a packaged artifact cannot
@@ -261,10 +270,10 @@ fn resolve_cef_dir(opts: &str) -> PathBuf {
             return PathBuf::from(d);
         }
     }
-    // Sibling of the loaded cdylib — find our own path via /proc/self/maps.
+    // Sibling of the loaded cdylib — platform-native module lookup below.
     let sibling = self_dir();
     if let Some(dir) = sibling.as_ref() {
-        if dir.join("libcef.so").exists() {
+        if dir.join(CEF_RUNTIME_FILE).exists() {
             return dir.clone();
         }
     }
@@ -275,8 +284,9 @@ fn resolve_cef_dir(opts: &str) -> PathBuf {
     sibling.unwrap_or_else(|| PathBuf::from("."))
 }
 
-/// Directory containing this .so — the layout build-native.mjs and the
+/// Directory containing this cdylib — the layout build-native.mjs and the
 /// desktop packager produce (runtime files staged next to the lib).
+#[cfg(target_os = "linux")]
 fn self_dir() -> Option<PathBuf> {
     let maps = std::fs::read_to_string("/proc/self/maps").ok()?;
     maps.lines()
@@ -285,6 +295,75 @@ fn self_dir() -> Option<PathBuf> {
         .and_then(|p| PathBuf::from(p).parent().map(|d| d.to_path_buf()))
 }
 
+#[cfg(target_os = "windows")]
+fn self_dir() -> Option<PathBuf> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::System::LibraryLoader::{
+        GetModuleFileNameW, GetModuleHandleExW, GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+        GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+    };
+
+    unsafe {
+        let mut module = ptr::null_mut();
+        if GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            self_dir as *const () as usize as _,
+            &mut module,
+        ) == 0
+        {
+            return None;
+        }
+        // Long UNC paths can exceed MAX_PATH; 32767 is the wide-API limit.
+        let mut buf = vec![0u16; 32768];
+        let len = GetModuleFileNameW(module, buf.as_mut_ptr(), buf.len() as u32) as usize;
+        if len == 0 || len >= buf.len() {
+            return None;
+        }
+        PathBuf::from(OsString::from_wide(&buf[..len]))
+            .parent()
+            .map(|d| d.to_path_buf())
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+fn self_dir() -> Option<PathBuf> {
+    None
+}
+
+/// Windows has no $ORIGIN equivalent. The cdylib links libcef.dll as a
+/// delay-load import (see build.rs); preloading it by absolute path with the
+/// altered search path makes both libcef and its sibling dependencies
+/// (chrome_elf.dll, ANGLE/D3D DLLs) resolve from the staged runtime dir even
+/// when the host executable is bun.exe/node.exe somewhere else.
+#[cfg(target_os = "windows")]
+fn preload_cef_runtime(cef_dir: &std::path::Path) {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::System::LibraryLoader::{
+        LoadLibraryExW, LOAD_WITH_ALTERED_SEARCH_PATH,
+    };
+
+    let path = cef_dir.join(CEF_RUNTIME_FILE);
+    if !path.exists() {
+        return;
+    }
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe {
+        LoadLibraryExW(
+            wide.as_ptr(),
+            ptr::null_mut(),
+            LOAD_WITH_ALTERED_SEARCH_PATH,
+        );
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn preload_cef_runtime(_cef_dir: &std::path::Path) {}
+
 fn helper_path(opts: &str, cef_dir: &std::path::Path) -> PathBuf {
     if let Some(p) = opt_str(opts, "helperPath") {
         if !p.is_empty() {
@@ -292,11 +371,11 @@ fn helper_path(opts: &str, cef_dir: &std::path::Path) -> PathBuf {
         }
     }
     let sibling = self_dir().unwrap_or_else(|| cef_dir.to_path_buf());
-    let p = sibling.join("downdraft_cef_helper");
+    let p = sibling.join(HELPER_FILE);
     if p.exists() {
         return p;
     }
-    cef_dir.join("downdraft_cef_helper")
+    cef_dir.join(HELPER_FILE)
 }
 
 // ---------------------------------------------------------------------------
@@ -519,7 +598,7 @@ wrap_display_handler! {
         fn on_cursor_change(
             &self,
             _browser: Option<&mut Browser>,
-            _cursor: ::std::os::raw::c_ulong,
+            _cursor: CursorHandle,
             type_: CursorType,
             _custom_cursor_info: Option<&CursorInfo>,
         ) -> ::std::os::raw::c_int {
@@ -1097,6 +1176,8 @@ fn dd_webui_global_init_impl(opts_json: *const c_char) -> c_int {
             return 0; // already up
         }
         let opts = unsafe { cstr(opts_json) }.unwrap_or("{}").to_string();
+        let cef_dir = resolve_cef_dir(&opts);
+        preload_cef_runtime(&cef_dir);
 
         let _ = api_hash(sys::CEF_API_VERSION_LAST, 0);
         let args = Args::new();
@@ -1113,7 +1194,6 @@ fn dd_webui_global_init_impl(opts_json: *const c_char) -> c_int {
             return -2;
         }
 
-        let cef_dir = resolve_cef_dir(&opts);
         let helper = helper_path(&opts, &cef_dir);
         let cache = opt_str(&opts, "cachePath")
             .map(PathBuf::from)
@@ -1626,16 +1706,16 @@ fn cef_mods(mods: c_int) -> u32 {
     // our mask: 1=shift 2=ctrl 4=alt 8=meta → CEF event flags
     let mut m = 0u32;
     if mods & 1 != 0 {
-        m |= sys::cef_event_flags_t::EVENTFLAG_SHIFT_DOWN.0;
+        m |= sys::cef_event_flags_t::EVENTFLAG_SHIFT_DOWN.0 as u32;
     }
     if mods & 2 != 0 {
-        m |= sys::cef_event_flags_t::EVENTFLAG_CONTROL_DOWN.0;
+        m |= sys::cef_event_flags_t::EVENTFLAG_CONTROL_DOWN.0 as u32;
     }
     if mods & 4 != 0 {
-        m |= sys::cef_event_flags_t::EVENTFLAG_ALT_DOWN.0;
+        m |= sys::cef_event_flags_t::EVENTFLAG_ALT_DOWN.0 as u32;
     }
     if mods & 8 != 0 {
-        m |= sys::cef_event_flags_t::EVENTFLAG_COMMAND_DOWN.0;
+        m |= sys::cef_event_flags_t::EVENTFLAG_COMMAND_DOWN.0 as u32;
     }
     m
 }
@@ -1660,9 +1740,9 @@ pub extern "C" fn dd_webui_input_pointer(h: *mut c_void, t: c_int, x: f32, y: f3
 
 fn pointer_button_flag(btn: c_int) -> u32 {
     match btn {
-        1 => sys::cef_event_flags_t::EVENTFLAG_LEFT_MOUSE_BUTTON.0,
-        2 => sys::cef_event_flags_t::EVENTFLAG_MIDDLE_MOUSE_BUTTON.0,
-        3 => sys::cef_event_flags_t::EVENTFLAG_RIGHT_MOUSE_BUTTON.0,
+        1 => sys::cef_event_flags_t::EVENTFLAG_LEFT_MOUSE_BUTTON.0 as u32,
+        2 => sys::cef_event_flags_t::EVENTFLAG_MIDDLE_MOUSE_BUTTON.0 as u32,
+        3 => sys::cef_event_flags_t::EVENTFLAG_RIGHT_MOUSE_BUTTON.0 as u32,
         _ => 0,
     }
 }

@@ -600,13 +600,15 @@ async function stageEngineLibs(nativeDir) {
     }
   }
 
-  if (platKey.startsWith("linux-")) {
+  if (platKey.startsWith("linux-") || platKey.startsWith("win32-")) {
     const implName = `@downdraft/native-webui-cef-${platKey}`;
     const implRoot = await pkgRoot(implName);
     if (implRoot) {
       const runtimeDir = join(implRoot, "lib");
       const cefLib = join(runtimeDir, libFileName("downdraft_webui_cef"));
-      if (existsSync(cefLib) && existsSync(join(runtimeDir, "libcef.so"))) {
+      const chromiumLib = join(runtimeDir, platKey.startsWith("win32-") ? "libcef.dll" : "libcef.so");
+      const helper = join(runtimeDir, platKey.startsWith("win32-") ? "downdraft_cef_helper.exe" : "downdraft_cef_helper");
+      if (existsSync(cefLib) && existsSync(chromiumLib) && existsSync(helper)) {
         cpSync(runtimeDir, nativeDir, { recursive: true });
         console.log(`staged optional CEF runtime (${implName})`);
       } else {

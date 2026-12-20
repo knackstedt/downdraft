@@ -722,7 +722,7 @@ function pkgRoot(name) {
 }
 
 function stageOptionalCefRuntime() {
-  if (!platKey.startsWith("linux-")) return false;
+  if (!platKey.startsWith("linux-") && !platKey.startsWith("win32-")) return false;
   const implName = `@downdraft/native-webui-cef-${platKey}`;
   const implRoot = pkgRoot(implName);
   if (!implRoot) {
@@ -733,7 +733,9 @@ function stageOptionalCefRuntime() {
   }
   const runtimeDir = join(implRoot, "lib");
   const cefLib = join(runtimeDir, libFileName("downdraft_webui_cef", platKey));
-  if (!existsSync(cefLib) || !existsSync(join(runtimeDir, "libcef.so"))) {
+  const chromiumLib = join(runtimeDir, platKey.startsWith("win32-") ? "libcef.dll" : "libcef.so");
+  const helper = join(runtimeDir, platKey.startsWith("win32-") ? "downdraft_cef_helper.exe" : "downdraft_cef_helper");
+  if (!existsSync(cefLib) || !existsSync(chromiumLib) || !existsSync(helper)) {
     console.warn(`warning: ${implName} resolved without a complete CEF runtime — packaged CEF webviews will be unavailable`);
     return false;
   }

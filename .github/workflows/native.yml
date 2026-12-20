@@ -65,16 +65,23 @@ jobs:
           rustup toolchain install --profile minimal
           rustup target add ${{ matrix.triples }}
 
+      # Chromium's CEF wrapper uses C++ exception runtime symbols. Static CRT
+      # linkage keeps the published DLL/EXE self-contained instead of adding a
+      # machine-wide Visual C++ redistributable prerequisite.
+      - name: Configure static CRT linkage on Windows
+        if: runner.os == 'Windows'
+        run: echo "RUSTFLAGS=-Ctarget-feature=+crt-static" >> "$GITHUB_ENV"
+
       # Saves ~/.cargo + target/ keyed on Cargo.lock — the darwin-x64 leg
       # alone rebuilds thin-LTO deps for minutes on every cold run.
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
 
       # native-cef's runtimeStage only packages an already-vendored tree.
       # Fetch the pinned minimal distribution explicitly so the GitHub-native
-      # artifact (and therefore the npm platform package) can actually dlopen
-      # libcef.so at runtime. linux-arm64 uses the matching aarch64 CEF build.
+      # artifact (and therefore the npm platform package) can actually load
+      # libcef at runtime. linux-arm64 uses the matching aarch64 CEF build.
       - name: Fetch vendored CEF runtime
-        if: runner.os == 'Linux'
+        if: runner.os == 'Linux' || runner.os == 'Windows'
         run: node packages/engine/libraries/webui/scripts/fetch-cef.mjs --plat=${{ matrix.nodePlats }}
 
       - name: Build Rust cdylibs

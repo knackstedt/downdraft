@@ -14,7 +14,7 @@
 import { findPackageRoot } from "@downdraft/engine/platform/pkg-root";
 import { assertNativeAbi, EXPECTED_WEBUI_ABI, formatNativeLibraryError } from "@downdraft/platform-native/ffi/abi";
 import { dlopen, ptr, readMappedRange, type CFunction } from "@downdraft/platform-native/ffi/ffi-adapter";
-import { PLATFORM_DIR, resolveNativeLibrary } from "@downdraft/platform-native/ffi/lib-paths";
+import { libFileName, PLATFORM_DIR, resolveNativeLibrary } from "@downdraft/platform-native/ffi/lib-paths";
 import { existsSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
@@ -84,7 +84,7 @@ export function findWebUiLibrary(backend: WebUiBackend): string | null {
     optional: true,
   });
   if (stock) return stock;
-  if (backend === "cef") return optionalCefPackageFile("libdowndraft_webui_cef.so");
+  if (backend === "cef") return optionalCefPackageFile(libFileName(LIB_NAME.cef));
   return null;
 }
 

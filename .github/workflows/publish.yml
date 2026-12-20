@@ -49,8 +49,8 @@ jobs:
           NM_REL="node-mobile-v$(tr -d '[:space:]' < packages/node-mobile/node-version.txt)-$(grep -oP 'NODE_MOBILE_REVISION \K\d+' packages/node-mobile/overlay/src/node_mobile_version.h)"
           have() { gh release view "$1" --json assets --jq '.assets[].name' 2>/dev/null | grep -c "^$2" || true; }
           n=$(have "$NATIVE_REL" "downdraft-native-.*\.tar\.gz$"); c=$(have "$NATIVE_REL" "downdraft-webui-cef-.*\.tar\.gz$"); m=$(have "$NM_REL" "downdraft-node-mobile-.*\.tar\.gz$")
-          echo "$NATIVE_REL: $n/5 core + $c/2 webui-cef bundles | $NM_REL: $m/2 bundles"
-          echo "needs_native=$([ "$n" -lt 5 ] || [ "$c" -lt 2 ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+          echo "$NATIVE_REL: $n/5 core + $c/3 webui-cef bundles | $NM_REL: $m/2 bundles"
+          echo "needs_native=$([ "$n" -lt 5 ] || [ "$c" -lt 3 ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
           echo "needs_node_mobile=$([ "$m" -lt 2 ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
 
   # Called workflows check out the caller's ref (this tag) and upload their

@@ -2370,6 +2370,7 @@ dependencies = [
  "cef",
  "downdraft-webui-common",
  "libc",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
