@@ -23,7 +23,7 @@
 // ============================================================================
 
 import {
-    loadWebUiLib, resolveWebUiBackend, webUiGlobalInit, WebUIView
+    loadWebUiLib, resolveWebUiBackend, webUiGlobalInit, webUiGlobalShutdown, WebUIView
 } from "./src/webui-ffi";
 
 const arg = process.argv[2]?.toLowerCase();
@@ -205,6 +205,7 @@ async function main() {
   view2?.destroy();
 
   console.log(failures === 0 ? "\nALL PASS" : `\n${failures} FAILURE(S)`);
+  webUiGlobalShutdown(backend);
   process.exit(failures === 0 ? 0 : 1);
 }
 
