@@ -461,6 +461,24 @@ describe.skipIf(!hasLib)("html-ui gpu-direct", () => {
     core.dispose();
   });
 
+  test("duplicate texBind does not ack the texture still in use", async () => {
+    const { msgs, emit } = collect();
+    const writes: unknown[][] = [];
+    const { view } = fakeView(writes);
+    const core = createDocCore(emit, {
+      attach: async () => ({ view, borrowTexture: () => ({}) }),
+    });
+    core.handle({ type: "gpuAttach", gpu: GPU_HANDLE, cells: new SharedArrayBuffer(32) });
+    await flush();
+    core.handle({ type: "create", id: "p1", cssW: 100, cssH: 50, scale: 1, html: "<div>x</div>" });
+    core.handle({ type: "texBind", id: "p1", texPtr: 3n, w: 100, h: 50, format: "rgba8unorm" });
+
+    msgs.length = 0;
+    core.handle({ type: "texBind", id: "p1", texPtr: 3n, w: 100, h: 50, format: "rgba8unorm" });
+    expect(msgs.some((m) => m.type === "texAck")).toBe(false);
+    core.dispose();
+  });
+
   test("gpuDetach drops the view and acks", async () => {
     const { msgs, emit } = collect();
     const { view, alive } = fakeView([]);

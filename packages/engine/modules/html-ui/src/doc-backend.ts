@@ -603,7 +603,7 @@ export function createDocCore(emit: (m: WorkerToUi) => void, gpuHooks?: DocGpuHo
           if (!s.sabU32) break;
           if (!gpuView || !borrowGpuTexture) break;
           try {
-            if (s.gpuTex) emit({ type: "texAck", id: m.id, texPtr: s.gpuTex.ptr });
+            if (s.gpuTex && BigInt(s.gpuTex.ptr) !== BigInt(m.texPtr)) emit({ type: "texAck", id: m.id, texPtr: s.gpuTex.ptr });
             s.gpuTex = {
               ptr: m.texPtr, w: m.w, h: m.h,
               tex: borrowGpuTexture(m.texPtr, {
