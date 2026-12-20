@@ -98,7 +98,7 @@ export const CRATES = [
         "win32-arm64": "cef_windows_aarch64",
       },
       exclude: [
-        "include", "cmake", "libcef_dll", "CMakeLists.txt", "CREDITS.html", "archive.json", "Debug", "obj",
+        "include", "cmake", "libcef_dll", "CMakeLists.txt", "archive.json", "Debug", "obj",
         // Windows build-time/sample payload — the runtime needs libcef.dll
         // plus resources, not the import library or bootstrap executables.
         "libcef.lib", "bootstrap.exe", "bootstrapc.exe",

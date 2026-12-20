@@ -67,7 +67,7 @@ const vendorDir = join(dirname(fileURLToPath(import.meta.url)), "..", "vendor");
 const destDir = join(vendorDir, "cef", cefVer, cefDirName);
 const CDN = process.env.CEF_DOWNLOAD_URL ?? "https://cef-builds.spotifycdn.com";
 
-if (existsSync(join(destDir, "archive.json")) && existsSync(join(destDir, "include"))) {
+if (["archive.json", "include", "CREDITS.html", "LICENSE.txt"].every((f) => existsSync(join(destDir, f)))) {
   console.log(`[fetch-cef] ${destDir} already staged — delete to refetch`);
   process.exit(0);
 }
@@ -168,7 +168,7 @@ const move = (src, dst) => renameSync(src, dst);
     for (const entry of readdirSync(from)) move(join(from, entry), join(destDir, entry));
   }
 });
-["CMakeLists.txt", "cmake", "include", "libcef_dll", "CREDITS.html"].forEach((extra) => {
+["CMakeLists.txt", "cmake", "include", "libcef_dll", "CREDITS.html", "LICENSE.txt"].forEach((extra) => {
   const from = join(innerDir, extra);
   if (existsSync(from)) move(from, join(destDir, extra));
 });

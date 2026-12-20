@@ -102,11 +102,13 @@ for (let _i = 0, _it = specs, _n = _it.length; _i < _n; _i++) {
       ? [
         "downdraft_webui_cef.dll", "downdraft_cef_helper.exe", "libcef.dll", "chrome_elf.dll",
         "icudtl.dat", "resources.pak", "v8_context_snapshot.bin", "locales",
+        "LICENSE.txt", "CREDITS.html",
         "vulkan-1.dll", "vk_swiftshader.dll", "vk_swiftshader_icd.json",
       ]
       : [
         "libdowndraft_webui_cef.so", "downdraft_cef_helper", "libcef.so", "chrome-sandbox",
         "icudtl.dat", "resources.pak", "v8_context_snapshot.bin", "locales",
+        "LICENSE.txt", "CREDITS.html",
         "libvulkan.so.1", "libvk_swiftshader.so", "vk_swiftshader_icd.json",
       ];
     const absent = required.filter((f) => !existsSync(join(libDir, f)));
