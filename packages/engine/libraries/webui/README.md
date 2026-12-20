@@ -66,6 +66,14 @@ directory, so CEF-backed packaged apps are self-contained (helper, Chromium
 resources, and SwiftShader/Vulkan loader files included). macOS currently
 has no implementation package and therefore no CEF-backed webui tier.
 
+Windows ARM64 is a documented follow-up rather than a CEF-specific blocker:
+the `windowsarm64` CEF fetch/staging mappings are already present, but
+downdraft first needs the core `aarch64-pc-windows-msvc` target, a
+`@downdraft/native-win32-arm64` package, CI coverage, and runtime validation.
+Once that core platform exists, `@downdraft/native-webui-cef-win32-arm64`
+can reuse the same optional-runtime pipeline. It is omitted until there is a
+concrete consumer because it needs separate end-to-end validation.
+
 ## ABI (`dd_webui_*`)
 
 Implemented identically by both cdylibs; bound once in
