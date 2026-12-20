@@ -54,17 +54,28 @@ const ENV_VAR: Record<WebUiBackend, string[]> = {
 function optionalCefPackageFile(file: string): string | null {
   const implPkg = `@downdraft/native-webui-cef-${PLATFORM_DIR}/package.json`;
   const pkgJsons: string[] = [];
-  try {
-    const req = createRequire(import.meta.url);
-    pkgJsons.push(req.resolve(implPkg));
-  } catch { /* not hoisted/directly visible */ }
-  try {
-    const req = createRequire(import.meta.url);
-    const metaPkg = req.resolve("@downdraft/webui-cef/package.json");
+  const reqs: ReturnType<typeof createRequire>[] = [createRequire(import.meta.url)];
+  const appBases = Array.from(new Set([process.cwd(), process.argv[1] ? dirname(process.argv[1]) : ""]));
+  for (let _b = 0, _bn = appBases.length; _b < _bn; _b++) {
+    const base = appBases[_b];
+    if (!base) continue;
     try {
-      pkgJsons.push(createRequire(metaPkg).resolve(implPkg));
-    } catch { /* platform implementation not installed */ }
-  } catch { /* meta package absent — CEF is opt-in */ }
+      reqs.push(createRequire(join(base, "package.json")));
+    } catch { /* not a usable module anchor */ }
+  }
+
+  for (let _r = 0, _rn = reqs.length; _r < _rn; _r++) {
+    const req = reqs[_r];
+    try {
+      pkgJsons.push(req.resolve(implPkg));
+    } catch { /* not hoisted/directly visible */ }
+    try {
+      const metaPkg = req.resolve("@downdraft/webui-cef/package.json");
+      try {
+        pkgJsons.push(createRequire(metaPkg).resolve(implPkg));
+      } catch { /* platform implementation not installed */ }
+    } catch { /* meta package absent from this anchor — CEF is opt-in */ }
+  }
 
   for (let _i = 0, _it = pkgJsons, _n = _it.length; _i < _n; _i++) {
     const p = join(dirname(_it[_i]), "lib", file);
