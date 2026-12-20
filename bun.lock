@@ -223,6 +223,16 @@
 
     "@downdraft/engine": ["@downdraft/engine@workspace:packages/engine"],
 
+    "@downdraft/native-darwin-arm64": ["@downdraft/native-darwin-arm64@0.15.2", "", { "os": "darwin", "cpu": "arm64" }, "sha512-NJ/5RWdCRnZ/EOEsaca12rqKQSqqeH+Ou0yazRoJYGjz9ryx/IhpnvsZCfpdEbw4m+JQNUozhYRmblbEHVkVZA=="],
+
+    "@downdraft/native-darwin-x64": ["@downdraft/native-darwin-x64@0.15.2", "", { "os": "darwin", "cpu": "x64" }, "sha512-sKN11vDvig9oVui6066IPEm/6R39lD7bb8cZcOmnqlV9/rLtN0yvNdtZ5OIRI7Qz70sSQlU0SrsMqKjJr1Jfig=="],
+
+    "@downdraft/native-linux-arm64": ["@downdraft/native-linux-arm64@0.15.2", "", { "os": "linux", "cpu": "arm64" }, "sha512-tT26YNlSlIDp3rbHTOYUSGLPCey1xBQRgTeueMstk/iEeOUWCsilgpx5/Vq3V3CCEwnyLdPxKbl9Red7WQ809w=="],
+
+    "@downdraft/native-linux-x64": ["@downdraft/native-linux-x64@0.15.2", "", { "os": "linux", "cpu": "x64" }, "sha512-AH8wfqLylZpZ42CLDMMdVYmmpjmgbzmdNLvIUgVLUYVhIUKbWTJnHT0YQk1alhIzP5Eo9gd69VNQ/nIuH/BVlw=="],
+
+    "@downdraft/native-win32-x64": ["@downdraft/native-win32-x64@0.15.2", "", { "os": "win32", "cpu": "x64" }, "sha512-6AIEHArD6bkVkiPVERtOBfF4VwGolHrrOcwj5vLYyiJUqUV7lxeU/jfbOaBepM7lDIZ6b5Rz9bQDAWprjqKdng=="],
+
     "@downdraft/platform-native": ["@downdraft/platform-native@workspace:packages/platform-native"],
 
     "@emnapi/runtime": ["@emnapi/runtime@1.11.3", "", { "dependencies": { "tslib": "^2.4.0" } }, "sha512-Xz4Tpyki7XyrpbUK1jR1AhdAdaXyhhY4lZ3neLodmhpuWfy2PAQN5B46sAiU4liOXGLkHypn/qU+jvfWSCYYLA=="],
