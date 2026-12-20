@@ -28,9 +28,9 @@ On the native runtime there is no DOM or HTML document. The single render target
 
 ### How it works
 
-- `AppModule.renderer: (surface: RenderSurface) => IRenderer` — the surface is injected by `bootstrapApp()`; never query `document` for a canvas.
+- `AppModule.renderer: (surface: RenderSurface) => AppRendererLike` — the surface is injected by `bootstrapApp()`; never query `document` for a canvas.
 - `ctx.surface` / `AppRenderer.getSurface()` are the canonical accessors. There is no DOM compositor on native (`hasDom()` is `false`) — never query `document` for the render target.
-- App UI uses `modules/html-ui` (Blitz — see the shared-APIs table above); there is no DOM-overlay mount hook.
+- App UI uses `modules/html-ui` (Blitz — see [UI Architecture](/architecture/ui-architecture/)); there is no DOM-overlay mount hook.
 - Multiple render areas (minimap, picture-in-picture) are implemented as additional OSR surfaces or viewport regions, not stacked canvases.
 
 ## Per-app storage isolation
@@ -40,7 +40,7 @@ Each app MUST pass a unique `appId` (`downdraft-<app>`) so the native host resol
 When `appId` is set, `createNativeHost()` (via `runNativeAppModule`) also:
 1. Optionally acquires a singleton lock (`<userData>/singleton.lock`, PID-owned) when the app sets `singleInstance:true` — this prevents two instances of that app from running concurrently. appId storage alone does **not** force singleton behavior. **Skipped in deterministic/test mode** (`DOWNDRAFT_DETERMINISTIC=1`): the test harness controls process lifecycle itself (dynamic MCP ports + process-group kills). `DOWNDRAFT_MULTI_INSTANCE=1` opts out of the lock in any mode.
 2. Cleans up stale lock artifacts from a previous run that crashed or was killed. In non-deterministic single-instance mode this is safe because the lock guarantees no live process is using the directory; in deterministic mode the test harness guarantees no concurrent instance. Multi-instance apps must tolerate shared storage or provide their own locking.
-3. Sets the window's desktop identity — `appId` is forwarded into `NativeWindowConfig.appId`, which becomes the Wayland `app_id` and both X11 `WM_CLASS` parts (via `dd_window_set_app_name` before window create). Without it every dev-run window maps with no identity and the WM groups all apps under one taskbar entry. The dev shell's early boot (`early-host.ts`) applies `native.appId` from `downdraft.config.json` the same way — keep the config's `appId` in sync with the entry's, since the identity is baked at window create and an adopted early window can't be re-identified.
+3. Sets the window's desktop identity — `desktopAppId` (defaulting to `appId`) is forwarded into `NativeWindowConfig.appId`, which becomes the Wayland `app_id` and both X11 `WM_CLASS` parts (via `dd_window_set_app_name` before window create). Without it every dev-run window maps with no identity and the WM groups all apps under one taskbar entry. Use `desktopAppId` when the packaged desktop-file id (commonly reverse-DNS, e.g. `dev.example.app`) intentionally differs from the stable storage id; changing `appId` itself migrates/creates a new userData root. The dev shell's early boot (`early-host.ts`) applies `native.desktopAppId`/`native.appId` from `downdraft.config.json` the same way — keep the config values in sync with the entry's, since the identity is baked at window create and an adopted early window can't be re-identified.
 
 ### Files
 
@@ -49,7 +49,7 @@ When `appId` is set, `createNativeHost()` (via `runNativeAppModule`) also:
 
 ### Adding a new app
 
-`draft new <dir> --template <minimal|physics|full> --name <name>` scaffolds an app project (a separate repo, per the layout above). Always set `appId` in the app's `src/native-entry.ts`:
+`draft new <dir> --template <minimal|physics|full|appmodule|app> --name <name>` scaffolds an app project (a separate repo, per the layout above). Always set `appId` in the app's `src/native-entry.ts`:
 ```ts
 await runNativeAppModule(appModule, {
   appId: "downdraft-my-app",  // → ~/.config/downdraft-my-app/
@@ -162,7 +162,7 @@ FBX parser reads `GlobalSettings` for `UpAxis` (0/1=Y-up, 2=Z-up) and `UnitScale
 
 ### Devtools Auto-Fit
 
-`BaseSceneInspector.importModel()` returns `needsAutoFit` and `warnings` when a model has extreme scale (< 0.01m or > 100m). `autoFitModel(nodeId, targetMaxDim)` re-normalizes and generates a `.ddmeta.json` sidecar for persistence; `generateSidecar(nodeId)` creates a starter sidecar with commented-out fields. (These are `__downdraftDevtools` methods — callable from the devtools REPL; no dedicated prompt UI in the Blitz dock yet.)
+`BaseSceneInspector.importModel()` returns `needsAutoFit` and `warnings` when a model has extreme scale (< 0.01m or > 100m). `autoFitModel(nodeId, targetMaxDim)` re-normalizes and generates a `.ddmeta.json` sidecar for persistence; `generateSidecar(nodeId)` creates a starter sidecar with commented-out fields. (These are `__downdraftDevtools` methods — callable from the devtools REPL; no dedicated prompt UI in the devtools overlay yet.)
 
 ### Devtools material editor
 

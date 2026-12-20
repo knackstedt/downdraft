@@ -1,53 +1,51 @@
 # DownDraft Engine
 
-A TypeScript app engine that runs your app as **one native process** — winit + wgpu, hosted by Bun, Node, or Deno. No Electron. No Chromium. No IPC boundary. Your app code drives a real native window and the GPU directly, with Rust cdylibs (platform, physics, audio, UI rasterization) loaded over FFI for the hot paths.
+DownDraft is a TypeScript-first app engine for building native desktop and Android applications with WebGPU. Apps run in a single native process: winit owns the window, wgpu drives the GPU, and Bun, Node, or Deno executes your TypeScript. Rust libraries provide the platform, physics, audio, and rasterization hot paths over FFI.
 
-## What the hell is this?
+There is no Electron shell, no bundled Chromium requirement, and no renderer/preload IPC boundary. Your application code calls the platform directly.
 
-It's a full app engine, not just a renderer:
+## What you get
 
-- **Deferred WebGPU renderer** — G-Buffer, shadow maps, post-processing, and a Bevy-style render graph with automatic resource aliasing.
-- **Archetype ECS** — change detection, hierarchy, and double-buffered events, running in a dedicated worker thread.
-- **Zero-copy sim↔render** — the renderer on the main thread and the simulation in a worker talk over `SharedArrayBuffer`, not messages. The sim can attach a non-owning view of the GPU device and encode command buffers in parallel.
-- **Batteries included** — physics (Rapier3D), spatial audio (Kira), skeletal animation, GPU particles, networking, worker-backed binary saves, weather, water, navmesh, and more, as opt-in [engine libraries and modules](https://downdraft.dev/reference/packages/).
-- **Real UI** — app UI is authored in HTML/CSS/JSX and rasterized by Blitz in a worker, composited as native textures. No Chromium, no webview.
-- **A built-in MCP server** — AI agents can drive, inspect, and debug a *running* app (screenshots, input injection, world-state queries). AI is one workflow among many; the engine is fully usable by hand.
+- **Deferred WebGPU rendering** — G-buffer, shadows, post-processing, dynamic lighting, and a Bevy-style render graph with automatic resource aliasing.
+- **A real application runtime** — native windows, menus, tray integration, dialogs, settings, file-system persistence, screenshots, input, and desktop packaging.
+- **Archetype ECS and worker simulation** — the simulation runs in a dedicated worker and communicates with the renderer through `SharedArrayBuffer` rather than serialized messages.
+- **Batteries-included systems** — physics (Rapier3D), audio playback and mixing (Kira), skeletal animation, particle systems, models, terrain, water, networking, saves, and camera/movement modules as opt-in libraries.
+- **HTML/CSS UI without a browser shell** — the `html-ui` module rasterizes HTML/CSS in a worker and composites it as native textures. Heavier embedding tiers are available explicitly through native OSR and optional webview modules.
+- **Native packaging** — `draft release` produces desktop executables and Linux packages, plus a genuinely native Android port using winit+wgpu and embedded Node rather than a WebView.
+- **Automation and debugging** — an in-process MCP endpoint lets tests, tools, and AI agents inspect state, inject input, capture screenshots, and drive a running app. It is a workflow feature, not a requirement.
 
-Apps are ordinary npm projects that depend on `@downdraft/engine` and boot from `src/native-entry.ts`. `draft release` compiles them into real distributables — single binaries on all desktop targets, plus `.deb`/AppImage/Flatpak on Linux — and there's a genuinely native Android port (same winit+wgpu stack plus embedded libnode, no WebView).
+## Why choose it?
 
-## Why would I want to use it?
+DownDraft sits between a renderer and a traditional game/application engine:
 
-- **You want to write your app in TypeScript without shipping a browser.** You get the JS/TS ecosystem and iteration speed — plus tiered HMR through an embedded Vite dev shell — but the end product is a native binary driving Vulkan/Metal/D3D12, not a web page.
-- **You want engine features, not plumbing.** ECS, render graph, physics, audio, animation, particles, saves, networking, devtools overlay, material graph editor — declaratively wired through typed DI rather than hand-rolled glue.
-- **You want to choose your JS runtime.** The engine is runtime-agnostic: Bun by default, Node+tsx or Deno via `draft dev --runtime=node|deno`. Bun is just this repo's package manager and test runner.
-- **You want an AI-assisted workflow.** The MCP harness gives agents real introspection — they can read sim state, inject input, take screenshots, and wait on conditions — instead of guessing from logs.
+| Alternative | What DownDraft does differently |
+| --- | --- |
+| **Electron or webview shells** | Ships one native process instead of a browser runtime. Windowing, persistence, screenshots, and platform integration are direct calls rather than IPC across a renderer boundary. |
+| **Three.js / Babylon.js** | Those are renderers. DownDraft also supplies the application shell, ECS, simulation worker architecture, save system, input, UI composition, devtools, packaging, and native platform integration. |
+| **Bevy** | Similar concepts (archetype ECS and render graph), but application logic is TypeScript and runs in an isolated worker. You trade Bevy's maturity and Rust-native parallelism for npm compatibility, fast iteration, and no compile step for app code. |
+| **Unity / Godot** | No editor-first lock-in. Apps are ordinary npm projects, behavior is code, and the engine is a versioned dependency you can read and patch. DownDraft is much younger and has a smaller ecosystem. |
 
-## Why is it better than X?
+DownDraft is `0.x` software. Choose it because you want a code-first TypeScript engine with native output, not because you need a mature ecosystem or stable API guarantees.
 
-Honest comparisons, not hype:
+## Prerequisites
 
-| Instead of… | DownDraft's difference |
-|---|---|
-| **Electron / webview app shells** | One process, no bundled Chromium, no renderer/preload split, no IPC for every API call. Saves, screenshots, and window control are direct in-process calls. Smaller binaries, less memory, fewer moving parts. |
-| **Three.js / Babylon.js** | Those are renderers; you still build the engine. DownDraft ships the sim worker architecture, ECS, module system, save system, devtools, and a `draft release` path to real desktop/Android binaries. |
-| **Bevy** | Same conceptual pieces (archetype ECS, render graph) but a different threading model — Bevy schedules systems in parallel inside one Rust process; DownDraft runs your TypeScript sim in an isolated worker over SharedArrayBuffer. You trade Bevy's maturity, multi-core system parallelism, and web/WASM targets for no compile step, real code HMR, and the npm ecosystem. |
-| **Unity / Godot** | No editor-first lock-in: everything is code, apps are plain npm projects, and the engine itself is a versioned dependency you can read and patch. Much younger ecosystem — pick it because you want code-first and TypeScript, not because it's more mature. |
+- **Bun** for dependency installation, scripts, and the default runtime host.
+- A Linux, macOS, or Windows machine with a graphical session for interactive development.
+- A Vulkan/Metal/D3D12-capable GPU is recommended. SwiftShader/lavapipe software rendering is available for CI and headless verification.
+- Rust is **not** required to consume prebuilt packages. It is required only when modifying the native crates.
 
-DownDraft is early-stage (`0.x`). It's a good fit if you want a code-first, TypeScript-native engine with real native output — and can live with a smaller community than the incumbents.
-
-## Quick Start
+## Create an app
 
 ```bash
-bun install
-
-draft new my-app
+bunx @downdraft/cli new my-app --template full
 cd my-app
-draft dev          # opens a native window with HMR
-
-draft release      # build + package for desktop
+bun install
+bunx draft dev
 ```
 
-An app entrypoint is just:
+`draft dev` opens a native window with tiered hot-module reloading. Press **F12** to toggle the GPU-rendered devtools overlay.
+
+The application entry point is deliberately small:
 
 ```ts
 // src/native-entry.ts
@@ -60,29 +58,52 @@ await runNativeAppModule(appModule, {
 });
 ```
 
-For local development against an app repo cloned under `games/` (e.g. my-app), see [`development.md`](./development.md).
+`appId` is required: it scopes the app's user-data directory, saves, caches, window identity, and optional single-instance behavior.
+
+When the app is ready to ship:
+
+```bash
+bunx draft release
+```
+
+See the [packaging guide](https://downdraft.dev/guides/packaging/) for runtime, format, Android, and artifact options.
+
+## Develop the engine itself
+
+Engine development happens in this repository; apps are separate repositories that consume `@downdraft/*` packages.
+
+```bash
+git clone https://github.com/knackstedt/downdraft.git
+cd downdraft
+bun install
+
+bun run test          # unit/integration suite with the required isolation flags
+bun run tsc           # typecheck engine and fixtures
+bun run lint          # oxlint
+bun run draft:test    # packaging-smoke end-to-end test
+```
+
+The `dev/apps/` directory contains tracked fixtures and acceptance applications. External app clones can be placed under the gitignored `games/` directory for local development. See [`development.md`](./development.md) for the complete setup, native-build instructions, and linking workflow.
 
 ## Documentation
 
-| Topic | Link |
-|---|---|
-| Introduction & installation | https://downdraft.dev/getting-started/introduction/ |
-| Development workflow & HMR | https://downdraft.dev/getting-started/development/ |
-| ECS, rendering, physics, audio, particles, animation | https://downdraft.dev/guides/ecs/ (and sibling guides) |
-| Modules, plugins, native Rust modules | https://downdraft.dev/guides/modules/ · https://downdraft.dev/guides/plugins/ |
-| MCP & AI agents | https://downdraft.dev/guides/mcp/ |
-| Packaging & distribution | https://downdraft.dev/guides/packaging/ |
-| Architecture (process model, SAB, render pipeline) | https://downdraft.dev/architecture/process-model/ |
-| CLI reference | https://downdraft.dev/reference/cli/ |
-| Package & library index | https://downdraft.dev/reference/packages/ |
-| Troubleshooting | https://downdraft.dev/reference/troubleshooting/ |
+| Topic | Documentation |
+| --- | --- |
+| Getting started | [Introduction](https://downdraft.dev/getting-started/introduction/) · [Installation](https://downdraft.dev/getting-started/installation/) · [Your first app](https://downdraft.dev/getting-started/first-app/) |
+| Application guides | [App modules](https://downdraft.dev/guides/app-modules/) · [Simulation](https://downdraft.dev/guides/simulation/) · [Input](https://downdraft.dev/guides/input/) · [Saves](https://downdraft.dev/guides/saves/) · [HTML/CSS UI](https://downdraft.dev/guides/html-ui/) |
+| Engine systems | [ECS](https://downdraft.dev/guides/ecs/) · [Rendering](https://downdraft.dev/guides/rendering/) · [Physics](https://downdraft.dev/guides/physics/) · [Animation](https://downdraft.dev/guides/animation/) · [Audio](https://downdraft.dev/guides/audio/) |
+| Distribution | [Desktop apps](https://downdraft.dev/guides/desktop-apps/) · [Packaging](https://downdraft.dev/guides/packaging/) · [Native Rust modules](https://downdraft.dev/guides/native-modules/) |
+| Architecture | [Process model](https://downdraft.dev/architecture/process-model/) · [Native platform](https://downdraft.dev/architecture/native-platform/) · [GPU adapter policy](https://downdraft.dev/architecture/gpu-adapter-policy/) · [UI architecture](https://downdraft.dev/architecture/ui-architecture/) |
+| Reference | [CLI](https://downdraft.dev/reference/cli/) · [Configuration](https://downdraft.dev/reference/configuration/) · [Packages](https://downdraft.dev/reference/packages/) · [Testing](https://downdraft.dev/reference/testing/) · [Troubleshooting](https://downdraft.dev/reference/troubleshooting/) |
 
-For the deep engine-internals reference (module contracts, SAB protocols, dev/test harness details), see [`AGENTS.md`](./AGENTS.md).
+## Project status
+
+DownDraft is in active development. The native runtime is the supported path; the old Electron, Capacitor, pixi, and imui stacks have been removed. Expect breaking changes while the version remains `0.x`. Architecture decisions are recorded in [`docs/adr/`](./docs/adr/), and removals or major migrations are summarized in [`CHANGELOG.md`](./CHANGELOG.md).
 
 ## Contributing
 
-See [`CONTRIBUTING.md`](./CONTRIBUTING.md) for setup, testing, and conventions; [`CODE_OF_CONDUCT.md`](./CODE_OF_CONDUCT.md) for community expectations; [`SECURITY.md`](./SECURITY.md) to report vulnerabilities privately.
+See [`CONTRIBUTING.md`](./CONTRIBUTING.md) for development setup, verification commands, and conventions. Please report security issues privately using the process in [`SECURITY.md`](./SECURITY.md).
 
 ## License
 
-MIT — see [`LICENSE`](./LICENSE). Third-party license notices ship in [`THIRD_PARTY_NOTICES.md`](./THIRD_PARTY_NOTICES.md).
+MIT — see [`LICENSE`](./LICENSE). Third-party notices are in [`THIRD_PARTY_NOTICES.md`](./THIRD_PARTY_NOTICES.md).

@@ -1,126 +1,38 @@
 ---
 title: Modules
-description: Module system architecture, typed DI, declarative AppModule, and first-party modules
+description: Using engine libraries, feature modules, and typed DI in an app
 ---
 
 DownDraft has a tiered extension system with three layers:
 
-1. **Engine libraries** (`@downdraft/engine/libraries/*`) — standard building blocks (water, physics, terrain, audio, etc.). Used directly or via declarative `EngineLibrary` descriptors.
-2. **Engine modules** (`@downdraft/engine/modules/*`) — opt-in features with lifecycle + typed DI (devtools, camera-controls, terrain, movement, sailing, OSR, MCP, XR).
-3. **App modules** (`@<app>/module-*`) — app-specific systems (fishing, inventory, crafting, wildlife, etc.) using the same `Module` interface.
+1. **Engine libraries** (`@downdraft/engine/libraries/*`) — standard building blocks (water, physics, terrain, audio, persistence, …). Used directly, or declared via `EngineLibrary` descriptors for auto-wiring.
+2. **Engine modules** (`@downdraft/engine/modules/*`) — opt-in features with a lifecycle + typed DI (html-ui, terrain, movement, camera-controls, debug, webui, …).
+3. **App modules** (`@<app>/module-*`) — your own app-specific systems written against the same `Module` interface.
 
-> **Note on terminology:** "module" refers to the engine's compile-time DI units (documented on this page). "plugin" refers to the user-authored runtime plugin/modding system — capability-restricted extensions discovered under `<app>/plugins/` (`plugin.json`/`mod.json`), loaded by a per-thread `PluginHost` (`core/src/plugin`) in `worker-js`, `wasm`, `quickjs`, or `asset` formats behind tiered permissions (only wasm/quickjs are hard-isolated — see [Plugins](/guides/plugins/)). Scaffold them with `draft plugin new` / `draft mod new` (see [CLI reference](/reference/cli/)).
+> **Terminology:** "module" means these compile-time DI units. "Plugins"
+> are the *user-authored runtime* modding system (`plugin.json`/`mod.json`
+> under `<app>/plugins/`) — a different thing entirely, covered in
+> [Plugins](/guides/plugins/).
 
-## Declarative AppModule
+## Using engine libraries
 
-Apps declare their renderer-side bootstrap as a `AppModule` and call `startApp()`:
+Libraries with an `EngineLibrary` descriptor can be declared on the
+`AppModule` — the host allocates their SAB channels, creates sim-side
+systems and renderer-side passes, and registers their DI tokens:
 
-```typescript
+```ts
 import { startApp } from "@downdraft/engine/app/main";
 import { WaterLib } from "@downdraft/engine/libraries/water";
-import { createTerrainModule } from "@downdraft/engine/modules/terrain";
-
-startApp({
-  // Engine libraries (declarative SAB allocation + DI tokens)
-  libraries: [WaterLib],
-
-  // Renderer + Sim
-  renderer: (surface) => new AppRenderer(surface),
-  sim: (seed) => new SimWebWorker(seed?.libraryBuffers),
-  simConfig: { seed: 12345, appmode: 0, rules: {} },
-
-  // Sim→Renderer event routing (declarative)
-  events: {
-    weather_changed: (data, ctx) => store.setWeather(data),
-    player_died: (data) => store.setPlayerDied(data),
-  },
-
-  // Save
-  save: { mode: "auto", engineVersion: "0.1.0" },
-
-  // App-specific wiring
-  onReady: (ctx) => {
-    ctx.renderer.setBuffers(ctx.simSAB, ctx.extraBuffers.water, ctx.inputSAB);
-    // ...
-  },
-  onDispose: () => { /* cleanup */ },
-});
-```
-
-`startApp()` wraps `bootstrapApp()` and handles: sim worker spawn + SAB capture, library SAB allocation, declarative event routing, save store init, renderer create+init, render loop, FPS polling, display info, hot-reload dispose, and deterministic mode. Apps that need full control can call `bootstrapApp()` directly.
-
-## Typed DI (provide/inject)
-
-Modules use typed `ResourceToken<T>`-based dependency injection:
-
-```typescript
-import { resourceToken, type Module } from "@downdraft/engine";
-
-export const WeatherState = resourceToken<{ windSpeed: number }>("weatherState");
-
-export const SailingModule: Module = {
-  name: "sailing",
-  version: "1.0.0",
-  requires: [WeatherState],   // validated before register()
-  provides: [SailingState],   // declared, checked for duplicates
-  register(ctx) {
-    const weather = ctx.inject(WeatherState);  // typed; throws if absent
-    ctx.provide(SailingState, { speed: weather.windSpeed });
-    ctx.onDispose(() => console.log("sailing unloaded"));
-  },
-};
-```
-
-- `ctx.provide(token, value)` — typed write; in `DOWNDRAFT_STRICT_DIAGNOSTICS` mode throws on duplicate.
-- `ctx.inject(token)` — typed read; throws if the token has no provider.
-- `ctx.injectOptional(token)` — safe read; returns `undefined` if not provided.
-- `provides`/`requires` arrays — the host validates the dependency graph at activation.
-
-### Batch registration
-
-```typescript
-// Register multiple modules in dependency-resolved order
-moduleHost.useModules([WeatherModule, SailingModule, NavigationModule]);
-```
-
-`useModules()` registers all modules deferred, then activates them in topological order with full graph validation.
-
-## Engine Library Descriptors
-
-Engine libraries can expose an `EngineLibrary` descriptor for declarative wiring:
-
-```typescript
-import { WaterLib, PhysicsRapierLib } from "@downdraft/engine/libraries/water";
+import { PhysicsRapierLib } from "@downdraft/engine/libraries/physics-rapier";
 
 startApp({
   libraries: [
     WaterLib,
-    [PhysicsRapierLib, { maxEntities: 8192 }],  // override config
+    [PhysicsRapierLib, { maxEntities: 8192 }],   // [lib, config] tuple overrides defaults
   ],
   // ...
 });
 ```
-
-The `LibraryHost` auto-wires each library:
-- Allocates SAB channels
-- Creates sim-side systems (at the declared `tickPhase`)
-- Creates renderer-side passes
-- Registers provided resources in the DI graph via typed tokens
-
-Apps inject library-provided tokens from `AppContext`:
-
-```typescript
-onReady: (ctx) => {
-  const waterReader = (ctx as any).libraryHost?.libraries
-    .find(l => l.lib.name === "water")?.rendererInstance;
-  // Or use the typed token:
-  // const writer = ctx.inject(WaterWriterTok);
-}
-```
-
-Bare class exports remain as an escape hatch — apps that need full control can still import and wire `WaterBufferWriter`, `RapierPhysicsBackend`, etc. directly.
-
-### Available library descriptors
 
 | Library | Descriptor | Tokens provided |
 |---------|-----------|----------------|
@@ -128,9 +40,39 @@ Bare class exports remain as an escape hatch — apps that need full control can
 | physics-rapier | `PhysicsRapierLib` | `PhysicsAPITok` |
 | marching-cubes | `MarchingCubesLib` | `TerrainStreamingConfigTok` |
 
-## Feature Modules
+Every library also exports its bare classes (`WaterBufferWriter`,
+`RapierPhysicsBackend`, …) as an escape hatch — import and wire them
+directly when the descriptor doesn't fit. The full inventory is in
+[Module System](/architecture/module-system/).
 
-Feature modules are opt-in app features with the `Module` interface:
+## Using feature modules
+
+Feature modules use a factory pattern — config goes in at creation time —
+and register into a `ModuleHost`. Renderer-side modules typically install
+through the renderer:
+
+```ts
+import { createHtmlUi } from "@downdraft/engine/modules/html-ui";
+
+ctx.renderer.useRendererModule?.(createHtmlUi({ build(ui) { /* ... */ } }));
+```
+
+Sim-side and cross-thread modules register on the app's module host:
+
+```ts
+import { createTerrainModule } from "@downdraft/engine/modules/terrain";
+
+appWorld.moduleHost.useModules([
+  createTerrainModule({ streaming: { baseVoxelSize: 0.5 }, meshWorkerCount: 4 }),
+  // ...more modules — activated in dependency-resolved topological order
+]);
+```
+
+`useModules()` is the batch path (topological activation, full graph
+validation); `registerModule(m)` registers and immediately activates a
+single module.
+
+### Available engine modules
 
 | Module | Package | Description |
 |--------|---------|-------------|
@@ -138,78 +80,56 @@ Feature modules are opt-in app features with the `Module` interface:
 | movement-3d | `@downdraft/engine/modules/movement-3d` | 3D first/third-person movement (walk, run, swim, fly) |
 | movement-2d | `@downdraft/engine/modules/movement-2d` | 2D top-down/side-scroll movement |
 | sailing | `@downdraft/engine/modules/sailing` | Sailing mechanics (wind, buoyancy, rudder, hull drag) |
-| devtools | `@downdraft/engine/modules/debug` | Debug overlays, scene inspector, gizmos |
+| debug | `@downdraft/engine/modules/debug` | Debug overlays, transform gizmos, scene inspector, devtools data bridge |
 | camera-controls | `@downdraft/engine/modules/camera-controls` | Camera modes (free, follow, orbit) |
-| native-osr | `@downdraft/engine/modules/native-osr` | Offscreen rendering for in-app UI surfaces |
-| mcp | `@downdraft/engine/modules/mcp` | MCP automation harness for testing |
-| editor | `@downdraft/engine/modules/editor` | Editor shell, viewport, selection, commands |
-| html-ui | `@downdraft/engine/modules/html-ui` | Blitz HTML/CSS app UI, rasterized in a worker |
+| html-ui | `@downdraft/engine/modules/html-ui` | Blitz HTML/CSS app UI, rasterized in a worker — see [HTML UI](/guides/html-ui/) |
+| webui | `@downdraft/engine/modules/webui` | Heavyweight real-browser UI tier (CEF/WPE web views) |
+| native-osr | `@downdraft/engine/modules/native-osr` | World-space Blitz panels composited into the 3D scene |
 | controller-ui | `@downdraft/engine/modules/controller-ui` | Controller/ten-foot UI support |
-| vitals | `@downdraft/engine/modules/vitals` | Vitals (health/stamina/etc.) system |
+| vitals | `@downdraft/engine/modules/vitals` | Health/damage/death/respawn/meters system |
+| mcp | `@downdraft/engine/modules/mcp` | Editor MCP endpoint backed by the live world — see [MCP](/guides/mcp/) |
+| editor | `@downdraft/engine/modules/editor` | Editor shell, viewport, selection, commands |
 | xr | `@downdraft/engine/modules/xr` | WebXR VR/AR support |
 
-### Module factory pattern
+## Writing your own module
 
-Modules use a factory pattern so apps can pass config at registration time:
+App modules implement the same `Module` interface with typed
+`ResourceToken<T>` DI:
 
-```typescript
-import { createTerrainModule } from "@downdraft/engine/modules/terrain";
+```ts
+import { resourceToken, type Module } from "@downdraft/engine";
 
-const terrainModule = createTerrainModule({
-  streaming: { baseVoxelSize: 0.5 },
-  meshWorkerCount: 4,
-});
+export const WeatherState = resourceToken<{ windSpeed: number }>("weatherState");
+export const SailingState = resourceToken<{ speed: number }>("sailingState");
 
-appWorld.moduleHost.registerModule(terrainModule);
+export const SailingModule: Module = {
+  name: "sailing",
+  version: "1.0.0",
+  requires: [WeatherState],   // validated before register()
+  provides: [SailingState],   // checked for duplicates
+  register(ctx) {
+    const weather = ctx.inject(WeatherState);        // typed; throws if absent
+    ctx.provide(SailingState, { speed: weather.windSpeed });
+    ctx.onDispose(() => { /* cleanup on unload */ });
+  },
+};
 ```
 
-## Cross-Thread Module Contract
+- `ctx.provide(token, value)` — typed write; a duplicate is a hard error in
+  strict-diagnostics mode.
+- `ctx.inject(token)` — typed read; throws when no provider exists.
+  `ctx.injectOptional(token)` returns `undefined` instead.
+- `provides`/`requires` — the host validates the dependency graph at
+  activation; `useModules()` activates in topological order.
 
-In multi-threaded apps, the sim worker and renderer each have their own `ModuleHost`. Cross-thread tokens declare shared resources:
+Rules of thumb: one module per feature, config through the factory, tokens
+for everything another module might need, and always register an
+`onDispose` if you allocate resources (the strict-diagnostics leak check
+warns otherwise).
 
-```typescript
-import { crossThreadToken } from "@downdraft/engine";
+## Internals
 
-// SAB written by sim, read by renderer — tag as "shared"
-export const WaterSABTok = crossThreadToken<SharedArrayBuffer>("water:sab", "shared");
-```
-
-The `buildCrossThreadReport()` function builds a dependency report from sim + renderer module snapshots, detecting:
-- Unresolved requires (token required by one thread, provided by neither)
-- Shared resources (provided by both threads)
-- Version conflicts (same module name, different version across threads)
-
-## downdraft doctor
-
-The `downdraft doctor` devtools panel displays module graph diagnostics:
-
-- **Module table**: name, version, thread (sim/renderer/shared), provides, requires, status
-- **Summary**: sim/renderer module counts, shared resources, unresolved requires, version conflicts
-- **Diagnostics**: errors (unresolved, conflicts), warnings, OK status
-- Auto-refreshes every 2s when active
-
-Register it via:
-
-```typescript
-import { createDoctorPanelExtension } from "@downdraft/engine/modules/debug";
-
-devtools.registerPanel(createDoctorPanelExtension({
-  getSimModules: () => simModuleHost.snapshot(),
-  getRendererModules: () => rendererModuleHost.snapshot(),
-}));
-```
-
-## DOWNDRAFT_STRICT_DIAGNOSTICS Diagnostics
-
-When `DOWNDRAFT_STRICT_DIAGNOSTICS=1` (or in Vite dev mode), the module hosts validate:
-- Duplicate `provide` → hard error
-- Missing `requires` provider at activation → hard error
-- Leak detection: module provides resources / allocates SAB channels but registers no `onDispose()` → warning
-
-## Module Registration Patterns
-
-1. **Direct registration** — `moduleHost.registerModule(module)` — registers and immediately activates a single module.
-
-2. **Batch registration** — `moduleHost.useModules(modules[])` — registers multiple modules, then activates them in dependency-resolved topological order.
-
-3. **Factory pattern** — `createXxxModule(config): Module` — modules that accept config use a factory function. The config encapsulates all options and dependencies.
+The cross-thread contract (sim vs renderer module hosts, shared tokens,
+version-conflict detection), strict-diagnostics mode, the doctor panel,
+and the engine/app boundary rules are architecture topics — see
+[Module System](/architecture/module-system/).

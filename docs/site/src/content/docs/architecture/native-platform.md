@@ -1,89 +1,102 @@
 ---
 title: Native Platform
-description: platform-native package — cdylib layout, prebuilt binaries, runtime detection, tri-runtime notes
+description: platform-native package — cdylib layout, host boot, ABI, artifacts, tri-runtime notes
 ---
 
-## Native platform (`@downdraft/platform-native`)
+`@downdraft/platform-native` is the native host layer: a Rust/winit/wgpu platform accessed through runtime-adapted FFI. It replaces the removed Electron/Capacitor shells. App code boots from `src/native-entry.ts`, normally through `runNativeAppModule()` in `packages/platform-native/src/native-app-module.ts`.
 
-A native platform layer providing direct GPU rendering via a single Rust cdylib (`libdowndraft_platform`, crate at `native-rs/`), accessed over runtime-adapted FFI (`bun:ffi` under Bun, `koffi` under Node, `Deno.dlopen` under Deno — see `ffi/ffi-adapter.ts`). Located in `packages/platform-native/`.
+The JavaScript runtime is interchangeable:
 
-### Architecture
+| Runtime | FFI backend | Notes |
+|---|---|---|
+| Bun | `bun:ffi` | default dev/runtime host and packaging compiler |
+| Node | `koffi` | loader shims supplied through `ffi/wgsl-loader.mjs` |
+| Deno | `Deno.dlopen` | uses the root generated `deno.json` import map |
 
-- **GPU**: the `wgpu` crate accessed through `wgpu_shim_*` exports (`native-rs/src/gpu/`) that flatten complex WebGPU descriptors into FFI-friendly functions — same ABI the old C shim exposed. The TypeScript wrapper (`src/gpu/wgpu-wrapper.ts`) implements the standard WebGPU JS API (`GPU`, `GPUAdapter`, `GPUDevice`, `GPUQueue`, etc.) on top of the FFI calls. `installGPU()` sets `globalThis.navigator.gpu` so the engine's `GPUDeviceManager` works unchanged.
-- **Window**: `winit` for window creation, input polling, and surface handles (`native-rs/src/window/`, exported as `dd_window_*` for ABI compat). The `NativeWindow` class runs the event loop, translates events to DOM-compatible events, and provides `requestAnimationFrame`. `NativeSurface` implements the `RenderSurface` contract (`core/platform/render-surface.ts`) plus a `GPUCanvasContext`-shaped `getContext("webgpu")`. After each rAF dispatch the window auto-presents via `queueMicrotask` (DOM end-of-frame semantics), so bespoke render loops that never call `context.present()` still present — `present()` itself skips frames that acquired nothing or acquired-but-never-wrote (`__ddWritten` — flipped at `queue.submit()`, not at encode time, via `WgpuCommandBuffer.writeTargets`, so a dropped/invalid/abandoned buffer can't mark a texture written). **Frame retention trap**: dirty-skip renderers (my-app) rely on skipped frames never acquiring the swapchain. Any engine/module code that calls `context.getCurrentTexture()` unconditionally per-frame (an auto-clear, a UI composite/blit) fabricates a frame and presents it over black — use `context.peekCurrentTexture()` instead to join a frame that already exists; viewportCount=0 + dirty-skip apps must pass `clearColor: null` so AppRenderer's auto-clear doesn't acquire either.
-- **Image decoding**: the `image` crate (`native-rs/src/image.rs`, `image_shim_*` exports) replaces `createImageBitmap`. `installImagePolyfills()` sets `globalThis.createImageBitmap`, `ImageBitmap`, `OffscreenCanvas`, and `ImageData`.
-- **WGSL validation**: `dd_wgsl_validate` runs naga (wgpu's own frontend + validator) in-process for build-time shader checks — used by `wgslValidatePlugin` and `bun-preload.ts`. No external tint binary.
-- **Asset discovery**: `nativeGlob()` replaces `import.meta.glob` with filesystem-based globbing.
-- **Screenshot**: `captureScreenshot()` copies a render target to a buffer, reads back pixels, and encodes a PNG (acceptance mechanism for native rendering).
-- **Native host**: `createNativeHost()` ties everything together — installs all polyfills, creates the window, gets the GPU device, configures the surface, starts the event loop, and installs the browser-global shims (`window`, storage, `Worker`, UI-event constructors, blob/fetch). There is **no** `document` global — `RenderSurface` is the surface abstraction.
-- **Desktop surface** (optional FFI groups, lazy-probed — absent symbols degrade to "feature absent", no ABI bump): window controls + close intercept (`winDesktop`), `rfd` dialogs + `notify-rust` notifications (`winDialogs`), `muda` app menus (`winMenu` — win/mac native, in-window kit `MenuBar` on Linux), `tray-icon` system tray (`winTray` — win/mac native, Linux `ksni` StatusNotifierItem over session DBus with **no GTK/libappindicator** dependency). Menu and tray models share the `AppMenuModel` JSON parser in `native-rs/src/menu.rs`; tray item ids are namespaced `tray:` on the same action channel. The opt-in singleton lock (`bridge/singleton-lock.ts`) forwards `{argv,cwd}` from refused second instances over `<userData>/instance.sock` / `\\.\pipe\downdraft-<appId>` to `downdraft.onSecondInstance`, defaulting to raising the primary window. Per-app paths (`resolveAppDirs` → `downdraft.paths`) split XDG config/data/cache (roaming/local on Windows, Library on macOS); `downdraft.settings` is a typed KV over `<configDir>/settings.json` with atomic writes.
+`packages/platform-native/src/ffi/ffi-adapter.ts` exposes one bun:ffi-shaped API over all three. Treat pointer values as opaque `number | bigint`: never coerce a pointer with `Number()` when it must round-trip into FFI, because addresses above 2^53 lose low bits (common on Android).
 
-Layout: Rust cdylib at `packages/platform-native/native-rs/` (`src/gpu/` wgpu, `src/window/` winit, `src/image.rs`, `src/text.rs` cosmic-text, `src/gpu/validate.rs` naga). TS side at `packages/platform-native/src/` — `ffi/` (ffi-adapter.ts, lib-paths.ts, worker-bootstrap.mjs, wgsl-loader.mjs), `gpu/` (wgpu-ffi/wrapper/device/resources/encoder/install, shared-device.ts, pass-channel.ts, native-wgsl.ts), `dom/` (dom-polyfills.ts, mini-event-target.ts), `window/` (window-ffi.ts, native-window.ts, native-surface.ts), `image/` (createImageBitmap/canvas2d/freetype), `assets/` (nativeGlob), `screenshot/`, `native-host.ts` (createNativeHost), `dev/` (dev-shell.mjs, native-dev-runtime.ts, vite-config.mjs), `bridge/` (user-data-dir.ts).
+## Native libraries and ABI
 
-### Native binaries (prebuilt, no consumer-side toolchain)
+The core artifact is `libdowndraft_platform` (`packages/platform-native/native-rs/`). Companion cdylibs provide optional subsystems such as controller input, secrets, physics, OSR/Blitz, audio, and WebUI. Rust exports use stable prefixes such as `dd_window_*`, `dd_hotkey_*`, `wgpu_shim_*`, `image_shim_*`, `ft_shim_*`, and `dd_webui_*`.
 
-Native binaries are **not committed** and consumers never compile them:
+Every native library exports `dd_abi_version()`. TypeScript loaders probe that symbol before binding the full FFI spec and compare it against the `EXPECTED_*_ABI` constants in `packages/platform-native/src/ffi/abi.ts`. A mismatch, missing export, or unloadable artifact fails early with a stale-artifact diagnosis instead of a missing-symbol or signature-corruption failure later. Rust and TypeScript ABI constants must be bumped together; `packages/platform-native/test/native-abi-sync.spec.ts` keeps the pairs synchronized. Genuinely optional extension groups may remain capability probes, but promoting an optional symbol into the required surface is an ABI change.
 
-- **npm channel**: `@downdraft/native-<platform>-<arch>` optional dependencies of `@downdraft/platform-native` carry the prebuilt cdylibs under `lib/`.
-- **GitHub-release channel**: `bun run fetch:native` inside `packages/platform-native` (it's a script on that package, also run by its `postinstall` — not a root script) downloads `downdraft-native-<platform>-<arch>.tar.gz` from the `native-v<version>` release and unpacks into each crate's staging dir.
-- **Local dev**: `bun run build:native` (root) builds the Cargo workspace via `scripts/build-native.mjs` — the only native toolchain needed is `cargo` (pinned by `rust-toolchain.toml`).
-- **Staging pitfall**: `build-native.mjs` passes `--target <host-triple>`, so artifacts land in `target/<triple>/<profile>/` — a bare `cargo build --release` (no `--target`) writes `target/release/` instead. Copying a `.so` into a crate `dist/` from the wrong dir silently stages a stale build (this once shipped an `libdowndraft_blitz_osr.so` missing `dd_osr_scroll_to` → blank windows). Prefer `bun run build:native`; if hand-staging, copy from `target/<triple>/release/`.
-- **Vendored deps**: `vendor/arboard` is a patched arboard 3.6.1 (X11 serve path: replies to UTF-8 MIME-alias targets like `text/plain;charset=utf-8` that TARGETS advertises — upstream only answers the exact stored atom, so Qt/Klipper requesters got NONE and the clipboard stayed stale). Pinned via `[patch.crates-io]` in the root Cargo.toml — it affects every workspace crate that uses arboard (blitz-osr `FlagShell`, `dd_window_*_clipboard`). If bumping arboard later, check whether upstream fixed `handle_selection_request` and drop the vendor dir.
-- **Debug native builds**: `build-native.mjs --debug` stages to `<dest>/<platform>-<arch>-debug/` — a sibling of the release dir, never an overwrite. Apps load debug artifacts only when launched with `DD_NATIVE_PROFILE=debug` (or `draft dev --native-debug`); release resolution never searches debug dirs, so a debug build cannot silently downgrade the runtime (a 318MB debug `libdowndraft_platform.so` once shipped to the release staging dir cost ~3× frame time — debug wgpu validates every call unoptimized). The loader warns when `DD_NATIVE_PROFILE=debug` resolves a release artifact.
-- CI: `.github/workflows/native.yml` builds the per-platform matrix and uploads bundles to the release; `publish.yml` repacks them into the npm platform packages via `scripts/stage-native-packages.mjs`.
+## What the platform provides
 
-`lib-paths.ts` resolves libraries via env override → crate `dist/` → `native/` → `native/<platform>-<arch>/` → workspace `target/` → `@downdraft/native-*` package → `<exe>/native/` → `/usr/local/lib`. With `DD_NATIVE_PROFILE=debug`, `<platform>-<arch>-debug/` and `target/debug` dirs are prepended; under release they are excluded.
+- **GPU** — the `wgpu` crate behind flattened `wgpu_shim_*` exports. `src/gpu/wgpu-wrapper.ts` and related files implement the WebGPU-shaped `GPU`, `GPUAdapter`, `GPUDevice`, `GPUQueue`, texture/buffer/encoder objects, and validation guards. `installGPU()` installs `navigator.gpu`; engine renderer code uses the standard-looking API rather than platform-specific calls.
+- **Windowing** — `winit` behind `dd_window_*`. `NativeWindow` runs the event loop, translates input into DOM-compatible events, implements `requestAnimationFrame`, handles close policy/interception, focus, visibility, fullscreen, theme, display metrics, clipboard, and window state. `NativeSurface` implements the engine `RenderSurface` contract plus a `GPUCanvasContext`-shaped `getContext("webgpu")`.
+- **Linux window identity/icons** — the window identity is the reverse-DNS-style desktop id when supplied. On Linux the window layer also binds `xdg_toplevel_icon_v1` directly when the compositor advertises it, supplying decoded pixel icons that winit 0.30 cannot send on Wayland; compositors without the protocol use the `app_id` → desktop-entry lookup.
+- **Images/canvas pieces** — the Rust `image` crate backs `createImageBitmap`; `installImagePolyfills()` installs `ImageBitmap`, `OffscreenCanvas`, `ImageData`, and related polyfills. cosmic-text backs the `ft_shim_*` text raster path.
+- **WGSL validation** — `dd_wgsl_validate` runs naga in-process for build/dev-time validation.
+- **Assets** — filesystem globbing backs `nativeGlob()`/`createGlob` where `import.meta.glob` is unavailable.
+- **Desktop integration** — optional/lazy FFI groups cover dialogs and notifications, native app menus where available, tray icons, close interception, window controls, and second-instance forwarding. Feature absence degrades to `null`/`false` or an in-window fallback rather than a hard dependency.
+- **MCP** — an in-process automation server when enabled; packaged builds strip it by default unless packaged with `--mcp`, and even then it is runtime-gated by `DOWNDRAFT_MCP=1`.
 
-### Runtime detection
+There is intentionally no `document` global. `RenderSurface` is the render-target abstraction.
 
-`packages/engine/core/src/platform/runtime.ts` provides `isBun`, `isDevMode`, `getHostCapabilities()`, and `getNativeHost()` for feature-detecting the runtime. Engine code should use these instead of `import.meta.env.DEV` or `typeof navigator !== "undefined"`.
+## Host boot order
 
-`packages/engine/core/src/platform/render-surface.ts` defines `RenderSurface` — the host-neutral render target (WebGPU context, dims, event target, pointer-lock). `AppRenderer`/`AppContext`/`startApp` use it; `NativeSurface` satisfies it.
+`createNativeHost()` (`packages/platform-native/src/native-host.ts`) is the canonical host constructor. Its important ordering is:
 
-**Shared GPU device across workers** (`@downdraft/platform-native` `gpu/`): wgpu handles are process-global — a worker can attach to the host device via `attachSharedDevice(handle, cells)` (non-owning view; worker `destroy()` never releases the native device). **Consumers must attach through `nativeHost.gpuShare.payload()`** — the `GpuShareBroker` owns THE cells set per device; calling `shareDevice()` per consumer clobbers `device.sharedState` so only the last consumer's cells get `writeDead()` on loss. Liveness propagates through the shared SAB cells — owner `pollLost`/`destroy()`/`markDeviceLost` all write them dead; workers must check `isValid()` before FFI calls (calling into a freed device is a UAF). Resource direction: worker→owner `exportGpuResource`/`exportCommandBuffer` (owner `importGpu*`/`importCommandBuffer`s into OWNING wrappers); owner→worker `borrowGpuTexture`/`borrowGpuBuffer` (worker wraps non-owningly — deferred-destroy applies, see html-ui's texBind/texAck). Ordered worker passes: `postPass` → `nativeHost.passMailbox` (`GpuPassMailbox`) → `AppRenderer` drains `"preSubmit"` into the frame batch and `"preUi"` ahead of the UI-composite submit — stale-tolerant, next-frame semantics, never rendezvous'd. `createGpuWorkerContext` is the conventional worker-side attach/detach prelude. Use for coarse subsystems (UI raster uploads, terrain bake, worker pass producers) — fine-grained per-pass splits lose to submission overhead, and one queue still serializes GPU work. `createDeviceStateCells` registers every cell set in a process-wide `LIVE_CELLS` set — teardown calls `retireAllSharedDevices()` (bounded detach wait) / `markAllSharedDevicesDead()` (sync kill-switch) against all of them without knowing who shared. Device loss currently means restart (`__ddRequestRestart`) — in-place worker reattachment is documented future work in `docs/site/src/content/docs/architecture/gpu-worker-reattach.md`.
+1. Reuse a live host under the dev shell, or adopt the early-host window/GPU parts if `early-host.ts` already created them.
+2. Install GPU/image/asset polyfills and resolve per-app storage. If requested, acquire the single-instance lock before mapping a second window.
+3. Create or adopt the `NativeWindow`, install lifecycle/error/window-state hooks, and start the event loop **before** waiting for the GPU. This keeps the window responsive while adapter acquisition and module initialization continue.
+4. Start `acquireAdapterAndDevice()` and host-services initialization so they overlap. Adapter selection is policy-driven; see [GPU Adapter Policy](/architecture/gpu-adapter-policy/).
+5. Install rAF and DOM polyfills before spawning workers.
+6. Await the adapter/device. Repoint globals if a fallback tier won on a secondary wgpu instance, install shader validation, create exactly one `GpuShareBroker` for the device, and create the `GpuPassMailbox`.
+7. Configure the surface with `RENDER_ATTACHMENT | COPY_DST | COPY_SRC`, install the pre-present readback hook, and attach the boot splash when appropriate.
+8. Initialize optional controller/secrets backends, create the typed `downdraft` bridge over host services, and start MCP when enabled.
+9. Register the host on `globalThis.__nativeHost` and attach it to the dev-shell session tracker when present.
 
-**Shutdown ordering (window close)** — workers must die before GPU handles are freed, or a worker inside a wgpu FFI call wedges teardown behind a synchronous native call (which also defeats the dev shell's force-exit timer — a real soft-lock). Canonical order: `retireAllSharedDevices()` first (raises detach flags → workers stop *starting* FFI calls), then `__ddSession.teardown()`/`sim.stop()` (graceful worker stop), then `host.destroy()`. `host.destroy()` is idempotent and marks all shared cells dead itself. Outside the dev shell nothing stopped sim workers historically — `runNativeAppModule` now stops `ctx.sim`/`createdSim` on close (via `stop()`/`shutdown()`); `SimWorker` declares optional `stop`/`shutdown`; `BaseWorkerHost`/`SandStepPool` workers are `unref()`ed so a leaked worker can't pin process exit.
+The host owns **the** process device. `AppRenderer` borrows it; it does not request a second device or reconfigure the same surface.
 
-### Runtime-specific import loaders
+Restart recovery is host-owned. `__ddRequestRestart` is a session restart under the dev shell; outside it, `native-restart.ts` performs a detached self-respawn. `window.location.reload()` is not a native recovery mechanism.
 
-`packages/engine/core/src/platform/bun-preload.ts` registers Bun plugin loaders for `?raw` and `?url` import suffixes, plus CSS imports — configured in root `bunfig.toml`, Bun-only. The Node+tsx path gets the same handling from `packages/platform-native/src/ffi/wgsl-loader.mjs` (passed via `NODE_OPTIONS=--import`); Deno has no loader hooks, so shared code must never depend on loader transforms.
+Teardown is ordered: retire shared GPU workers, stop workers/session work, dispose bridge/services/MCP, destroy the window/surface, destroy the device, and only then release the wgpu instance. If attached workers still exist, native handles may deliberately be leaked rather than freed under an in-flight FFI call.
 
-### Tri-runtime notes
+## Surface and frame semantics
 
-Native runs on three JS runtimes — **Bun** (default, `bun:ffi`), **Node+tsx** (`koffi`, `wgsl-loader.mjs`), **Deno** (`Deno.dlopen`, root `deno.json` + `--allow-all --unstable-sloppy-imports`). Steady-state perf is identical across runtimes (GPU + fixed-dt sim don't depend on the JS runtime); differences are boot time (~0.5–1.0s Bun, ~1.0s Node/Deno) and footprint (~520MB Bun / ~1.05GB Node / ~690MB Deno RSS on my-app). OSR (devtools/web overlays) is `modules/native-osr` — in-process WebGPU, no webviews.
+After each rAF dispatch the window auto-presents via `queueMicrotask` (DOM end-of-frame semantics), so bespoke render loops that never call `context.present()` still present. `present()` itself skips frames that acquired nothing or acquired-but-never-wrote. The written flag is flipped at `queue.submit()`, not at encode time, through `WgpuCommandBuffer.writeTargets`; a dropped, invalid, or abandoned buffer cannot mark a texture written.
 
-### Running the native entry (tri-runtime)
+**Frame-retention trap:** dirty-skip renderers rely on skipped frames never acquiring the swapchain. Any engine/module code that calls `context.getCurrentTexture()` unconditionally per frame — an auto-clear, a UI composite/blit — fabricates a frame and presents it over black. Use `context.peekCurrentTexture()` to join a frame that already exists. `viewportCount=0` + dirty-skip apps must pass `clearColor: null` so `AppRenderer`'s auto-clear does not acquire either.
 
-```bash
-# Bun (primary)
-bun run src/native-entry.ts
+## Desktop identity and storage identity
 
-# Node (tsx + wgsl/?raw loader)
-NODE_OPTIONS="--import ../../packages/platform-native/src/ffi/wgsl-loader.mjs" \
-  ../../node_modules/.bin/tsx src/native-entry.ts
+`appId` scopes storage (saves, cache, settings, window state, instance lock). `desktopAppId` is the window/desktop-entry identity and defaults to `appId`; use it when the packaged desktop-file id intentionally differs from the stable storage id. The distinction is documented in detail in [Engine Internals](/architecture/engine-internals/#per-app-storage-isolation). The dev shell's early boot reads `native.desktopAppId`/`native.appId` from `downdraft.config.json`, so keep config and entry values synchronized.
 
-# Deno (root deno.json import map mirrors tsconfig paths; sloppy imports for
-# extensionless/dir imports; requires --allow-all for FFI+workers+fs)
-deno run --config ../../deno.json --allow-all --unstable-sloppy-imports src/native-entry.ts
-```
+## Artifact distribution and resolution
 
-`deno.json` at the repo root is a generated import map mirroring `tsconfig.web.json` `paths` (`foo/*` → `dir/*` trailing-slash form, required for `@`-scoped aliases). Regenerate with `bun run gen:deno-import-map` whenever tsconfig paths change (CI checks it stays in sync). Known Deno limitation: basis-universal `?url` wasm imports resolve lazily with a disk fallback.
+Native binaries are not committed to the repository and consumers do not compile them by default:
 
-Verified on my-app (~20s steady state): all three runtimes boot the full stack — GPU via FFI, nested workers, MCP, saves, screenshots — and the sim holds its fixed 60t/s on each.
+- npm optional dependencies named `@downdraft/native-<platform>-<arch>` carry prebuilt release artifacts;
+- `bun run fetch:native` in `packages/platform-native` downloads the matching GitHub-release bundle into staging directories;
+- `bun run build:native` builds the Cargo workspace for local development;
+- CI builds the platform matrix and publish workflows repack artifacts into npm packages.
 
-Cross-runtime landmines:
-- **tsconfig `paths` are type-only, but tsx and Deno honor them at runtime.** The `"xxh3-ts"` alias maps to a `.d.ts` — under tsx/Deno `import "xxh3-ts"` loads the declaration file as an empty module. Runtime workarounds must use a subpath the alias doesn't cover (e.g. `require("xxh3-ts/index.js")`), never a bare specifier.
-- **CSS imports must stay out of shared modules** — `app-module.ts` runs on native where `.css` can't load (Deno has no loader hooks at all). There is no browser-only entry where CSS can load — keep `import "./x.css"` out of app code entirely.
-- **JSON imports need `with { type: "json" }`** for Deno (supported by Node ≥20, Vite, Bun, browsers).
-- **`node:module` imports must be lazy dynamic imports** in shared code (a static specifier resolves before runtime shims install).
-- **Node has no global `Worker`** — dom-polyfills wraps worker_threads on the main thread and `ffi/worker-bootstrap.mjs` re-installs the same wrapper inside workers for nested spawns.
-- **`__ddRequestFrame` prefers a renderer's own `renderOneFrame()`** over the inherited `AppRenderer.renderOnce()` — renderers that draw outside the AppRenderer frame graph (tto) would otherwise acquire-but-not-write the surface texture and starve the capture hook via the write-tracking present-skip.
+`ffi/lib-paths.ts` resolves libraries through env overrides, crate `dist/`/`native/` staging, workspace `target/`, npm platform packages, packaged `<exe>/native/`, and system paths. `DD_NATIVE_PROFILE=debug` prepends debug-artifact locations; release resolution never searches debug directories. Prefer `build-native.mjs` over manual copies: it uses explicit target triples, while a bare Cargo build writes to a different `target/release/` shape and is an easy way to stage stale artifacts.
 
-### wgpu validation notes
+## Source layout
 
-The Rust shim validates every `WGPUTextureFormat`/`WGPURenderPipelineDescriptor` enum value before calling into wgpu and returns NULL with an error log instead of aborting. Hardened call-sites: `wgpu-device.ts` counts only non-null vertex-buffer slots (sparse `buffers` arrays desynced the flat-descriptor walk); bind groups created with `hasDynamicOffset` layouts must be bound with a dynamic-offsets array (`setBindGroup(i, bg, [0])` — the shim plumbs them); `PostProcessStack` takes a `sceneFormat` option — apps whose scene pipelines target the surface format pass it (the default `rgba16float` requires HDR scene pipelines).
+Important TypeScript directories under `packages/platform-native/src/`:
 
-### App-side verification env vars
+| Path | Role |
+|---|---|
+| `ffi/` | runtime-neutral FFI, ABI handshake, library resolution, worker/loader shims |
+| `gpu/` | WebGPU wrapper, adapter policy/boot, shared-device protocol, pass mailbox |
+| `window/` | `NativeWindow`, `NativeSurface`, splash, input/event translation |
+| `dom/` | DOM-shaped event/worker/storage polyfills |
+| `bridge/` | `downdraft` HostAPI implementation, dialogs/menus/tray/settings/paths |
+| `services/` | `HostServices`, services worker, `HostSaveStore` |
+| `dev/` | dev shell, early host, HMR runtime, session tracker, devtools agent |
+| `mcp/` | native MCP HTTP server and artifact endpoints |
+| `osr/` | host side of Blitz-backed native OSR panels |
+| `webui/` | host facade for the heavyweight browser-backed UI tier |
 
-Per-app conventions seen in app repos (not engine-wide): `SCREENSHOT_FRAME=N` (auto-capture at frame N), `AUTO_EXIT=1` (exit after the shot), `DEBUGGER_AUTO_SHOW=1`, `DEBUGGER_PANEL=<id>` (panel ids: `console elements performance gpu` + provider ids `app sim memory render-graph materials doctor workers input postfx assets`).
+## Cross-runtime rules
 
+- Never assume `Bun.*`, `bun:ffi`, or `bun:test` in app/engine runtime code. Runtime-specific behavior belongs behind capability detection.
+- Shared modules must not statically import CSS or rely on bundler-only transforms.
+- JSON imports should use `with { type: "json" }` where a real module graph requires it.
+- Node has no global `Worker`; the native polyfills wrap `worker_threads`, and `ffi/worker-bootstrap.mjs` reinstalls the wrapper inside workers for nested spawns.
+- `node:module` and other runtime-specific built-ins must be lazy/dynamic in shared code.
+- TypeScript `paths` are type-level configuration but tsx/Deno may honor them at runtime; avoid aliases that resolve to declaration files.

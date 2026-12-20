@@ -29,10 +29,27 @@ FFI, and the network unless the runtime itself is launched restricted. See
   linux/win/mac (+android) by `native.yml` on release tags, and PR CI runs a
   cross-platform smoke suite (cli args, MCP transport, persistence) on
   Windows and macOS runners.
-- The full packaging matrix (`dir`/`deb`/`appimage`/`flatpak` ×
+- The full packaging matrix (`dir`/`deb`/`appimage`/`flatpak`/`rpm` ×
   bun/node/deno) is exercised on Linux; `node`/`deno` embedded-runtime
   packaging is Linux-only today — win/mac compile to Bun binaries.
 - Web UI backends: `cef` is the desktop default; `wpe` targets Linux/Android.
+- The GLES/virgl backend (`DOWNDRAFT_GPU_BACKEND=gl`) is experimental:
+  Wayland presentation works, but surface usages are clamped, view-format
+  reinterpretation is dropped (gamma shift on srgb views),
+  `captureScreenshot` is unavailable (no `COPY_SRC`), and feature coverage
+  is narrower than Vulkan.
+
+## GPU & software rendering
+
+WebGPU is required — there is no WebGL2 fallback (the engine depends on
+bindless arrays, storage buffers, compute passes, and GBuffer MRT). Machines
+without a working Vulkan/Metal/DX12 driver are served by the **software
+adapter** (llvmpipe/lavapipe — the "swiftshader" path), which the default
+`auto` adapter policy falls back to automatically. Software rendering is
+correct but slow: it is a CI/testing/degraded-mode path, not a performance
+target. Apps that would rather fail than degrade set
+`"gpu": { "mode": "performance" }` in `downdraft.config.json`; see
+[Configuration](/reference/configuration/) for the full policy.
 
 ## Desktop-app gaps
 
@@ -56,6 +73,26 @@ The desktop surface (windows, menus, tray, dialogs, settings — see
 - **IME is commit-only** — editable focus arms native text input and
   anchors the candidate window, but preedit/marked text isn't rendered.
 
+## Feature implementation gaps
+
+These APIs exist but have incomplete implementations today:
+
+- **Spatial audio attenuation is not implemented.** Sources and listeners
+  carry positions and distance-model fields, but the Kira backend does not
+  yet compute distance attenuation or automatic panning from them. Apps can
+  still set volume/pan explicitly. Mixer effects are also stubbed in the
+  Kira backend (`addEffect` returns `-1`).
+- **The core particle GPU-compute path is not a complete rendering path.**
+  `useGPUCompute: true` updates GPU state but the stock renderer reads the
+  CPU particle buffer, so compute-only particles do not appear. Use the CPU
+  simulation path or treat the compute passes as building blocks (the
+  `weatherfx` library has the complete GPU implementation).
+- **Animation transition `exitTime` is metadata only.** It is stored on
+  transitions but not evaluated by the state machine.
+- **`draft debug` is a diagnostic shell, not an app launcher.** Use
+  `draft dev` for interactive debugging or `draft release --mode=debug`
+  for a debug build.
+
 ## Package size
 
 Claims of "tens of megabytes" refer to **Bun-compiled** builds. A
@@ -77,6 +114,11 @@ double the Bun footprint. Android APKs embed libnode similarly.
 - **Shared WASM state in tests**: `bun test` must run with `--isolate` —
   without it, module/GC state shared across spec files corrupts the rapier
   WASM instance mid-step (this is why `bun run test` sets it).
+- **AOT packaging is hardware-GPU-only**: `--aot` at the packager level is
+  experimental, and on Linux the AOT runtime's `PR_SET_MDWE` hardening
+  refuses new executable memory — in-process GPU driver JITs break under it
+  (Mesa llvmpipe/lavapipe **crash**). Bytecode embedding is the default and
+  the better risk/benefit tradeoff.
 - **Deprecated command removals**: `draft build|dist|export|mobile|
   build-apps` are removed — use `draft release` stages (see
   [CLI reference](/reference/cli/)).

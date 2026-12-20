@@ -1,140 +1,168 @@
 # Development Setup
 
-How to get the engine repo and an app (e.g. **my-app**) running locally.
+This is the canonical setup guide for working on the DownDraft engine repository. If you only want to build an app, start with the [installation guide](https://downdraft.dev/getting-started/installation/) instead — apps are separate npm projects and do not require cloning this repository.
 
 ## Prerequisites
 
+Required:
+
 - **git** and **curl**
-- **Bun** — the repo's package manager, test runner, and default JS runtime:
+- **Bun** — package manager, test runner, script runner, and default JavaScript runtime:
 
   ```bash
   curl -fsSL https://bun.sh/install | bash
   ```
 
-- **A graphical session** for `draft dev` (it opens a real winit window over
-  X11/Wayland). On a headless box use the e2e tests instead, or set
-  `DOWNDRAFT_GPU=swiftshader` for CPU rendering.
-- **Rust/cargo** — *optional for running apps, required for Rust-side
-  development*. Normal setup uses prebuilt binaries (fetched below); you only
-  need the toolchain to modify crates under `native/` dirs or when no prebuilt
-  bundle exists for your platform. See "Building the native libraries".
+- **A graphical session** for interactive `draft dev` runs. The runtime opens a real winit window over X11/Wayland, macOS, or Windows. For headless verification, use the test suite with software rendering.
 
-## 1. Engine install
+Optional:
+
+- **Rust/cargo** — only required when changing crates under `packages/*/native*/`, when a prebuilt native artifact is unavailable, or when cross-compiling. The repository pins the toolchain in `rust-toolchain.toml`.
+- Linux native-build dependencies:
+
+  ```bash
+  sudo apt-get install build-essential pkg-config python3 \
+    libasound2-dev libudev-dev libwayland-dev libxkbcommon-dev
+  ```
+
+## 1. Clone and install
 
 ```bash
-git clone git@github.com:knackstedt/downdraft.git
+git clone https://github.com/knackstedt/downdraft.git
 cd downdraft
 bun install
 ```
 
-The `@downdraft/platform-native` postinstall automatically downloads the
-prebuilt native cdylibs (`downdraft-native-<platform>-<arch>.tar.gz`) from the
-`native-v<version>` GitHub release — no Rust toolchain required. If the fetch
-is skipped (offline, missing release artifact), run it manually:
+The `@downdraft/platform-native` install step downloads the SHA-256-verified prebuilt native libraries for your platform from the matching `native-v<version>` GitHub release. If the download is unavailable or you need local Rust changes:
 
 ```bash
-bun run fetch:native   # in packages/platform-native
-# or build from source instead:
-bun run build:native   # requires cargo — see next section
-```
+# Retry the prebuilt fetch
+cd packages/platform-native
+bun run fetch:native
 
-### Building the native libraries (Rust)
-
-The Rust cdylibs (`libdowndraft_platform`, audio, physics, blitz, devtools,
-controller, secrets) live in the root Cargo workspace under `packages/*/native*/`.
-Install the toolchain and system deps, then build:
-
-```bash
-# Toolchain — rust-toolchain.toml pins the channel, so plain `cargo` picks it up
-curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
-
-# Linux system deps (same set CI installs in native.yml):
-#   pkg-config deps for the -sys crates (cpal→alsa, gilrs→libudev,
-#   winit→wayland/xkbcommon); cc for linking; python3 for stylo's mako codegen
-sudo apt-get install build-essential pkg-config python3 \
-  libasound2-dev libudev-dev libwayland-dev libxkbcommon-dev
-
-# Build all crates for the host (release) and stage into <crate>/dist/
+# Or build every native crate from source, from the repository root
 bun run build:native
-# or a subset / different flavor:
+
+# Build one crate or a non-host target
 node scripts/build-native.mjs --pkg=downdraft-platform --debug
-node scripts/build-native.mjs --target=x86_64-pc-windows-msvc   # cross-compile
+node scripts/build-native.mjs --target=x86_64-pc-windows-msvc
 ```
 
-Locally built libs land in `dist/` dirs that `lib-paths.ts` searches *before*
-the fetched `native/<platform>-<arch>/` copies, so your changes take effect
-immediately on the next launch. Cross-compiles and Android builds need extra
-targets (`rustup target add <triple>`) and, for Android, the NDK — see
-`AGENTS.md`.
+Locally built libraries are staged in each crate's `dist/` directory and take precedence over downloaded artifacts on the next launch.
 
-## 2. Clone an app into `games/`
+## 2. Repository layout
 
-Apps are separate repos that consume `@downdraft/*` packages. By convention
-they're cloned under `games/` in this repo (the whole directory is gitignored).
+```text
+packages/
+  engine/             @downdraft/engine — ECS, renderer, app bootstrap, libraries, modules
+  cli/                @downdraft/cli — the draft command
+  platform-native/    native runtime host and Rust platform cdylib
+  devtools/           GPU-rendered devtools surface
+  android-shell/      native Android shell
+  node-mobile/        embedded-libnode recipe for mobile
+  native-*/           per-platform prebuilt binary packages
+dev/
+  apps/               tracked runnable fixtures and acceptance apps
+  harnesses/          manual non-app harnesses
+  tools/              development generators and utilities
+tests/                automated integration/e2e tests and fixtures
+docs/site/            Astro Starlight documentation site
+games/                optional local app clones (gitignored; not required)
+```
+
+`dev/apps/desktop-demo` is the reference desktop fixture. `dev/apps/packaging-smoke` is the packaging acceptance fixture. Apps external to this repository consume published `@downdraft/*` packages and are not committed here.
+
+## 3. Run a fixture
+
+```bash
+cd dev/apps/desktop-demo
+bun run dev
+```
+
+Useful variations:
+
+```bash
+bunx draft dev --runtime=node  # Node+tsx host
+bunx draft dev --runtime=deno  # Deno host
+bunx draft dev --no-hmr        # direct entry boot without the dev shell
+bunx draft dev --devtools-agent # inject the CDP/devtools agent
+bunx draft devtools            # standalone devtools viewer
+```
+
+A successful boot installs the GPU/image/asset/DOM bindings, acquires a swapchain, initializes the renderer, and registers the MCP automation endpoint. Press **F12** for the embedded devtools overlay.
+
+## 4. Work with an external app checkout
+
+By convention, external app repositories can be cloned under the gitignored `games/` directory:
 
 ```bash
 mkdir -p games
-git clone git@github.com:knackstedt/my-app.git games/my-app
-```
-
-A directory counts as an app when it has `downdraft.config.json` or
-`src/native-entry.ts`.
-
-## 3. Install the app
-
-`bun install` in the app resolves `@downdraft/*` from the published npm
-packages, and the installed `@downdraft/cli` provides the
-`node_modules/.bin/draft` shim:
-
-```bash
-cd games/my-app && bun install
-```
-
-To run an app against unpublished engine changes, use `bun link`:
-
-```bash
-cd packages/engine && bun link          # register the local package
-cd ../../games/my-app && bun link @downdraft/engine
-```
-
-Re-link after any `bun install` inside the app (bun will have reverted the
-links to npm copies).
-
-## 4. Run my-app
-
-```bash
+git clone <app-repository-url> games/my-app
 cd games/my-app
-draft dev          # native window + tiered HMR (default)
-# or:
-bun run dev        # same thing
-bun run src/native-entry.ts   # direct boot, no dev shell / no HMR
+bun install
+bunx draft dev
 ```
 
-Other runtimes for the dev shell: `draft dev --runtime=node` (tsx + koffi) or
-`--runtime=deno`. Success looks like: `bindings installed (gpu, image, assets,
-dom)` → `first swapchain acquire ok` → `app-renderer initialized` → MCP
-automation harness registered.
+A directory is treated as an app when it contains `downdraft.config.json` or `src/native-entry.ts`.
 
-## 5. Verify / test
+Published apps resolve `@downdraft/*` from npm. To test unpublished engine changes, link the package you are changing:
 
 ```bash
-bun run draft:test -- --app my-app          # e2e smoke via MCP harness
-DOWNDRAFT_GPU=swiftshader bun test --conditions=downdraft-source tests/e2e/my-app-smoke.spec.ts  # headless
-bun run tsc        # engine typecheck
+cd packages/engine
+bun link
+
+cd ../../games/my-app
+bun link @downdraft/engine
+```
+
+Re-run the app-side `bun link @downdraft/<pkg>` after any app-level `bun install`, because installing dependencies can replace links with npm copies. Repeat the link pair for `@downdraft/platform-native`, `@downdraft/cli`, or other packages when needed.
+
+## 5. Verify changes
+
+```bash
+bun run test       # unit/integration suite with required isolation + source conditions
+bun run tsc        # engine and tracked fixture typechecks
+bun run tsc:e2e    # e2e spec typecheck
 bun run lint       # oxlint
 ```
 
+End-to-end smoke tests:
+
+```bash
+# Software rendering; suitable for CI/headless machines
+bun run draft:test -- --renderer=cpu
+
+# Hardware GPU
+bun run draft:test -- --renderer=gpu
+
+# Show the window while debugging
+bun run draft:test -- --headed
+```
+
+Rust-side validation:
+
+```bash
+cargo check --manifest-path packages/platform-native/native-rs/Cargo.toml
+```
+
+Do not use plain `bun test` for the full suite: the root `test` script supplies required flags such as `--isolate` and `--conditions=downdraft-source`.
+
+## 6. Documentation site
+
+```bash
+cd docs/site
+bun install
+bun run dev       # local documentation server
+bun run build     # production build / validation
+```
+
+Sidebar entries are explicit in `docs/site/astro.config.mjs`; add new pages there when creating documentation.
+
 ## Troubleshooting
 
-- **`draft` not found**: run `bun install` in the app — the installed
-  `@downdraft/cli` provides the `node_modules/.bin/draft` shim — or invoke the
-  CLI via the root `node_modules/.bin/draft`.
-- **Native lib load errors**: binaries aren't committed — check
-  `packages/platform-native/native/<platform>-<arch>/` exists; if not, run
-  `bun run fetch:native` or `bun run build:native`.
-- **App resolves npm `@downdraft/*` instead of the local engine**: you ran
-  `bun install` in the app after `bun link` — re-run `bun link @downdraft/<pkg>`
-  in the app.
+- **`draft` is not found** — run commands through `bun run` in a package that has a script, use `bunx draft`, or invoke `node_modules/.bin/draft` after `bun install`.
+- **Native library load errors** — confirm `packages/platform-native/native/<platform>-<arch>/` exists; rerun the fetch or build from source.
+- **The app uses npm packages instead of local changes** — re-run `bun link @downdraft/<pkg>` in the app after installing dependencies.
+- **No display or unstable GPU** — use the test harness with software rendering (`--renderer=cpu` or `DOWNDRAFT_GPU=swiftshader`) rather than interactive `draft dev`.
 
-For engine internals (module contracts, SAB protocols, packaging, Android),
-see `AGENTS.md`.
+For deeper contributor-facing architecture notes and agent rules, see [`AGENTS.md`](./AGENTS.md).

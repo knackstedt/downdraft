@@ -1,9 +1,15 @@
 ---
 title: Porting to the App Surface
-description: Migrate a DownDraft project from the Game* vocabulary to the neutral App* APIs, and adopt the desktop-app features (windows, menus, tray, dialogs, settings, damage-driven rendering).
+description: Migration reference for the Game* → App* rename, with an adoption checklist for the desktop-app features
 ---
 
-DownDraft's public surface was renamed from `Game*` to `App*` in a single breaking release (no compatibility aliases). This guide is the migration path: a rename map for the mechanical part, then a checklist for adopting the new desktop-app capabilities.
+DownDraft's public surface was renamed from `Game*` to `App*` in a single
+breaking release (no compatibility aliases). This page is the migration
+reference: a rename map for the mechanical part, then a checklist for
+adopting the desktop-app capabilities the rename shipped with. Feature
+details are intentionally not repeated here — follow the links into
+[Desktop Applications](/guides/desktop-apps/) and
+[App Modules](/guides/app-modules/).
 
 ## Rename map
 
@@ -87,15 +93,22 @@ The `dd_pad_*` FFI symbol names are unchanged.
 | `DD_GAME_DIR` | `DD_APP_DIR` |
 | `resolveGameDir` / `findGameDirUpward` / `isGameDir` / `readGameConfig` | `resolveAppDir` / `findAppDirUpward` / `isAppDir` / `readAppConfig` |
 
-Project dirs resolve `dev/apps/<name>` → `games/<name>`.
+Project dirs resolve `dev/apps/<name>` inside the engine repo, or any
+standalone app repo outside it.
 
 ### Preserved on purpose
 
-`navigator.getGamepads`, `XRInputSource.gamepad`, `GamepadEvent`, gilrs/winit type names, `GameCube`/`GameActivity`, game-domain data fields (`gameOver`, `gameplay`), and the MCP *tool* names (`get_player_state`, `inject_input`, …) kept their vocabulary — they're web/platform names, not ours.
+`navigator.getGamepads`, `XRInputSource.gamepad`, `GamepadEvent`,
+gilrs/winit type names, `GameCube`/`GameActivity`, game-domain data fields
+(`gameOver`, `gameplay`), and the MCP *tool* names (`get_player_state`,
+`inject_input`, …) kept their vocabulary — they're web/platform names, not
+ours.
 
 ## Adoption checklist
 
-Renames get the project compiling; these adopt the new capabilities. Check `dev/apps/desktop-demo` — the tracked reference app — for a working example of every row, driven end-to-end by `tests/e2e/desktop-demo-smoke.spec.ts`.
+Renames get the project compiling; these steps adopt the new capabilities.
+`dev/apps/desktop-demo` in the engine repo is the reference app for every
+row, driven end-to-end by `tests/e2e/desktop-demo-smoke.spec.ts`.
 
 | App | Neutral rename | `appId` + `downdraft.paths`/`settings` | Window model (`AppWindow`, close veto) | `setMenu` + in-window fallback | Tray (`downdraft.tray`) | `onSecondInstance` | `damageOnly` render | `DD_DIALOGS_MOCK` in tests |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -103,35 +116,37 @@ Renames get the project compiling; these adopt the new capabilities. Check `dev/
 | salticus | ☐ | ☐ | ☐ | ☐ | ☐ | ☐ | ☐ | ☐ |
 | cruiser | ☐ | ☐ | ☐ | ☐ | ☐ | ☐ | ☐ | ☐ |
 
-### 1. Lifecycle & windows
+What each column means:
 
-- `runNativeAppModule(module, { title, appId })` — `appId` (e.g. `downdraft-myapp`) is required for per-app storage and window-state persistence; `singleInstance:true` is required only for apps that want single-instance behavior.
-- `closePolicy: "lastWindow"` (default) quits when the last window closes; `"explicit"` hides the window so tray-resident apps stay alive until `downdraft.quit()`.
-- `onCloseRequest: (win) => boolean | Promise<boolean>` — return `false` to veto (unsaved-changes prompts). Lower level: `window.setCloseIntercept(true)` + a cancelable `"closerequest"` event.
-- `AppWindow.primary()` / `list()` / `create(opts)` — uniform runtime controls (`setTitle`, `setSize`, `minimize`, `maximize`, `setAlwaysOnTop`, `setFullscreen`, `requestAttention`, …) on the primary (handle 0) and secondary windows.
+1. **Neutral rename** — the mechanical rename map above is fully applied.
+2. **`appId` + paths/settings** — `runNativeAppModule(module, { title, appId })`
+   passes a unique `appId` (e.g. `downdraft-myapp`); `desktopAppId` supplies
+   a distinct Linux desktop-file identity when the packaged id differs.
+   Storage uses `downdraft.paths` (`configDir`/`dataDir`/`cacheDir`) and
+   `downdraft.settings` instead of hand-rolled files. Details:
+   [App Modules](/guides/app-modules/), [Desktop Applications](/guides/desktop-apps/).
+3. **Window model** — runtime window control goes through `AppWindow`
+   (`primary()`/`list()`/`create()`); close semantics use
+   `closePolicy` + the `onCloseRequest` veto rather than ad-hoc close
+   handling.
+4. **Menus** — `downdraft.setMenu(model)` with the kit
+   `menuBar({ model })` fallback rendered in-window when it returns
+   `"inwindow"` (Linux/Android, or `DD_MENU=inwindow`).
+5. **Tray** — tray-resident apps use `downdraft.tray?.create(...)` paired
+   with `closePolicy: "explicit"`.
+6. **Second instance** — single-instance apps handle forwarded launches
+   with `downdraft.onSecondInstance` (requires the `singleInstance` opt-in
+   in both the boot options and `downdraft.config.json`).
+7. **`damageOnly` render** — UI-driven apps render with
+   `damageOnly: true` (and `setViewportCount(0)` when panels are the whole
+   picture) so idle CPU stays near zero.
+8. **`DD_DIALOGS_MOCK` in tests** — e2e specs exercise dialogs through the
+   mock path instead of real pickers.
 
-### 2. Menus, tray, dialogs, notifications, theme
+## Testing the port
 
-- `downdraft.setMenu(model)` → `"native" | "inwindow" | "unavailable"`. On `"inwindow"` (Linux/Android, or `DD_MENU=inwindow`) mount the kit `menuBar({ model })` inside your html-ui doc — picks arrive through `onMenuAction` either way.
-- `downdraft.tray?.create({ icon, tooltip, menu })` — Windows/macOS native, Linux via StatusNotifierItem/DBus (`false` when no SNI watcher). Tray picks arrive on `onMenuAction` as `"tray:<id>"` and stripped via `tray.onAction`. Pair with `closePolicy:"explicit"` for background apps.
-- `downdraft.showOpenDialog` / `showSaveDialog` / `showMessageBox` — real `rfd` dialogs; `DD_DIALOGS_MOCK=1` resolves them synchronously in tests.
-- `downdraft.notify({ title, body })` — desktop notifications where a backend exists.
-- `downdraft.getTheme()` / `onThemeChanged(cb)` — `"light" | "dark" | "unknown"`.
-
-### 3. Second-instance forwarding
-
-- With `singleInstance:true`, a second launch forwards `{argv, cwd}` to the primary over `<configDir>/instance.sock` (named pipe on Windows) instead of starting independently — handle file-open-on-relaunch via `downdraft.onSecondInstance(({ argv, cwd }) => …)`. The primary raises/focuses itself by default (`focusOnSecondInstance:false` opts out). `DOWNDRAFT_MULTI_INSTANCE=1` and deterministic mode bypass the lock.
-
-### 4. Settings & paths
-
-- `downdraft.paths` → `{ configDir, dataDir, cacheDir }` (XDG split on Linux, `%APPDATA%`/`%LOCALAPPDATA%` on Windows, `~/Library` on macOS).
-- `downdraft.settings` → typed KV persisted to `<configDir>/settings.json`: `get<T>(key, fallback)`, `set(key, value)`, `watch(key, cb)`, `flush()`.
-
-### 5. Damage-driven rendering
-
-- `new AppRenderer(canvas, { mode: "2d", damageOnly: true })` — skips surface acquire/submit/present on undamaged ticks and parks rAF on a keepalive (`damageIdleFps`, default 20Hz, `0` = full sleep). UI apps idle near zero CPU; `renderer.requestFrame()` and every input/damage source re-arm immediately.
-- For UI-only apps: `renderer.setViewportCount(0)` after construction — the html-ui panels are the whole picture.
-
-## Testing
-
-`draft test --app=<name>` runs `tests/e2e/<name>-smoke.spec.ts` through the standard MCP harness (`launchApp`). The desktop-demo spec is the canonical example: menu backend, close veto, second-instance forwarding, idle pump counters, theme, settings, and `DD_DIALOGS_MOCK` dialogs — see `tests/e2e/desktop-demo-smoke.spec.ts`.
+`draft test --app=<name>` runs `tests/e2e/<name>-smoke.spec.ts` through the
+standard MCP harness (`launchApp`). The desktop-demo spec is the canonical
+example: menu backend, close veto, second-instance forwarding, idle pump
+counters, theme, settings, and `DD_DIALOGS_MOCK` dialogs — see
+`tests/e2e/desktop-demo-smoke.spec.ts` in the engine repo.

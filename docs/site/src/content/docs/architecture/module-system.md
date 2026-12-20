@@ -11,8 +11,8 @@ The engine is a **single npm package**, `@downdraft/engine` (manifest at `packag
 
 Architecturally the engine is split into **core + libraries** (standard engine building blocks, used directly by apps) vs **modules** (opt-in app features with lifecycle + typed DI + diagnostics). Core also includes animation and particles subsystems directly.
 
-- **Engine libraries** (imported as `@downdraft/engine/libraries/<name>`, located in `packages/engine/libraries/`): directories that export classes/functions without a module lifecycle. Apps can either import and wire these directly, or declare them via `EngineLibrary` descriptors in `AppModule.libraries[]` for auto-wiring (SAB allocation, sim system creation, renderer pass creation, typed DI tokens). Engine libraries: asset-browser, audio-kira, blitz-ui, character, devtools, entities, controller, gaussian-splats, gpu-kernels, html-ui-kit, inspectable, lighting, marching-cubes, models, navmesh, networking, pathfinding-2d, persistence, physics-native, physics-rapier, postfx, recast, sand, stickman, surface-nets, water, weather, weatherfx.
-- **Engine modules** (imported as `@downdraft/engine/modules/<name>`, located in `packages/engine/modules/`): directories that implement the `Module` or `RendererModule` interface with a `register()` lifecycle + typed DI. Engine modules: camera-controls, controller-ui, devtools, editor, html-ui, mcp, movement-2d, movement-3d, native-osr, sailing, terrain, vitals, xr.
+- **Engine libraries** (imported as `@downdraft/engine/libraries/<name>`, located in `packages/engine/libraries/`): directories that export classes/functions without a module lifecycle. Apps can either import and wire these directly, or declare them via `EngineLibrary` descriptors in `AppModule.libraries[]` for auto-wiring (SAB allocation, sim system creation, renderer pass creation, typed DI tokens). Engine libraries: asset-browser, audio-kira, blitz-ui, character, controller, devtools, entities, game-world, gaussian-splats, gpu-kernels, html-ui-kit, inspectable, lighting, marching-cubes, models, navmesh, networking, pathfinding-2d, persistence, physics-native, physics-rapier, postfx, recast, sand, stickman, surface-nets, water, weather, weatherfx, webui.
+- **Engine modules** (imported as `@downdraft/engine/modules/<name>`, located in `packages/engine/modules/`): directories that implement the `Module` or `RendererModule` interface with a `register()` lifecycle + typed DI. Engine modules: camera-controls, controller-ui, debug, editor, html-ui, mcp, movement-2d, movement-3d, native-osr, sailing, terrain, vitals, webui, xr. (`debug` is the devtools data/backend module — the visible devtools overlay is the separate `@downdraft/devtools` package; see [Native DevTools](/architecture/devtools/).)
 - **App modules** (e.g. namespace `@my-app/module-*`, located in an app repo's `modules/` dir): app-specific features with a module lifecycle. Examples: crafting, inventory, buoyancy, collision, wildlife.
 - **App libraries** (e.g. namespace `@my-app/library-*`, located in an app repo's `libraries/` dir): app-specific pure libraries without a module lifecycle. Examples: boats, economy, fishing, items, survival.
 
@@ -23,7 +23,7 @@ Apps declare their renderer-side bootstrap as a `AppModule` and call `startApp()
 ```ts
 startApp({
   libraries: [WaterLib],                    // engine library descriptors
-  renderer: (canvas) => new WebGPURenderer(canvas),
+  renderer: (surface) => new AppRenderer(surface),
   sim: (seed) => new SimWebWorker(seed?.libraryBuffers),
   simConfig: { seed: 12345, appmode: 0, rules: {} },
   events: { weather_changed: (data, ctx) => store.setWeather(data) },
@@ -64,7 +64,7 @@ No engine package depends on any app package (verified). The `entities` library 
 
 ### Visual Test Bench
 
-A graphical test program for visually verifying engine effects and systems: a native html-ui menu of minimal tests, each owning its renderer (disposed + recreated on switch). Add tests as `src/tests/<category>/<name>.test.ts` in an app repo calling `registerTest()` — Vite glob auto-discovers them (`VisualTest { id, name, category, createRenderer(canvas), getControls?() }`). Built-ins cover navmesh debug viz and the full PostProcessStack effect chain.
+A graphical test program for visually verifying engine effects and systems: a native html-ui menu of minimal tests, each owning its renderer (disposed + recreated on switch). Add tests as `src/tests/<category>/<name>.test.ts` in an app repo calling `registerTest()` — Vite glob auto-discovers them (`VisualTest { id, name, category, createRenderer(surface), getControls?() }`). Built-ins cover navmesh debug viz and the full PostProcessStack effect chain.
 
 Related manual rigs under `dev/harnesses/`: `ui-bakeoff` (the framework comparison that picked Blitz) and `component-kit` (live html-ui-kit widget gallery — `bun run dev/harnesses/component-kit/main.ts`, `KIT_SELFTEST=1` for scripted assertions).
 
