@@ -1,0 +1,23 @@
+{
+  "name": "@downdraft/native-webui-cef-linux-x64",
+  "version": "0.14.1",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/knackstedt/downdraft.git",
+    "directory": "packages/native-webui-cef-linux-x64"
+  },
+  "description": "Optional CEF/Chromium webview runtime for Downdraft webui (linux x64)",
+  "license": "MIT",
+  "os": [
+    "linux"
+  ],
+  "cpu": [
+    "x64"
+  ],
+  "files": [
+    "lib/"
+  ],
+  "publishConfig": {
+    "access": "public"
+  }
+}

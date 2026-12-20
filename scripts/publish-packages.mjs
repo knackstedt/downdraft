@@ -88,7 +88,7 @@ function visit(name) {
   if (seen.has(name) || !pkgs.has(name)) return;
   seen.add(name);
   const { pkg } = pkgs.get(name);
-  ["dependencies", "peerDependencies"].forEach((field) => {
+  ["dependencies", "peerDependencies", "optionalDependencies"].forEach((field) => {
     for (const dep of Object.keys(pkg[field] ?? {})) visit(dep);
   });
   order.push(name);

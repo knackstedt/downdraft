@@ -157,8 +157,10 @@ fn opt_bool(json: &str, key: &str) -> Option<bool> {
 static INITIALIZED: AtomicBool = AtomicBool::new(false);
 
 /// Where libcef.so + resources live at runtime. Resolution order:
-/// opts.cefDir → DD_CEF_RUNTIME_DIR (build-time vendored prefix) → the
-/// directory containing this cdylib (packaged/staged layout).
+/// opts.cefDir → DD_CEF_RUNTIME_DIR → a complete runtime beside this cdylib
+/// (packaged/staged layout) → the build-time vendored prefix. The sibling
+/// wins over the compiled-in developer path so a packaged artifact cannot
+/// silently pick up a stale checkout-local CEF tree.
 fn resolve_cef_dir(opts: &str) -> PathBuf {
     if let Some(d) = opt_str(opts, "cefDir") {
         if !d.is_empty() {
@@ -170,12 +172,18 @@ fn resolve_cef_dir(opts: &str) -> PathBuf {
             return PathBuf::from(d);
         }
     }
+    // Sibling of the loaded cdylib — find our own path via /proc/self/maps.
+    let sibling = self_dir();
+    if let Some(dir) = sibling.as_ref() {
+        if dir.join("libcef.so").exists() {
+            return dir.clone();
+        }
+    }
     let built = env!("DD_CEF_RUNTIME_DIR");
     if !built.is_empty() && PathBuf::from(built).exists() {
         return PathBuf::from(built);
     }
-    // Sibling of the loaded cdylib — find our own path via /proc/self/maps.
-    self_dir().unwrap_or_else(|| PathBuf::from("."))
+    sibling.unwrap_or_else(|| PathBuf::from("."))
 }
 
 /// Directory containing this .so — the layout build-native.mjs and the
@@ -674,6 +682,28 @@ wrap_client! {
 // App — browser-process role: command-line hygiene for software OSR.
 // ---------------------------------------------------------------------------
 
+#[cfg(target_os = "linux")]
+fn prefer_x11_ozone(cmd: &mut CommandLine) {
+    // Chromium's default headless ozone/Vulkan path asks NVIDIA for
+    // VK_EXT_headless_surface, which consumer NVIDIA Vulkan drivers do not
+    // expose; ANGLE initialization then fails inside the in-process GPU
+    // service and can take the embedder down with it. Linux desktops almost
+    // always have Xwayland available even in a Wayland session, and CEF OSR
+    // only needs the display for GL/Vulkan object backing — it never shows
+    // a Chromium window. Prefer x11 when DISPLAY exists. An explicit
+    // embedder/user choice always wins.
+    if std::env::var_os("DISPLAY").is_none() {
+        return;
+    }
+    let name = cef_str("ozone-platform");
+    if cmd.has_switch(Some(&name)) == 0 {
+        cmd.append_switch_with_value(Some(&name), Some(&cef_str("x11")));
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn prefer_x11_ozone(_cmd: &mut CommandLine) {}
+
 wrap_app! {
     struct BrowserApp {}
 
@@ -686,6 +716,7 @@ wrap_app! {
             // Software OSR — no GPU process, CPU OnPaint buffers. These
             // apply to browser + subprocess launches alike.
             let Some(cmd) = command_line else { return };
+            prefer_x11_ozone(cmd);
             for sw in [
                 "disable-gpu",
                 "disable-gpu-compositing",
@@ -696,10 +727,21 @@ wrap_app! {
                 "disable-features=AudioServiceOutOfProcess",
                 // Software WebGL — OSR has no GPU process, but pages still
                 // want canvas3d (maps, players). SwiftShader covers it.
+                // Use SwiftShader for every GL implementation, not merely
+                // the WebGL fallback: the "swiftshader-webgl" mode still
+                // initializes the host NVIDIA GL stack for compositing/copy
+                // paths, and NVIDIA 595.x's shader compiler can crash inside
+                // Chromium GPU worker threads on complex pages.
                 "enable-unsafe-swiftshader",
             ] {
                 cmd.append_switch(Some(&cef_str(sw)));
             }
+            // Valued switches must go through append_switch_with_value —
+            // append_switch("use-angle=…") stores the "=" form as the key
+            // and Chromium never recognizes it. Do not set use-gl here:
+            // modern Chromium requires ANGLE and treats an explicit use-gl
+            // override as a graphics-stack configuration escape hatch.
+            cmd.append_switch_with_value(Some(&cef_str("use-angle")), Some(&cef_str("swiftshader")));
         }
     }
 }

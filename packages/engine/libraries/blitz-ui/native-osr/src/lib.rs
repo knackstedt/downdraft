@@ -1387,7 +1387,11 @@ fn write_bound_frame_banded(d: &mut OsrDoc, rect: [u32; 4]) -> c_int {
     // the union got uploaded every time, negating the banding entirely.
     // Rows outside the header rect still land in the same transaction, so
     // whenever the messages are processed their content is already correct.
-    let header_rect = if bands.len() > 1 { *bands.last().unwrap() } else { rect };
+    let header_rect = if bands.len() > 1 {
+        *bands.last().unwrap()
+    } else {
+        rect
+    };
     if write_bound_header(d, header_rect) != 0 {
         return -3;
     }

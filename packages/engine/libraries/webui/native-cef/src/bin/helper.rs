@@ -40,6 +40,23 @@ fn uf(s: CefStringUserfree) -> String {
     CefString::from(&s).to_string()
 }
 
+#[cfg(target_os = "linux")]
+fn prefer_x11_ozone(cmd: &mut CommandLine) {
+    // Subprocesses inherit the browser command line, but CEF may construct
+    // utility-process command lines before the browser app's hook has run.
+    // Mirror the embedder-side Linux workaround here; see lib.rs for why.
+    if std::env::var_os("DISPLAY").is_none() {
+        return;
+    }
+    let name = cef_str("ozone-platform");
+    if cmd.has_switch(Some(&name)) == 0 {
+        cmd.append_switch_with_value(Some(&name), Some(&cef_str("x11")));
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn prefer_x11_ozone(_cmd: &mut CommandLine) {}
+
 // ---------------------------------------------------------------------------
 // __ddSend — the V8 function page code calls (shim: downdraft.postMessage).
 // Sends "dd:msg" [json] to the browser process.
@@ -250,9 +267,18 @@ wrap_app! {
             command_line: Option<&mut CommandLine>,
         ) {
             let Some(cmd) = command_line else { return };
-            for sw in ["disable-gpu", "disable-gpu-compositing", "mute-audio"] {
+            prefer_x11_ozone(cmd);
+            for sw in [
+                "disable-gpu",
+                "disable-gpu-compositing",
+                "mute-audio",
+            ] {
                 cmd.append_switch(Some(&cef_str(sw)));
             }
+            // Keep subprocesses off the host GL driver as well; see the
+            // browser-process comment in lib.rs. Valued switches need the
+            // valued append API or Chromium never recognizes them.
+            cmd.append_switch_with_value(Some(&cef_str("use-angle")), Some(&cef_str("swiftshader")));
         }
     }
 }

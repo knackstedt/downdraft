@@ -1,13 +1,16 @@
 // ============================================================================
 // stage-native-packages.mjs — populate the npm platform packages
-// (@downdraft/native-<platform>-<arch>) from artifact bundles.
+// (@downdraft/native-<platform>-<arch>) from core artifact bundles, and
+// opt-in runtime packages (@downdraft/native-webui-cef-<platform>-<arch>)
+// from their separate browser-runtime bundles.
 //
 // Usage: node scripts/stage-native-packages.mjs <dir-of-tarballs>
 //
-// Unpacks each downdraft-native-<plat>-<arch>.tar.gz into
-// packages/native-<plat>-<arch>/lib/ (flattened — every cdylib from every
-// crate lands in one lib/ dir, matching the resolver's search path).
-// Called by publish.yml before scripts/publish-packages.mjs.
+// Unpacks each bundle into packages/<pkg>/lib/ — crate payloads are
+// flattened into one lib/ dir, matching the resolver's search path. Runtime
+// directories (locales/, libexec/, ...) remain directories because native
+// loaders resolve them relative to the cdylib. Called by publish.yml before
+// scripts/publish-packages.mjs.
 // ============================================================================
 
 import { execFileSync } from "node:child_process";
@@ -18,61 +21,75 @@ import { fileURLToPath } from "node:url";
 const root = fileURLToPath(new URL("..", import.meta.url));
 const srcDir = process.argv[2];
 if (!srcDir || !existsSync(srcDir)) {
-  console.error("usage: node scripts/stage-native-packages.mjs <dir containing downdraft-native-*.tar.gz>");
+  console.error("usage: node scripts/stage-native-packages.mjs <dir containing downdraft-*.tar.gz>");
   process.exit(1);
 }
 
-const tarballs = readdirSync(srcDir).filter((f) => /^downdraft-native-.+\.tar\.gz$/.test(f));
-if (!tarballs.length) {
-  console.error(`no downdraft-native-*.tar.gz found in ${srcDir}`);
-  process.exit(1);
+function specForPackageDir(dirName) {
+  const rest = dirName.slice("native-".length);
+  if (rest.startsWith("webui-cef-")) {
+    const plat = rest.slice("webui-cef-".length);
+    return {
+      dirName,
+      plat,
+      tarball: `downdraft-webui-cef-${plat}.tar.gz`,
+      kind: "webui-cef",
+    };
+  }
+  return {
+    dirName,
+    plat: rest,
+    tarball: `downdraft-native-${rest}.tar.gz`,
+    kind: "core",
+  };
 }
 
 // Every packages/native-*/ dir must get a bundle — a partial release must
 // fail here rather than silently ship a platform package with no lib/.
 // (native-mobile-android-* are populated by node-mobile bundles instead.)
-const expected = readdirSync(join(root, "packages"))
-  .filter((d) => /^native-/.test(d) && !/^native-mobile-/.test(d) && existsSync(join(root, "packages", d, "package.json")));
-const staged = new Set(tarballs.map((t) => t.slice("downdraft-native-".length, -".tar.gz".length)));
-const missing = expected.map((d) => d.slice("native-".length)).filter((p) => !staged.has(p));
+const specs = readdirSync(join(root, "packages"))
+  .filter((d) => /^native-/.test(d) && !/^native-mobile-/.test(d) && existsSync(join(root, "packages", d, "package.json")))
+  .map(specForPackageDir);
+const missing = specs.filter((s) => !existsSync(join(srcDir, s.tarball)));
 if (missing.length) {
-  console.error(`[stage] missing bundles for: ${missing.join(", ")} (expected ${expected.length}, found ${tarballs.length})`);
+  console.error(`[stage] missing bundles for: ${missing.map((s) => `${s.dirName} ← ${s.tarball}`).join(", ")}`);
   process.exit(1);
 }
 
-for (let _i = 0, _it = tarballs, _n = _it.length; _i < _n; _i++) {
-  const tarball = _it[_i];
-  const nodePlat = tarball.slice("downdraft-native-".length, -".tar.gz".length);
-  const pkgDir = join(root, "packages", `native-${nodePlat}`);
-  if (!existsSync(join(pkgDir, "package.json"))) {
-    console.error(`[stage] no packages/native-${nodePlat} — unknown bundle platform`);
-    process.exit(1);
-  }
+for (let _i = 0, _it = specs, _n = _it.length; _i < _n; _i++) {
+  const spec = _it[_i];
+  const pkgDir = join(root, "packages", spec.dirName);
 
   const extractDir = join(pkgDir, ".staging");
   rmSync(extractDir, { recursive: true, force: true });
   mkdirSync(extractDir, { recursive: true });
-  execFileSync("tar", ["-xzf", join(srcDir, tarball), "-C", extractDir], { stdio: "inherit" });
+  execFileSync("tar", ["-xzf", join(srcDir, spec.tarball), "-C", extractDir], { stdio: "inherit" });
 
   const libDir = join(pkgDir, "lib");
   rmSync(libDir, { recursive: true, force: true });
   mkdirSync(libDir, { recursive: true });
 
   let count = 0;
-  // Bundle layout: <crate-pkg>/<libfile> — flatten all crates into lib/.
-  const walk = (dir) => {
-    for (const e of readdirSync(dir, { withFileTypes: true })) {
-      const p = join(dir, e.name);
-      if (e.isDirectory()) walk(p);
-      // libs (.so/.dylib/.dll) + companion executables (downdraft_*_helper,
-      // *_helper.exe — extensionless on unix, so match the name prefix).
-      else if (/\.(so|dylib|dll)$/.test(e.name) || /^downdraft_.*(\.exe)?$/.test(e.name)) {
-        cpSync(p, join(libDir, e.name));
-        count++;
-      }
-    }
-  };
-  walk(extractDir);
+  // Bundle layout: <crate-pkg>/<artifact-or-runtime-entry>. Flatten each
+  // crate's top-level payload into lib/. Versioned runtime libraries such as
+  // libvulkan.so.1 intentionally do not match a simple "*.so" filter.
+  readdirSync(extractDir, { withFileTypes: true }).forEach((crateEnt) => {
+    if (!crateEnt.isDirectory()) return;
+    const crateDir = join(extractDir, crateEnt.name);
+    readdirSync(crateDir, { withFileTypes: true }).forEach((entry) => {
+      cpSync(join(crateDir, entry.name), join(libDir, entry.name), { recursive: true, dereference: true });
+      count++;
+    });
+  });
   rmSync(extractDir, { recursive: true, force: true });
-  console.log(`[stage] ${tarball} → packages/native-${nodePlat}/lib/ (${count} libs)`);
+
+  if (spec.kind === "webui-cef") {
+    const required = ["libdowndraft_webui_cef.so", "downdraft_cef_helper", "libcef.so", "icudtl.dat", "resources.pak", "locales"];
+    const absent = required.filter((f) => !existsSync(join(libDir, f)));
+    if (absent.length) {
+      console.error(`[stage] ${spec.tarball} is missing CEF runtime payload: ${absent.join(", ")}`);
+      process.exit(1);
+    }
+  }
+  console.log(`[stage] ${spec.tarball} → packages/${spec.dirName}/lib/ (${count} entries)`);
 }

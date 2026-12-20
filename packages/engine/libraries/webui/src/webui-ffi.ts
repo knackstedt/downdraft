@@ -14,7 +14,9 @@
 import { findPackageRoot } from "@downdraft/engine/platform/pkg-root";
 import { assertNativeAbi, EXPECTED_WEBUI_ABI, formatNativeLibraryError } from "@downdraft/platform-native/ffi/abi";
 import { dlopen, ptr, readMappedRange, type CFunction } from "@downdraft/platform-native/ffi/ffi-adapter";
-import { resolveNativeLibrary } from "@downdraft/platform-native/ffi/lib-paths";
+import { PLATFORM_DIR, resolveNativeLibrary } from "@downdraft/platform-native/ffi/lib-paths";
+import { existsSync } from "node:fs";
+import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { WebUiBackend, WebUiEvent, WebUiViewStatus } from "./types";
@@ -43,16 +45,47 @@ const ENV_VAR: Record<WebUiBackend, string[]> = {
   wpe: ["DD_WEBUI_WPE_LIB", "DOWNDRAFT_WEBUI_LIB"],
 };
 
+/**
+ * Resolve the optional CEF runtime package. Applications opt into Chromium
+ * by depending on `@downdraft/webui-cef`; its platform implementation may be
+ * hoisted beside the app dependencies or nested beneath that meta package.
+ * Resolve both shapes without making the core engine depend on either one.
+ */
+function optionalCefPackageFile(file: string): string | null {
+  const implPkg = `@downdraft/native-webui-cef-${PLATFORM_DIR}/package.json`;
+  const pkgJsons: string[] = [];
+  try {
+    const req = createRequire(import.meta.url);
+    pkgJsons.push(req.resolve(implPkg));
+  } catch { /* not hoisted/directly visible */ }
+  try {
+    const req = createRequire(import.meta.url);
+    const metaPkg = req.resolve("@downdraft/webui-cef/package.json");
+    try {
+      pkgJsons.push(createRequire(metaPkg).resolve(implPkg));
+    } catch { /* platform implementation not installed */ }
+  } catch { /* meta package absent — CEF is opt-in */ }
+
+  for (let _i = 0, _it = pkgJsons, _n = _it.length; _i < _n; _i++) {
+    const p = join(dirname(_it[_i]), "lib", file);
+    if (existsSync(p)) return p;
+  }
+  return null;
+}
+
 /** Resolve the backend cdylib path WITHOUT dlopening it. A path probe is
  *  the cheap "is the tier staged" check — the cdylib links heavyweight
  *  runtime deps (NEEDED libcef.so ~125MB), so actually loading it is the
  *  host's job, deferred to first use. */
 export function findWebUiLibrary(backend: WebUiBackend): string | null {
-  return resolveNativeLibrary(LIB_NAME[backend], {
+  const stock = resolveNativeLibrary(LIB_NAME[backend], {
     envVars: ENV_VAR[backend],
     crateDir: join(findPackageRoot(_dirname), "libraries", "webui", `native-${backend}`),
     optional: true,
   });
+  if (stock) return stock;
+  if (backend === "cef") return optionalCefPackageFile("libdowndraft_webui_cef.so");
+  return null;
 }
 
 // ── Backend resolution ──

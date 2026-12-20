@@ -26,7 +26,7 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { copyFileSync, cpSync, existsSync, mkdirSync, readdirSync, renameSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { CRATES, libFileName, NODE_TO_RUST, RUST_TO_NODE } from "./native-crates.mjs";
+import { CRATES, libFileName, NODE_TO_RUST, resolveRuntimeStageEntries, RUST_TO_NODE } from "./native-crates.mjs";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
 
@@ -38,6 +38,14 @@ function stageFile(src, dest) {
   const tmp = `${dest}.tmp-${process.pid}`;
   copyFileSync(src, tmp);
   renameSync(tmp, dest);
+}
+
+function stripRuntimeFile(path) {
+  const strip = process.env.STRIP ?? "strip";
+  const r = spawnSync(strip, ["--strip-unneeded", path], { encoding: "utf8" });
+  if (r.error || r.status !== 0) {
+    console.warn(`[build-native] warning: strip failed for ${path}: ${r.error?.message ?? r.stderr ?? `exit ${r.status}`}`);
+  }
 }
 
 function hostTriple() {
@@ -202,36 +210,22 @@ for (let _i = 0, _it = targets, _n = _it.length; _i < _n; _i++) {
     // wildcard (`*` per segment); `exclude` drops build-only entries. Each
     // entry lands beside the lib — libcef.so resolves via $ORIGIN rpath.
     if (crate.runtimeStage && !isAndroid) {
-      const segs = crate.runtimeStage.glob.split("/");
-      const excluded = new Set(crate.runtimeStage.exclude ?? []);
-      let dirs = [join(root, crate.dir)];
-      segs.forEach((seg) => {
-        dirs = dirs.flatMap((d) => {
-          if (!existsSync(d)) return [];
-          if (seg.includes("*")) {
-            const re = new RegExp(`^${seg.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*")}$`);
-            return readdirSync(d, { withFileTypes: true }).filter((e) => e.isDirectory() && re.test(e.name)).map((e) => join(d, e.name));
-          }
-          const p = join(d, seg);
-          return existsSync(p) ? [p] : [];
-        });
+      const staged = resolveRuntimeStageEntries(root, crate);
+      staged.forEach((entry) => {
+        const dest = join(platDir, entry.name);
+        rmSync(dest, { recursive: true, force: true });
+        cpSync(entry.src, dest, { recursive: true, dereference: true });
+        if (crate.stripRuntime?.includes(entry.name) && process.platform === "linux" && target.includes("linux")) {
+          stripRuntimeFile(dest);
+        }
+        if (crate.flatCopy && target === host && profile !== "debug") {
+          const flat = join(destRoot, entry.name);
+          rmSync(flat, { recursive: true, force: true });
+          cpSync(dest, flat, { recursive: true, dereference: true });
+        }
       });
-      for (let _r = 0, _rn = dirs.length; _r < _rn; _r++) {
-        const runtimeDir = dirs[_r];
-        const staged = readdirSync(runtimeDir, { withFileTypes: true })
-          .filter((e) => !excluded.has(e.name));
-        staged.forEach((entry) => {
-          const dest = join(platDir, entry.name);
-          rmSync(dest, { recursive: true, force: true });
-          cpSync(join(runtimeDir, entry.name), dest, { recursive: true });
-          if (crate.flatCopy && target === host && profile !== "debug") {
-            const flat = join(destRoot, entry.name);
-            rmSync(flat, { recursive: true, force: true });
-            cpSync(join(runtimeDir, entry.name), flat, { recursive: true });
-          }
-        });
+      if (staged.length) {
         console.log(`[build-native] staged CEF-style runtime (${staged.length} entries) → ${platDir}`);
-        break; // one versioned dir only
       }
     }
   }

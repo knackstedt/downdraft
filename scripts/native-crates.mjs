@@ -9,6 +9,9 @@
 // shipped), bakeoff-blitz-ui (wasm testbed), raw-input (deleted input path).
 // ============================================================================
 
+import { existsSync, readdirSync } from "node:fs";
+import { join } from "node:path";
+
 export const CRATES = [
   {
     pkg: "downdraft-platform",
@@ -70,6 +73,10 @@ export const CRATES = [
     // falls back to downloading + building CEF in CI, which fails.
     targets: ["linux"],
     bins: ["downdraft_cef_helper"],
+    // Chromium is opt-in because of its size: assemble a separate
+    // downdraft-webui-cef-<plat> artifact instead of putting the runtime in
+    // every consumer's core downdraft-native-<plat> download.
+    bundle: "downdraft-webui-cef",
     // cef-dll-sys resolves the vendored runtime through CEF_PATH when the
     // dir exists (else it downloads the pinned archive to OUT_DIR itself).
     // Values are relative to the crate dir — the vendor tree is shared by
@@ -83,6 +90,10 @@ export const CRATES = [
       glob: "../vendor/cef/*/cef_*",
       exclude: ["include", "cmake", "libcef_dll", "CMakeLists.txt", "CREDITS.html", "archive.json", "Debug", "obj"],
     },
+    // CEF's minimal linux distribution ships libcef.so with a full debug
+    // section (~1.4 GiB). Strip only the staged copy; the vendored tree stays
+    // untouched for local debugging.
+    stripRuntime: ["libcef.so"],
   },
   {
     pkg: "downdraft-webui-wpe",
@@ -114,6 +125,36 @@ export const CRATES = [
     androidOnly: true,
   },
 ];
+
+/**
+ * Resolve the runtime entries build-native.mjs stages beside a crate's
+ * cdylib. Returns names plus source paths in the vendored runtime; bundle
+ * assembly uses the names but copies from the staged dist dir so strip/
+ * dereference transformations are preserved. Mirrors build-native's
+ * one-versioned-dir behavior.
+ */
+export function resolveRuntimeStageEntries(root, crate) {
+  if (!crate.runtimeStage) return [];
+  const segs = crate.runtimeStage.glob.split("/");
+  const excluded = new Set(crate.runtimeStage.exclude ?? []);
+  let dirs = [join(root, crate.dir)];
+  segs.forEach((seg) => {
+    dirs = dirs.flatMap((d) => {
+      if (!existsSync(d)) return [];
+      if (seg.includes("*")) {
+        const re = new RegExp(`^${seg.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*")}$`);
+        return readdirSync(d, { withFileTypes: true }).filter((e) => e.isDirectory() && re.test(e.name)).map((e) => join(d, e.name));
+      }
+      const p = join(d, seg);
+      return existsSync(p) ? [p] : [];
+    });
+  });
+  const runtimeDir = dirs[0];
+  if (!runtimeDir) return [];
+  return readdirSync(runtimeDir, { withFileTypes: true })
+    .filter((e) => !excluded.has(e.name))
+    .map((e) => ({ name: e.name, src: join(runtimeDir, e.name) }));
+}
 
 // node (process.platform-process.arch) ↔ rust target triples.
 export const NODE_TO_RUST = {

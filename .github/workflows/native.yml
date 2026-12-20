@@ -69,6 +69,14 @@ jobs:
       # alone rebuilds thin-LTO deps for minutes on every cold run.
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
 
+      # native-cef's runtimeStage only packages an already-vendored tree.
+      # Fetch the pinned minimal distribution explicitly so the GitHub-native
+      # artifact (and therefore the npm platform package) can actually dlopen
+      # libcef.so at runtime. linux-arm64 uses the matching aarch64 CEF build.
+      - name: Fetch vendored CEF runtime
+        if: runner.os == 'Linux'
+        run: node packages/engine/libraries/webui/scripts/fetch-cef.mjs --plat=${{ matrix.nodePlats }}
+
       - name: Build Rust cdylibs
         shell: bash # for/do/done is bash syntax — windows-latest defaults to pwsh
         env:
@@ -91,3 +99,5 @@ jobs:
           files: |
             artifacts/downdraft-native-*.tar.gz
             artifacts/downdraft-native-*.tar.gz.sha256
+            artifacts/downdraft-webui-cef-*.tar.gz
+            artifacts/downdraft-webui-cef-*.tar.gz.sha256

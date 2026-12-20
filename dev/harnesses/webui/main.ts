@@ -106,6 +106,7 @@ const moduleCtx = {
     },
     onResize: () => () => {},
     onRenderPass: () => () => {},
+    requestFrame: () => {},
     onDispose: (fn: () => void) => { disposers.push(fn); },
     getGraph: () => { throw new Error("testbed: getGraph unused"); },
     getSlotRegistry: () => { throw new Error("testbed: getSlotRegistry unused"); },
@@ -159,15 +160,20 @@ mod.register(moduleCtx);
 
 // ── Input wiring (same listeners as the html-ui testbeds) ──
 
-surface.addEventListener("mousedown", (e: any) => bus.pointerDown(e.clientX, e.clientY, e.button ?? 0));
-surface.addEventListener("mouseup", (e: any) => bus.pointerUp(e.clientX, e.clientY, e.button ?? 0));
-surface.addEventListener("mousemove", (e: any) => bus.pointerMove(e.clientX, e.clientY));
-surface.addEventListener("wheel", (e: any) => bus.wheel(e.clientX, e.clientY, e.deltaX ?? 0, e.deltaY ?? 0));
-win.addEventListener("keydown", (e: any) => {
-    if (e.repeat) return;
-    bus.key(true, e.key ?? "", e.code ?? "");
-});
-win.addEventListener("keyup", (e: any) => bus.key(false, e.key ?? "", e.code ?? ""));
+const tourDir = process.env.WEBUI_TOUR;
+const selftest = process.env.WEBUI_SELFTEST === "1";
+
+if (!selftest) {
+    surface.addEventListener("mousedown", (e: any) => bus.pointerDown(e.clientX, e.clientY, e.button ?? 0));
+    surface.addEventListener("mouseup", (e: any) => bus.pointerUp(e.clientX, e.clientY, e.button ?? 0));
+    surface.addEventListener("mousemove", (e: any) => bus.pointerMove(e.clientX, e.clientY));
+    surface.addEventListener("wheel", (e: any) => bus.wheel(e.clientX, e.clientY, e.deltaX ?? 0, e.deltaY ?? 0));
+    win.addEventListener("keydown", (e: any) => {
+        if (e.repeat) return;
+        bus.key(true, e.key ?? "", e.code ?? "");
+    });
+    win.addEventListener("keyup", (e: any) => bus.key(false, e.key ?? "", e.code ?? ""));
+}
 win.addEventListener("close", () => {
     disposers.forEach((f) => f());
     host.destroy();
@@ -175,8 +181,6 @@ win.addEventListener("close", () => {
 
 // ── Frame loop / tour / selftest ──
 
-const tourDir = process.env.WEBUI_TOUR;
-const selftest = process.env.WEBUI_SELFTEST === "1";
 let warmup = 0;
 let shotTaken = false;
 const t0 = performance.now();
@@ -238,10 +242,18 @@ async function runSelftest(): Promise<void> {
         let painted = false;
         for (let i = 0; i < 50 && !painted; i++) { painted = ui.isPointerOverUI(40 + 60, 40 + 62); if (!painted) await sleep(100); }
         check("panel painted", painted);
-        bus.pointerDown(40 + 60, 40 + 62, 0); bus.pointerUp(40 + 60, 40 + 62, 0);
+        // Input can otherwise race the initial renderer load on a cold CEF
+        // startup: move/click events are accepted by the browser host but
+        // never reach the page. Wait for the real page and give Chromium's
+        // input channel a short warm-up before synthesizing the first click.
+        check("page load", await evalUntil(interactive, "document.readyState === 'complete' && !!document.getElementById('b')", (v) => v === true));
+        await sleep(500);
+        bus.pointerMove(40 + 60, 40 + 62); await sleep(100);
+        bus.pointerDown(40 + 60, 40 + 62, 0); await sleep(100); bus.pointerUp(40 + 60, 40 + 62, 0);
         check("pointer click", await evalUntil(interactive, "window.__clicks", (v) => Number(v) >= 1));
         // focus input + type 'Q'
-        bus.pointerDown(40 + 90, 40 + 114, 0); bus.pointerUp(40 + 90, 40 + 114, 0);
+        bus.pointerMove(40 + 90, 40 + 114); await sleep(100);
+        bus.pointerDown(40 + 90, 40 + 114, 0); await sleep(100); bus.pointerUp(40 + 90, 40 + 114, 0);
         await sleep(150);
         bus.key(true, "Q", "KeyQ"); bus.key(false, "Q", "KeyQ");
         check("key input", await evalUntil(interactive, "document.getElementById('t').value", (v) => String(v).includes("Q")));

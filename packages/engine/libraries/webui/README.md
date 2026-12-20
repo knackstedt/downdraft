@@ -38,6 +38,26 @@ side by side: `DD_WEBUI_BACKEND=wpe` (or `createWebUi({backend:"wpe"})`)
 runs the WPE build against the same assertions as CEF — this is how the
 Android path gets exercised on a dev box.
 
+## Installing the optional CEF runtime
+
+CEF is deliberately **not** in the core `@downdraft/native-*` download:
+Chromium is large, and most applications never embed a browser view. Apps
+that use CEF-backed webui views opt in by depending on the meta package:
+
+```sh
+bun add @downdraft/webui-cef
+```
+
+That package carries no Chromium payload itself. Its optional dependencies
+select `@downdraft/native-webui-cef-linux-x64` or
+`@downdraft/native-webui-cef-linux-arm64`; unsupported platforms skip the
+implementation package. The runtime package contains
+`libdowndraft_webui_cef.so`, `downdraft_cef_helper`, `libcef.so`, and the
+Chromium resource tree beside one another (the cdylib uses `$ORIGIN` so no
+`LD_LIBRARY_PATH` setup is required). If the package is absent, webui
+continues to degrade gracefully and `createWebUi` reports the tier as
+unavailable.
+
 ## ABI (`dd_webui_*`)
 
 Implemented identically by both cdylibs; bound once in
@@ -82,9 +102,14 @@ page reaches `onConsole` subscribers on the host.
 ## Runtime staging
 
 - **CEF**: `scripts/fetch-cef.mjs` downloads the pinned
-  `cef_binary_*_minimal` distribution into `vendor/cef-<plat>/`
-  (`Release/` + `Resources/` + `include/`). The pin must match the
-  `cef` crate's expected version — see `native-cef/Cargo.toml`.
+  `cef_binary_*_minimal` distribution into
+  `vendor/cef/<version>/cef_<os>_<arch>/` (`Release/` + `Resources/` +
+  `include/` merged). The pin must match the `cef` crate's expected
+  version — see `native-cef/Cargo.toml`. `build-native.mjs` copies the
+  runtime entries beside the cdylib and strips the staged `libcef.so`
+  copy; release packaging then emits a separate
+  `downdraft-webui-cef-<plat>.tar.gz` artifact for the optional npm
+  runtime packages rather than inflating the core native bundle.
 - **WPE (linux)**: `scripts/fetch-wpe.mjs` downloads the Debian trixie
   package closure (`libwpewebkit-2.0`, `libwpe`, `wpebackend-fdo`,
   GLib/soup/GStreamer + transitive deps, the WPEWebProcess/WPENetworkProcess
