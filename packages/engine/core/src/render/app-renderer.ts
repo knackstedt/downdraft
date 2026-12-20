@@ -23,6 +23,7 @@ import { InputManager } from "./input-manager";
 import { ResolutionScaleOffscreen } from "./offscreen-scale";
 import { RendererModuleHost } from "./renderer-module-host";
 import { installShaderValidationGuard } from "./shader-validator";
+import { AutomationMarkerCompositor, isAutomationHarness } from "./automation-marker";
 
 const log = createLogger();
 
@@ -538,6 +539,23 @@ export class AppRenderer implements CanvasResizeHandler {
           };
         },
       });
+
+      // Automation-harness chrome: when this process was launched by the
+      // automation harness, composite a magenta frame border + "AUTOMATION"
+      // chip over every frame (visible windows AND screenshots), so a slow
+      // software-rendered harness instance is never mistaken for a real
+      // performance regression. Best-effort — a pipeline failure must never
+      // break app boot.
+      if (isAutomationHarness()) {
+        try {
+          const marker = new AutomationMarkerCompositor(this.device!, this.format);
+          this.uiCompositors.add(marker);
+          this.uiCompositorOrder = [...this.uiCompositors].sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
+          log.info("app-renderer", "automation harness detected — frame marker enabled");
+        } catch (err) {
+          log.warn("app-renderer", `automation marker unavailable: ${(err as Error)?.message ?? err}`);
+        }
+      }
 
       // Clicks consumed by the module input bus (webui panels, gizmos) must
       // not re-acquire pointer lock — the bus records them for InputManager.

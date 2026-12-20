@@ -99,6 +99,8 @@ draft test --renderer=cpu --spec tests/e2e/my-app.spec.ts
 
 `draft test` sets the env vars in the consolidated table below (`DOWNDRAFT_DETERMINISTIC`, `DOWNDRAFT_GPU`, `DOWNDRAFT_HEADED`/`DOWNDRAFT_HEADLESS`, `MCP_PORT`, `MCP_TIMEOUT_MS`).
 
+**Automation frame marker:** any process launched by the harness (`launchApp`, `draft test`, `draft mcp run` — anything setting `DOWNDRAFT_AUTOMATION`/`DOWNDRAFT_HEADLESS`/`DOWNDRAFT_HEADED`) composites a magenta frame border plus an "AUTOMATION" chip over every frame. The marker is drawn into the surface itself, so it shows in headed windows AND in `capture_screenshot` output — a slow software-rendered harness frame is never mistaken for a real game performance regression. Pass `DOWNDRAFT_AUTOMATION=0` in the launch env to suppress it.
+
 **Headless / CI without a display:** The CLI auto-detects missing `DISPLAY` and wraps in `xvfb-run` if available. Install it with `sudo apt install xvfb`. winit still needs an X server even when the window is hidden — wgpu renders to the window surface via SwiftShader when `DOWNDRAFT_GPU=swiftshader`.
 
 **Legacy scripts** (still available, bypass the CLI): `bun run test:e2e` (raw `bun test`, inherits env), `test:e2e:headless` (forces `DOWNDRAFT_GPU=swiftshader`), `test:e2e:local` (hardware GPU).
@@ -127,6 +129,7 @@ The CLI reads and sets a number of environment variables. This is the complete l
 | `DOWNDRAFT_DETERMINISTIC` | `1` | Skip autosave, no devtools auto-open/error dialogs, paused render loop (on-demand via `set_test_state`/`capture_screenshot`). Reaches the app as `downdraft.deterministic` on the bridge; sim seed stays app-supplied (`simConfig.seed`) |
 | `DOWNDRAFT_HEADED` | `1` | Show the winit window for a headed test/debug run |
 | `DOWNDRAFT_HEADLESS` | `1` | Create the winit window unmapped for headless automation. Rendering and `capture_screenshot` still work; `DOWNDRAFT_HEADED=1` wins when both are present |
+| `DOWNDRAFT_AUTOMATION` | `1` | Marks the process as automation-harness-launched. Drives the automation frame marker (below). `0` explicitly opts out even when the headless/headed signals are present (e.g. visual-regression captures that must stay pixel-clean) |
 | `DOWNDRAFT_TEST_BUILT` | `1` | Launch the built app instead of the dev server |
 
 **Read by the CLI:**

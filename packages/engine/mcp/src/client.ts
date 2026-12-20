@@ -658,6 +658,7 @@ export async function launchApp(opts: LaunchAppOptions = {}): Promise<LaunchedAp
         MCP_TIMEOUT_MS: String(DEFAULT_TIMEOUT_MS),
         DOWNDRAFT_GPU: opts.gpu ?? process.env.DOWNDRAFT_GPU ?? "auto",
         ...(opts.deterministic ? { DOWNDRAFT_DETERMINISTIC: "1" } : {}),
+        DOWNDRAFT_AUTOMATION: "1",
         ...(opts.headed ? { DOWNDRAFT_HEADED: "1" } : { DOWNDRAFT_HEADLESS: "1" }),
         ...opts.env,
     };

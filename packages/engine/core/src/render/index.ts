@@ -24,6 +24,7 @@ export type { CameraConfig, CameraState } from "./camera";
 export { cameraMatrix, makeCamera2D, PanZoomCamera2D, screenToWorld, updateCamera, worldToScreen, type Camera2D, type Camera2DOptions, type PanZoomCamera2DOptions } from "./camera-2d";
 export { CameraController } from "./camera-controller";
 export type { CameraControllerOptions, OrbitInputOptions } from "./camera-controller";
+export { AutomationMarkerCompositor, bakeMarkerTextMask, isAutomationHarness } from "./automation-marker";
 export { CanvasResizeWatcher } from "./canvas-resize-watcher";
 export type { CanvasResizeHandler } from "./canvas-resize-watcher";
 export { DEPTH_FORMAT, MSAA_SAMPLE_COUNT } from "./constants";

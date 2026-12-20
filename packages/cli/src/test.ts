@@ -131,6 +131,7 @@ export async function runTest(args: string[]): Promise<void> {
   if (opts.deterministic) {
     env.DOWNDRAFT_DETERMINISTIC = "1";
   }
+  env.DOWNDRAFT_AUTOMATION = "1";
   if (opts.headed) {
     // Show the window instead of running headless.
     env.DOWNDRAFT_HEADED = "1";
