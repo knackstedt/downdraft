@@ -1,6 +1,6 @@
 {
   "name": "@downdraft/native-webui-cef-win32-x64",
-  "version": "0.15.3-beta.0",
+  "version": "0.15.3-beta.1",
   "repository": {
     "type": "git",
     "url": "https://github.com/knackstedt/downdraft.git",
