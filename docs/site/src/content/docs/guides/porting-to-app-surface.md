@@ -87,7 +87,7 @@ The `dd_pad_*` FFI symbol names are unchanged.
 | `DD_GAME_DIR` | `DD_APP_DIR` |
 | `resolveGameDir` / `findGameDirUpward` / `isGameDir` / `readGameConfig` | `resolveAppDir` / `findAppDirUpward` / `isAppDir` / `readAppConfig` |
 
-Project dirs resolve `apps/<name>` → `games/<name>` → `examples/<name>`.
+Project dirs resolve `dev/apps/<name>` → `games/<name>`.
 
 ### Preserved on purpose
 
@@ -95,7 +95,7 @@ Project dirs resolve `apps/<name>` → `games/<name>` → `examples/<name>`.
 
 ## Adoption checklist
 
-Renames get the project compiling; these adopt the new capabilities. Check `apps/desktop-demo` — the tracked reference app — for a working example of every row, driven end-to-end by `tests/e2e/desktop-demo-smoke.spec.ts`.
+Renames get the project compiling; these adopt the new capabilities. Check `dev/apps/desktop-demo` — the tracked reference app — for a working example of every row, driven end-to-end by `tests/e2e/desktop-demo-smoke.spec.ts`.
 
 | App | Neutral rename | `appId` + `downdraft.paths`/`settings` | Window model (`AppWindow`, close veto) | `setMenu` + in-window fallback | Tray (`downdraft.tray`) | `onSecondInstance` | `damageOnly` render | `DD_DIALOGS_MOCK` in tests |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |

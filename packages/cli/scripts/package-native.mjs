@@ -2,7 +2,7 @@
 // package-native.mjs — compile an app's native entry into a standalone Bun
 // binary plus a staged runtime tree:
 //
-//   bun packages/cli/scripts/package-native.mjs apps/mining-rpg/src/native-entry.ts /tmp/out/mining
+//   bun packages/cli/scripts/package-native.mjs games/mining-rpg/src/native-entry.ts /tmp/out/mining
 //   bun scripts/package-native.mjs --mcp <entry> <outfile>   # retain the MCP endpoint
 //   --target=win|linux|mac   cross-compile (default: host)
 //   --mode=dev|debug|prod    prod minifies (default: prod)
@@ -165,7 +165,7 @@ if (target.exe && !outfile.endsWith(".exe")) outfile += ".exe";
 
 const repoRoot = process.cwd();
 // Bun embeds compile-mode modules keyed relative to the common ancestor of
-// all ENTRYPOINT paths — which is NOT necessarily cwd (an app inside apps/
+// all ENTRYPOINT paths — which is NOT necessarily cwd (an app inside dev/apps/
 // whose deps resolve under its own dir gets app-dir keys even when this
 // script runs from the monorepo root). Baked $bunfs specifiers must be
 // relative to that same root or workers/dynamic imports miss the embedded FS.

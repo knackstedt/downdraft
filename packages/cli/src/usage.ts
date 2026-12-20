@@ -42,7 +42,7 @@ export const COMMANDS: CommandEntry[] = [
     summary: "Native build + package pipeline — compiles the app to a standalone binary via scripts/package-native.mjs",
     schema: {
       flags: [
-        { name: "app", alias: "g", type: "string", description: "App to release (apps/<app>). For multiple apps, use --apps. If omitted, infers from the current directory, or defaults to the only app in apps/." },
+        { name: "app", alias: "g", type: "string", description: "App to release (dev/apps/<app> in the engine repo). For multiple apps, use --apps. If omitted, infers from the current directory, or defaults to the only app in dev/apps/." },
         { name: "apps", type: "string", description: "Comma-separated app names (e.g. app-a,app-b)" },
         { name: "target", alias: "t", type: "string", default: "all", enum: [...RELEASE_TARGETS], description: "Target platform(s): win, linux, mac, android, or all (android can't mix with desktop targets)" },
         { name: "format", type: "string", description: "Package format(s), comma-separated: dir, deb, appimage, flatpak, rpm (linux only; default: build.linux.target in package.json, else dir)" },
@@ -167,7 +167,7 @@ export const COMMANDS: CommandEntry[] = [
         { name: "out", type: "string", description: "Write image/binary result blocks to file(s)" },
         { name: "max-bytes", type: "number", description: "Cap printed output in bytes (default 262144)" },
         { name: "schema", type: "string", description: "tools action: print one tool's inputSchema JSON" },
-        { name: "app", alias: "g", type: "string", description: "run action: app name (apps/<name>)" },
+        { name: "app", alias: "g", type: "string", description: "run action: app name (dev/apps/<name>)" },
         { name: "entry", type: "string", description: "run action: explicit native entry file" },
         { name: "headed", type: "boolean", description: "run action: show the app window" },
         { name: "gpu", type: "string", enum: ["auto", "hardware", "swiftshader"], description: "run action: WebGPU backend (default: auto)" },
@@ -184,7 +184,7 @@ export const COMMANDS: CommandEntry[] = [
     summary: "Run e2e tests via bun:test (SwiftShader + deterministic by default; default specs use the in-app MCP RPC harness)",
     schema: {
       flags: [
-        { name: "app", alias: "g", type: "string", required: true, description: "App to test (apps/<app>)" },
+        { name: "app", alias: "g", type: "string", required: true, description: "App to test (dev/apps/<app>)" },
         { name: "spec", alias: "s", type: "string", description: "Spec file to run (default: tests/e2e/<app>-smoke.spec.ts)" },
         { name: "port", alias: "p", type: "number", default: 0, description: "MCP port (0 = auto-assign a free port)" },
         { name: "renderer", alias: "r", type: "string", default: "cpu", enum: [...RENDERER_TARGETS], description: "WebGPU backend: cpu=SwiftShader, gpu=hardware" },

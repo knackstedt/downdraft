@@ -45,9 +45,12 @@ downdraft/
 │   ├── node-mobile/    # libnode build recipe for mobile (patches + overlay)
 │   ├── devtools-web/   # Web devtools UI (optional browser backend over loopback HTTP+WS)
 │   └── native-*/       # Prebuilt platform binaries per target
-├── examples/           # Example projects
-├── apps/              # Optional local clones of app repos (gitignored)
-├── tests/              # Test infrastructure (e2e specs, fixtures)
+├── dev/
+│   ├── apps/           # Tracked runnable fixtures + acceptance demos
+│   ├── harnesses/      # Manual/browser/runtime test rigs (not app products)
+│   └── tools/          # Development generators + utilities
+├── games/              # Optional local clones of external app repos (gitignored)
+├── tests/              # Automated tests, e2e harnesses, integration specs, fixture data
 └── docs/               # Documentation
 ```
 

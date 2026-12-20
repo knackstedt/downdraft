@@ -73,10 +73,10 @@ startApp({
 
 ### Discovery, scaffolding, MCP tools
 
-- **Local**: `apps/<app>/plugins/<id>/` (`mod.json` or `plugin.json`) — discovered by `draft plugin list` and the app's vite config. **Remote workshop**: `WorkshopFetcher` pulls packs from a `BlobStore` into `<cacheDir>/<id>@<version>/`.
+- **Local**: `games/<app>/plugins/<id>/` (`mod.json` or `plugin.json`) — discovered by `draft plugin list` and the app's vite config. **Remote workshop**: `WorkshopFetcher` pulls packs from a `BlobStore` into `<cacheDir>/<id>@<version>/`.
 - **CLI**: `draft mod new <name> --app <g> --with shader-postfx --with assets` (mod.json + buckets); `draft plugin new <name> --format worker-js --app <g>` (legacy plugin.json); `draft plugin list`. (`draft mod` = `draft plugin --mod`; both live in `packages/cli/src/plugin-command.ts` + `scaffold-plugin.ts`.)
 - **MCP**: `createPluginMcpTools(pluginHost)` → `plugin_list`, `plugin_get_info`, `plugin_reload`, `plugin_unload`, `plugin_get_state`.
-- **App-side example**: `apps/my-app` wires `PluginHost` via `src/plugin-host-bridge.ts` (adapts `ContentRegistry`→`AssetRegistry`, `PostProcessStack`+`MaterialRegistry`→`ShaderRegistry`, noop maps/physics). Sample mods live under `apps/*/plugins/` (e.g. another-app's `bronze-blocks` worker-js / `crop-sprites-pack` asset; my-app's `speed-mode` quickjs / `custom-scorer` wasm).
+- **App-side example**: `games/my-app` wires `PluginHost` via `src/plugin-host-bridge.ts` (adapts `ContentRegistry`→`AssetRegistry`, `PostProcessStack`+`MaterialRegistry`→`ShaderRegistry`, noop maps/physics). Sample mods live under `games/*/plugins/` (e.g. another-app's `bronze-blocks` worker-js / `crop-sprites-pack` asset; my-app's `speed-mode` quickjs / `custom-scorer` wasm).
 
 ### Key files & tests
 

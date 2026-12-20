@@ -240,7 +240,7 @@ export function nativeHmrPlugin(options) {
 
   // Sibling-app guard: the watcher can see files outside this app (repo
   // watch paths, files vite adds itself). A file inside another app clone
-  // (games/<x>, apps/<x>, …) must never classify here — its
+  // (games/<x>, dev/apps/<x>, …) must never classify here — its
   // downdraft.config.json would force a process restart, its src/sim/* a
   // worker swap for the wrong app, anything else a bogus "outdated" mark.
   // App-ness follows the draft CLI's detection rule: a dir holding
@@ -248,7 +248,7 @@ export function nativeHmrPlugin(options) {
   const norm = (p) => p.replace(/\\/g, "/").replace(/\/?$/, "/");
   const appDirSlash = appDir ? norm(appDir) : null;
   const appContainers = repoRoot
-    ? ["games", "apps", "examples", "test-beds"].map((d) => norm(join(repoRoot, d)))
+    ? ["games", "dev/apps", "dev/harnesses"].map((d) => norm(join(repoRoot, d)))
     : [];
   const appMarkerCache = new Map(); // siblingRoot → is-app
   const isForeignAppFile = (file) => {

@@ -1,7 +1,7 @@
 // ============================================================================
 // desktop-demo-smoke.spec.ts — Phase 6 desktop-app acceptance e2e
 //
-// Launches the tracked `apps/desktop-demo` fixture through the standard MCP
+// Launches the tracked `dev/apps/desktop-demo` fixture through the standard MCP
 // harness and asserts the whole desktop surface end-to-end:
 //
 //   - menu backend (native on win/mac, in-window kit bar on Linux)
@@ -25,7 +25,7 @@ import { join, resolve } from "node:path";
 import { appAvailable, launchApp, parseJsonContent, sleep, type AppProcess } from "./harness";
 
 const APP = "desktop-demo";
-const appDir = resolve(import.meta.dir, "..", "..", "apps", APP);
+const appDir = resolve(import.meta.dir, "..", "..", "dev", "apps", APP);
 const entry = join(appDir, "src", "native-entry.ts");
 const SECOND_INSTANCE_MARKER = "--dd-e2e-second-instance";
 
@@ -106,7 +106,7 @@ describe.skipIf(!appAvailable(APP))("desktop-demo", () => {
     });
 
     it("forwards a second instance's argv to the primary", async () => {
-        const child = spawn("bun", [entry, SECOND_INSTANCE_MARKER], {
+        const child = spawn("bun", ["--conditions=downdraft-source", entry, SECOND_INSTANCE_MARKER], {
             cwd: appDir,
             env: { ...process.env, DOWNDRAFT_DETERMINISTIC: "" },
             stdio: ["ignore", "pipe", "pipe"],

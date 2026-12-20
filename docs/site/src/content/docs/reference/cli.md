@@ -66,7 +66,7 @@ Unified build + package pipeline. The legacy `build`, `dist`, `export`, `mobile`
 
 | Flag | Description |
 |---|---|
-| `--app <name>`, `-g` | App to release (name or directory; resolves `apps/<name>` when run from the engine root). For multiple apps, use `--apps`. |
+| `--app <name>`, `-g` | App to release (name or directory; resolves `dev/apps/<name>` or `games/<name>` when run from the engine root). For multiple apps, use `--apps`. |
 | `--apps=<csv>` | Comma-separated app names (e.g. `my-app,my-app`) |
 | `--target <t>`, `-t` | Target: `win` / `linux` / `mac` / `android` / `all` (default: `all`). `android` can't mix with desktop targets in one invocation. |
 | `--runtime=<r>` | JS runtime embedded in the package: `bun` (compiled binary) / `node` / `deno` / `all` (default: `build.runtime` in package.json → `"runtime"` in `downdraft.config.json` → `bun`). `node`/`deno` are linux-only today — win/mac targets still embed bun. |
@@ -175,7 +175,7 @@ Runs e2e tests via `bun:test`. Sets `DOWNDRAFT_DETERMINISTIC=1` (fixed seed, pau
 
 | Flag | Description |
 |---|---|
-| `--app <name>`, `-g` | App to test (required; resolves `apps/<name>` from the engine root, or the app dir from cwd) |
+| `--app <name>`, `-g` | App to test (required; resolves `dev/apps/<name>` or `games/<name>` from the engine root, or the app dir from cwd) |
 | `--spec <path>`, `-s` | Spec file to run (default: `tests/e2e/<app>-smoke.spec.ts`) |
 | `--port <n>`, `-p` | MCP port (`0` = auto-assign a free port; default: `0`) |
 | `--renderer <r>`, `-r` | WebGPU backend: `cpu` (SwiftShader) / `gpu` (hardware) (default: `cpu`) |

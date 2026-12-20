@@ -6,7 +6,7 @@
 // `build-apps` commands with a single pipeline:
 //
 //   draft release [--app=<name>] [--target=<csv>]
-//                 (auto-detects the app from cwd or apps/ when --app is omitted)
+//                 (auto-detects the app from cwd or dev/apps/ when --app is omitted)
 //                 [--stage=<build|package|release>] [--apps=<csv>]
 //                 [--mode=<dev|debug|prod>] [--out=<dir>]
 //                 [--mcp] [--verbose]
@@ -125,7 +125,7 @@ function parseReleaseArgs(args: string[]): ReleaseArgs {
  *     `downdraft.config.json` or `src/native-entry.ts`. Lets apps run
  *     `draft release` from their own directory (the scaffolded
  *     `package.json` sets `"release": "draft release"`).
- *  3. Single-app fallback — if `apps/` contains exactly one app, use it.
+ *  3. Single-app fallback — if `dev/apps/` contains exactly one app, use it.
  *
  * Returns the detected app name, or `null` if none could be determined.
  */
@@ -419,7 +419,7 @@ export async function release(args: string[]): Promise<void> {
   let fail = 0;
 
   for (let _i = 0, _it = apps, _n = _it.length; _i < _n; _i++) { const app = _it[_i];
-    const appDir = resolveAppDir(app) ?? resolve(monorepoRoot ?? process.cwd(), "apps", app);
+    const appDir = resolveAppDir(app) ?? resolve(monorepoRoot ?? process.cwd(), "dev", "apps", app);
     const info = getAppInfo(appDir, app);
     log.info("release", `App: ${app} | Product: "${info.productName}" | AppId: ${info.appId} | v${info.version}`);
     log.info("release", "");

@@ -7,7 +7,7 @@ description: MCP automation harness, e2e smoke specs, deterministic mode, env va
 
 ### MCP automation harness
 
-Apps register a renderer-side MCP automation harness wired to the in-process MCP HTTP endpoint (my-app: `apps/my-app/src/mcp/setup.ts`) built on `createStandardAutomationTools()` — exposing the standard tool set plus app-specific tools without importing the Node-only `@downdraft/engine/mcp` server bundle into the renderer. Injected input is merged with real input in `processInput()` so the app loop can't tell human from test.
+Apps register a renderer-side MCP automation harness wired to the in-process MCP HTTP endpoint (my-app: `games/my-app/src/mcp/setup.ts`) built on `createStandardAutomationTools()` — exposing the standard tool set plus app-specific tools without importing the Node-only `@downdraft/engine/mcp` server bundle into the renderer. Injected input is merged with real input in `processInput()` so the app loop can't tell human from test.
 
 ### Connecting an MCP client to the app
 
@@ -21,7 +21,7 @@ The app's MCP HTTP transport (`packages/engine/mcp/src/http-transport.ts`) suppo
 - `MCP_EDITOR_PORT=<port>` — pin the editor endpoint's port (createMcpModule http transport; default ephemeral).
 
 To connect:
-1. Start the app: `cd apps/my-app && DOWNDRAFT_GPU=swiftshader DOWNDRAFT_DETERMINISTIC=1 draft dev`
+1. Start the app: `cd games/my-app && DOWNDRAFT_GPU=swiftshader DOWNDRAFT_DETERMINISTIC=1 draft dev`
 2. The MCP config (`.devin/mcp_config.json`) runs `bun packages/cli/src/index.ts mcp stdio`.
 3. The bridge discovers the port from `~/.downdraft/port/<pid>` and forwards `initialize`, `tools/list`, `tools/call` to `http://localhost:<port>/mcp`.
 4. Notifications (messages without an `id` field, like `notifications/initialized`) are silently ignored by the bridge.
@@ -62,14 +62,14 @@ Key bridge fixes:
 
 ### Running the smoke test
 
-**No app repo?** The `tests/e2e/<app>-smoke.spec.ts` specs require a local
-clone under `apps/<name>` (apps are separate repositories, not shipped in
+**No app repo?** The external-app specs under `tests/e2e/external/` require a local
+clone under `games/<name>` (apps are separate repositories, not shipped in
 this repo). A self-contained e2e path exists for contributors:
-`bun test tests/e2e/packaging-smoke-smoke.spec.ts` launches the tracked
-`examples/packaging-smoke` fixture headless and asserts its worker/asset
+`bun test --conditions=downdraft-source tests/e2e/packaging-smoke-smoke.spec.ts` launches the tracked
+`dev/apps/packaging-smoke` fixture headless and asserts its worker/asset
 pipeline completes; `.github/workflows/packaging.yml` exercises the full
 package matrix against the same fixture. `draft test --app=packaging-smoke`
-also resolves it via `examples/`.
+also resolves it via `dev/apps/`.
 
 The `draft test` CLI command (`packages/cli/src/test.ts`) sets `DOWNDRAFT_DETERMINISTIC=1` (fixed seed, paused render loop, no autosave, no window) and `DOWNDRAFT_GPU=swiftshader` by default, then spawns `bun test <spec>`. It does **not** launch the app or wait for the MCP endpoint itself — that is the spec's job (via the harness). The default smoke specs (`tests/e2e/<app>-smoke.spec.ts`) use the in-app MCP RPC harness to launch and drive the app, but `--spec` can point at any `bun:test` file; the MCP harness is not required.
 
@@ -92,7 +92,7 @@ draft test --renderer=cpu --spec tests/e2e/my-app.spec.ts
 **CLI flags:**
 - `--renderer <gpu|cpu>` — WebGPU backend. `cpu` = SwiftShader software (default), `gpu` = hardware Vulkan.
 - `--headed` — Show the native winit window instead of running headless. Sets `DOWNDRAFT_HEADED=1`.
-- `--app <name>` — App to test. Resolves `apps/<name>` or `examples/<name>` from the engine root, or the app dir from cwd. Resolves spec to `tests/e2e/<app>-smoke.spec.ts`.
+- `--app <name>` — App to test. Resolves `dev/apps/<name>` or `games/<name>` from the engine root, or the app dir from cwd. Resolves spec to `tests/e2e/<app>-smoke.spec.ts` or `tests/e2e/external/<app>-smoke.spec.ts`.
 - `--spec <path>` — Override the spec file path.
 - `--port <n>` — MCP port (default: `0` = auto-assign a free port).
 - `--no-deterministic` — Disable fixed seed / render loop pause. Window visibility is controlled by `--headed`.
@@ -105,7 +105,7 @@ draft test --renderer=cpu --spec tests/e2e/my-app.spec.ts
 
 **Legacy scripts** (still available, bypass the CLI): `bun run test:e2e` (raw `bun test`, inherits env), `test:e2e:headless` (forces `DOWNDRAFT_GPU=swiftshader`), `test:e2e:local` (hardware GPU).
 
-`tests/e2e/harness.ts` launches `bun apps/<app>/src/native-entry.ts`, waits for the native MCP HTTP health endpoint, and drives the app through MCP tool calls. The smoke test (`tests/e2e/<app>-smoke.spec.ts`) verifies that the tool surface exists, the simulation ticks, injected input advances the world, and a screenshot can be captured.
+`tests/e2e/harness.ts` launches `bun dev/apps/<app>/src/native-entry.ts`, waits for the native MCP HTTP health endpoint, and drives the app through MCP tool calls. The smoke test (`tests/e2e/<app>-smoke.spec.ts`) verifies that the tool surface exists, the simulation ticks, injected input advances the world, and a screenshot can be captured.
 
 **Build mode:** `draft release --stage=build` (or `--build-only`) compiles the native binary without packaging. Production-build e2e uses `draft release`.
 

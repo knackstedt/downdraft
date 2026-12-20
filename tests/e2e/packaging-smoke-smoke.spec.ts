@@ -1,9 +1,9 @@
 // ============================================================================
 // packaging-smoke-smoke.spec.ts — self-contained e2e smoke
 //
-// Launches the tracked `examples/packaging-smoke` fixture headless
+// Launches the tracked `dev/apps/packaging-smoke` fixture headless
 // (DD_PACKAGING_SMOKE=1 — no window, no GPU) and asserts its worker/asset
-// pipeline completes. Unlike the `apps/<name>` specs (which require local
+// pipeline completes. Unlike the `dev/apps/<name>` specs (which require local
 // clones of separate app repos), this spec runs in any checkout — it is the
 // contributor-visible e2e path.
 // ============================================================================
@@ -12,10 +12,10 @@ import { expect, it } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { join } from "node:path";
 
-const appDir = join(import.meta.dir, "..", "..", "examples", "packaging-smoke");
+const appDir = join(import.meta.dir, "..", "..", "dev", "apps", "packaging-smoke");
 
 it("packaging-smoke fixture completes headless", () => {
-    const r = spawnSync("bun", ["run", "src/native-entry.ts"], {
+    const r = spawnSync("bun", ["--conditions=downdraft-source", "src/native-entry.ts"], {
         cwd: appDir,
         env: { ...process.env, DD_PACKAGING_SMOKE: "1" },
         encoding: "utf8",

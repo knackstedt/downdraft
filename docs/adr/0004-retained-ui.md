@@ -122,7 +122,7 @@ texture.
    owned texture and blits — still zero SAB pixels; last resort is SAB.
 4. Minimal TS: ops encoder + `mount()` that sends a static fixture — no
    signals/JSX yet (phase 2).
-5. `apps/dui-kit` exists now as the **acceptance target**: a full component
+5. `dev/apps/dui-kit` exists now as the **acceptance target**: a full component
    kit + gallery authored against the final API (signals, `on*`, `animate`,
    `transition`, enter/exit), running today through a preview shim over
    html-ui (CSS transitions/animations stand in for the real pipeline).
@@ -142,7 +142,7 @@ trip through `poll_events`.
 | 4 | Animation engine + transitions-on-diff + compositor layers (`PanelBlitPass` affine + layer list); springs/keyframes |
 | 5 | Parity sweep (zoom, nav router, controller nav, IME), `backend:"dui"` panel flag, migration docs; Blitz → markup-only tier |
 
-## API contract (what `apps/dui-kit` already exercises)
+## API contract (what `dev/apps/dui-kit` already exercises)
 
 ```tsx
 const theme = signal(themes.dark);

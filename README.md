@@ -60,7 +60,7 @@ await runNativeAppModule(appModule, {
 });
 ```
 
-For local development against an app repo cloned under `apps/` (e.g. my-app), see [`development.md`](./development.md).
+For local development against an app repo cloned under `games/` (e.g. my-app), see [`development.md`](./development.md).
 
 ## Documentation
 

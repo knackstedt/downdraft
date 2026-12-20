@@ -67,14 +67,14 @@ immediately on the next launch. Cross-compiles and Android builds need extra
 targets (`rustup target add <triple>`) and, for Android, the NDK — see
 `AGENTS.md`.
 
-## 2. Clone an app into `apps/`
+## 2. Clone an app into `games/`
 
 Apps are separate repos that consume `@downdraft/*` packages. By convention
-they're cloned under `apps/` in this repo (the whole directory is gitignored).
+they're cloned under `games/` in this repo (the whole directory is gitignored).
 
 ```bash
-mkdir -p apps
-git clone git@github.com:knackstedt/my-app.git apps/my-app
+mkdir -p games
+git clone git@github.com:knackstedt/my-app.git games/my-app
 ```
 
 A directory counts as an app when it has `downdraft.config.json` or
@@ -87,14 +87,14 @@ packages, and the installed `@downdraft/cli` provides the
 `node_modules/.bin/draft` shim:
 
 ```bash
-cd apps/my-app && bun install
+cd games/my-app && bun install
 ```
 
 To run an app against unpublished engine changes, use `bun link`:
 
 ```bash
 cd packages/engine && bun link          # register the local package
-cd ../../apps/my-app && bun link @downdraft/engine
+cd ../../games/my-app && bun link @downdraft/engine
 ```
 
 Re-link after any `bun install` inside the app (bun will have reverted the
@@ -103,7 +103,7 @@ links to npm copies).
 ## 4. Run my-app
 
 ```bash
-cd apps/my-app
+cd games/my-app
 draft dev          # native window + tiered HMR (default)
 # or:
 bun run dev        # same thing
@@ -119,7 +119,7 @@ automation harness registered.
 
 ```bash
 bun run draft:test -- --app my-app          # e2e smoke via MCP harness
-DOWNDRAFT_GPU=swiftshader bun test tests/e2e/my-app-smoke.spec.ts  # headless
+DOWNDRAFT_GPU=swiftshader bun test --conditions=downdraft-source tests/e2e/my-app-smoke.spec.ts  # headless
 bun run tsc        # engine typecheck
 bun run lint       # oxlint
 ```

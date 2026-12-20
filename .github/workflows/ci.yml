@@ -79,8 +79,8 @@ jobs:
       - name: Check engine exports map is in sync
         run: node scripts/gen-engine-exports.mjs --check
 
-  plugin-tests:
-    name: Plugin Tests
+  integration-tests:
+    name: Integration Tests
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -95,10 +95,10 @@ jobs:
           restore-keys: bun-${{ runner.os }}-
       - name: Install dependencies
         run: bun ci
-      - name: Run plugin-tester specs
+      - name: Run integration specs
         # downdraft-source: @downdraft/* resolves to src/ — dist/ is absent
         # in a fresh checkout (it only exists after a publish-time build).
-        run: bun test --conditions=downdraft-source examples/plugin-tester/src/*.spec.ts
+        run: bun test --conditions=downdraft-source tests/integration/
 
   cross-platform-smoke:
     name: Cross-Platform Smoke (win/mac)

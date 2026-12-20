@@ -4,15 +4,15 @@ import { resolve } from "node:path";
 import { APP_CONFIG_FILE } from "./paths";
 
 /**
- * List available app names from the monorepo `apps/` directory.
+ * List available app names from the monorepo `dev/apps/` directory.
  * A directory counts as an app if it contains `downdraft.config.json` or
  * `src/native-entry.ts` (same predicate as `isAppDir` in paths.ts).
- * Returns an empty array if the `apps/` directory doesn't exist.
+ * Returns an empty array if the `dev/apps/` directory doesn't exist.
  */
 export function listApps(repoRoot: string): string[] {
-  // apps/ holds tracked in-repo apps; games/ holds local clones (gitignored).
+  // dev/apps/ holds tracked in-repo development apps; games/ holds local clones (gitignored).
   const out = new Set<string>();
-  for (let _i = 0, _it = ["apps", "games"], _n = _it.length; _i < _n; _i++) { const base = _it[_i];
+  for (let _i = 0, _it = ["dev/apps", "games"], _n = _it.length; _i < _n; _i++) { const base = _it[_i];
     const appsDir = resolve(repoRoot, base);
     if (!existsSync(appsDir)) continue;
     for (const entry of readdirSync(appsDir)) {
@@ -35,6 +35,6 @@ export function listApps(repoRoot: string): string[] {
  */
 export function formatAppsList(repoRoot: string): string {
   const apps = listApps(repoRoot);
-  if (apps.length === 0) return "  (no apps found in apps/ or games/)";
+  if (apps.length === 0) return "  (no apps found in dev/apps/ or games/)";
   return apps.map((g) => `  - ${g}`).join("\n");
 }

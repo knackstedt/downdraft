@@ -17,7 +17,7 @@
 //     the ingest endpoint
 //
 // The devtools-* discovery/feed filenames are the wire contract with the
-// devtools viewer — keep in sync with apps/devtools. The platinum-* names are
+// devtools viewer — keep in sync with @downdraft/devtools. The platinum-* names are
 // the pre-rename contract; we dual-write/dual-read so mixed-version
 // agent/viewer pairs keep working.
 //

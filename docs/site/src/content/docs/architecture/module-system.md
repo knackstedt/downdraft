@@ -66,7 +66,7 @@ No engine package depends on any app package (verified). The `entities` library 
 
 A graphical test program for visually verifying engine effects and systems: a native html-ui menu of minimal tests, each owning its renderer (disposed + recreated on switch). Add tests as `src/tests/<category>/<name>.test.ts` in an app repo calling `registerTest()` — Vite glob auto-discovers them (`VisualTest { id, name, category, createRenderer(canvas), getControls?() }`). Built-ins cover navmesh debug viz and the full PostProcessStack effect chain.
 
-Related manual test rigs under `test-beds/`: `ui-bakeoff` (the framework comparison that picked Blitz) and `component-kit` (live html-ui-kit widget gallery — `bun run test-beds/component-kit/main.ts`, `KIT_SELFTEST=1` for scripted assertions).
+Related manual rigs under `dev/harnesses/`: `ui-bakeoff` (the framework comparison that picked Blitz) and `component-kit` (live html-ui-kit widget gallery — `bun run dev/harnesses/component-kit/main.ts`, `KIT_SELFTEST=1` for scripted assertions).
 
 ### Typed DI (provide/inject + provides/requires)
 

@@ -27,8 +27,7 @@ cargo check --manifest-path packages/platform-native/native-rs/Cargo.toml
 ```
 
 `bun test` runs with `--isolate` because several suites load shared WASM/FFI
-state that is not safe to share between test files in one process. `examples/packaging-smoke` is the self-contained end-to-end packaging check (the
-`apps/` e2e harness targets separate app repos and does not run in CI).
+state that is not safe to share between test files in one process. `dev/apps/packaging-smoke` is the self-contained end-to-end packaging check; specs under `tests/e2e/external/` target separate app repos and do not run in CI.
 
 ## Conventions worth knowing
 

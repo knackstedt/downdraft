@@ -64,7 +64,7 @@ The `PluginHost` validates the manifest, resolves permissions, computes a topolo
 ## CLI
 
 ```bash
-draft plugin list                                    # discovered plugins/mods in apps/*/plugins/
+draft plugin list                                    # discovered plugins/mods in games/*/plugins/
 draft plugin new my-plugin --app=my-app            # scaffold plugin.json (default: worker-js)
 draft plugin new my-plugin --app=my-app --format=wasm
 draft mod new my-mod --app=my-app                  # scaffold mod.json (default: asset)

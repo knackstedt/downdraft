@@ -27,7 +27,7 @@ members = [
     "packages/engine/libraries/webui/native-common",
     "packages/engine/libraries/webui/native-cef",
     "packages/engine/libraries/webui/native-wpe",
-    "test-beds/ui-bakeoff/blitz-app",
+    "dev/harnesses/ui-bakeoff/blitz-app",
     # Android NativeActivity shell — cdylib that embeds libnode and statically
     # links downdraft-platform (JS dlopens the shell .so for FFI on Android).
     "packages/android-shell",

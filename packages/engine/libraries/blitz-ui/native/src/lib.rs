@@ -4,7 +4,7 @@
 //! vello_cpu rasterizer, input dispatch, and the JS bridge. App crates
 //! provide the Dioxus root component and a snapshot applier through
 //! `ShellConfig`, and re-expose `#[wasm_bindgen]` entry points as thin
-//! shims (see `apps/sandjongg/blitz-ui` for the pattern).
+//! shims (see `games/sandjongg/blitz-ui` for the pattern).
 //!
 //! Coordinates passed to `push_input`/`hit_test` are canvas *backing*
 //! (physical) pixels — the engine's InputManager already converts DOM

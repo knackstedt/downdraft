@@ -33,6 +33,18 @@ export type { MCPToolDef, MCPToolResult } from "./types";
 
 const DEFAULT_TIMEOUT_MS = 120_000;
 
+/** Walk upward for the engine monorepo shape. Entry-based (not cwd-based) so
+ * e2e specs keep source resolution even when invoked from a subdirectory. */
+function findEngineRepoRoot(start: string): string | null {
+    let dir = resolve(start);
+    for (;;) {
+        if (existsSync(join(dir, "packages/engine/package.json"))) return dir;
+        const up = dirname(dir);
+        if (up === dir) return null;
+        dir = up;
+    }
+}
+
 export class McpClientError extends Error {}
 
 // ---------------------------------------------------------------------------
@@ -498,7 +510,7 @@ export class AppClient {
 // ---------------------------------------------------------------------------
 
 export interface LaunchAppOptions {
-    /** App name resolved to apps/<name>/ or examples/<name>/ under cwd. */
+    /** App name resolved to dev/apps/<name>/ or games/<name>/ under cwd. */
     app?: string;
     /** Explicit entry file (default: <app>/src/native-entry.ts). */
     entry?: string;
@@ -642,11 +654,10 @@ export async function launchApp(opts: LaunchAppOptions = {}): Promise<LaunchedAp
     const entry = opts.entry
         ? resolve(cwd, opts.entry)
         : [
-            resolve(cwd, "apps", app, "src", "native-entry.ts"),
+            resolve(cwd, "dev", "apps", app, "src", "native-entry.ts"),
             resolve(cwd, "games", app, "src", "native-entry.ts"),
-            resolve(cwd, "examples", app, "src", "native-entry.ts"),
             resolve(cwd, "src", "native-entry.ts"),
-        ].find((p) => existsSync(p)) ?? resolve(cwd, "apps", app, "src", "native-entry.ts");
+        ].find((p) => existsSync(p)) ?? resolve(cwd, "dev", "apps", app, "src", "native-entry.ts");
     if (!existsSync(entry)) {
         throw new McpClientError(`App entry not found: ${entry} (pass --entry or app:)`);
     }
@@ -662,7 +673,12 @@ export async function launchApp(opts: LaunchAppOptions = {}): Promise<LaunchedAp
         ...(opts.headed ? { DOWNDRAFT_HEADED: "1" } : { DOWNDRAFT_HEADLESS: "1" }),
         ...opts.env,
     };
-    const proc = spawn("bun", [entry], {
+    // Engine-repo e2e runs against workspace TypeScript source: dist/ is
+    // publish output and may be absent or stale in a checkout. Standalone
+    // consumers keep normal package resolution (their installed dist/).
+    const engineRepo = !!findEngineRepoRoot(dirname(entry));
+    const bunArgs = engineRepo ? ["--conditions=downdraft-source", entry] : [entry];
+    const proc = spawn("bun", bunArgs, {
         cwd,
         env,
         stdio: ["ignore", "pipe", "pipe"],

@@ -3,8 +3,8 @@
 //
 // Two modes share one code path:
 //
-//   standalone — the viewer app (src/standalone.ts → `draft devtools` or
-//     `draft dev` in apps/devtools). Fullscreen, always visible.
+//   standalone — the viewer app (src/standalone.ts → `draft devtools`).
+//     Fullscreen, always visible.
 //
 //   overlay — inside a host app's ui() hook. Fullscreen overlay drawn above
 //     the app (high compositor order + html-ui z), toggled by F12, zero GPU

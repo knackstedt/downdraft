@@ -81,19 +81,21 @@ export async function runTest(args: string[]): Promise<void> {
     process.exit(1);
   }
 
-  // Default spec: <monorepo>/tests/e2e/<app>-smoke.spec.ts, or the standalone
-  // app's own tests/e2e dir. When neither exists, require --spec.
+  // Default spec: <monorepo>/tests/e2e/<app>-smoke.spec.ts, the external-app
+  // quarantine at tests/e2e/external/, or the standalone app's own tests/e2e
+  // dir. When none exists, require --spec.
   let specPath = opts.spec ? resolve(opts.spec) : null;
   if (!specPath) {
     const candidates = [
       monorepoRoot ? resolve(monorepoRoot, "tests", "e2e", `${opts.app}-smoke.spec.ts`) : null,
+      monorepoRoot ? resolve(monorepoRoot, "tests", "e2e", "external", `${opts.app}-smoke.spec.ts`) : null,
       appDir ? resolve(appDir, "tests", "e2e", `${opts.app}-smoke.spec.ts`) : null,
     ].filter((p): p is string => !!p);
     specPath = candidates.find((p) => existsSync(p)) ?? candidates[0];
   }
   if (!specPath || !existsSync(specPath)) {
     log.error("test", `No test spec found for app "${opts.app}".`);
-    log.error("test", `Looked in: tests/e2e/${opts.app}-smoke.spec.ts`);
+    log.error("test", `Looked in: tests/e2e/${opts.app}-smoke.spec.ts and tests/e2e/external/${opts.app}-smoke.spec.ts`);
     log.error("test", `Pass --spec=<path> to specify a spec file.`);
     process.exit(1);
   }
@@ -140,13 +142,18 @@ export async function runTest(args: string[]): Promise<void> {
   }
 
   // If no display is available, wrap in xvfb-run (common in CI).
+  const testArgs = [
+    "test",
+    ...(monorepoRoot ? ["--conditions=downdraft-source"] : []),
+    specPath,
+  ];
   let cmd = "bun";
-  let cmdArgs = ["test", specPath];
+  let cmdArgs = testArgs;
   const noDisplay = !env.DISPLAY;
   if (noDisplay && hasXvfb()) {
     log.info("test", "No DISPLAY detected — wrapping in xvfb-run");
     cmd = "xvfb-run";
-    cmdArgs = ["-a", "--", "bun", "test", specPath];
+    cmdArgs = ["-a", "--", "bun", ...testArgs];
   } else if (noDisplay) {
     log.warn("test", "No DISPLAY and xvfb-run not found — the native window may fail to start.");
     log.warn("test", "Install xvfb with: sudo apt install xvfb");

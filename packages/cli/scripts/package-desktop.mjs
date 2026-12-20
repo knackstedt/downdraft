@@ -604,7 +604,7 @@ async function stageEngineLibs(nativeDir) {
 /** App-owned native artifacts: <app>/native/dist/<plat>/ → appdir/native/.
  *  Covers .so cdylibs AND .node napi addons (all three desktop runtimes can
  *  load napi). The convention app-side loaders resolve — see
- *  apps/<name>/src/tests/native/native-bridge-lib.ts. */
+ *  <app>/src/tests/native/native-bridge-lib.ts. */
 function stageAppNative(nativeDir) {
   const dist = join(appDir, "native", "dist", platKey);
   if (!existsSync(dist)) return;

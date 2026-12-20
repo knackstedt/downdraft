@@ -79,11 +79,10 @@ packages/engine/libraries/blitz-ui/native-osr/target/
 # prefixes staged by libraries/webui/scripts/{fetch-cef,build-wpe}.* — fetched,
 # never committed.
 packages/engine/libraries/webui/vendor/
-# Test-bed Rust crates (e.g. ui-bakeoff's blitz-app wasm) — same rule.
-test-beds/**/target/
-# App-level Rust daemons (e.g. apps/redoubt/daemon) — standalone workspaces
-# with their own target dir.
-apps/*/daemon/target/
+# Harness Rust crates (e.g. ui-bakeoff's blitz-app wasm) — same rule.
+dev/harnesses/**/target/
+# App-level Rust daemons — standalone workspaces with their own target dir.
+dev/apps/*/daemon/target/
 # Vendored crates get their own target dir when cargo test runs inside them.
 vendor/**/target/
 

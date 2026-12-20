@@ -6,7 +6,7 @@ on:
   pull_request:
     branches: [main, master]
 
-# Builds the tracked packaging fixture (examples/packaging-smoke — real apps
+# Builds the tracked packaging fixture (dev/apps/packaging-smoke — real apps
 # are separate repos and gitignored, so the fixture stands in for "a app")
 # through the full linux matrix: (dir, deb, appimage, flatpak, rpm) x (bun,
 # node, deno). Every artifact is launched headless — the fixture prints DD_SMOKE_OK
@@ -46,7 +46,7 @@ jobs:
           for rt in bun node deno; do
             bun packages/cli/scripts/package-desktop.mjs \
               --runtime=$rt --format=dir,deb,appimage,flatpak,rpm --mode=prod \
-              examples/packaging-smoke/src/native-entry.ts "release-smoke/$rt"
+              dev/apps/packaging-smoke/src/native-entry.ts "release-smoke/$rt"
           done
           find release-smoke -type f \( -name "*.deb" -o -name "*.AppImage" -o -name "*.flatpak" -o -name "*.rpm" \)
 
