@@ -1,6 +1,6 @@
 {
   "name": "@downdraft/webui-cef",
-  "version": "0.15.0",
+  "version": "0.15.0-beta.0",
   "repository": {
     "type": "git",
     "url": "https://github.com/knackstedt/downdraft.git",
@@ -19,8 +19,8 @@
     "README.md"
   ],
   "optionalDependencies": {
-    "@downdraft/native-webui-cef-linux-arm64": "^0.15.0",
-    "@downdraft/native-webui-cef-linux-x64": "^0.15.0"
+    "@downdraft/native-webui-cef-linux-arm64": "^0.15.0-beta.0",
+    "@downdraft/native-webui-cef-linux-x64": "^0.15.0-beta.0"
   },
   "publishConfig": {
     "access": "public"
