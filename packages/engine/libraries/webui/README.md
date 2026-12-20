@@ -58,6 +58,12 @@ Chromium resource tree beside one another (the cdylib uses `$ORIGIN` so no
 continues to degrade gracefully and `createWebUi` reports the tier as
 unavailable.
 
+`draft release` detects the installed Linux implementation package and copies
+the complete runtime into the packaged app's sibling `native/` directory, so
+CEF-backed packaged apps are self-contained (helper, Chromium resources, and
+SwiftShader/Vulkan loader files included). Windows/macOS currently have no
+implementation package and therefore no CEF-backed webui tier.
+
 ## ABI (`dd_webui_*`)
 
 Implemented identically by both cdylibs; bound once in

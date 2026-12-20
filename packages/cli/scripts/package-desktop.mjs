@@ -582,7 +582,7 @@ async function stageEngineLibs(nativeDir) {
   } catch { /* published package — probed via node resolution below */ }
   const libFileName = (n) => platKey.startsWith("win32") ? `${n}.dll`
     : platKey.startsWith("darwin") ? `lib${n}.dylib` : `lib${n}.so`;
-  for (const crate of CRATES.filter((c) => c.pkg !== "downdraft-platform")) {
+  for (const crate of CRATES.filter((c) => !["downdraft-platform", "downdraft-webui-cef"].includes(c.pkg))) {
     const file = libFileName(crate.lib);
     const pkgRel = crate.dir.replace(/^packages\/engine\//, "");
     const candidates = [
@@ -597,6 +597,23 @@ async function stageEngineLibs(nativeDir) {
     ];
     for (const p of candidates.values()) {
       if (existsSync(p)) { copyFileSync(p, join(nativeDir, file)); break; }
+    }
+  }
+
+  if (platKey.startsWith("linux-")) {
+    const implName = `@downdraft/native-webui-cef-${platKey}`;
+    const implRoot = await pkgRoot(implName);
+    if (implRoot) {
+      const runtimeDir = join(implRoot, "lib");
+      const cefLib = join(runtimeDir, libFileName("downdraft_webui_cef"));
+      if (existsSync(cefLib) && existsSync(join(runtimeDir, "libcef.so"))) {
+        cpSync(runtimeDir, nativeDir, { recursive: true });
+        console.log(`staged optional CEF runtime (${implName})`);
+      } else {
+        console.warn(`warning: ${implName} resolved without a complete CEF runtime — packaged CEF webviews will be unavailable`);
+      }
+    } else if (await pkgRoot("@downdraft/webui-cef")) {
+      console.warn(`warning: @downdraft/webui-cef is installed but ${implName} did not resolve — packaged CEF webviews will be unavailable`);
     }
   }
 }

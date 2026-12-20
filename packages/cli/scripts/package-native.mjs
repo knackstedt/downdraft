@@ -54,7 +54,7 @@
 // ============================================================================
 
 import { createHash } from "node:crypto";
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
+import { copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, relative, resolve } from "node:path";
@@ -721,6 +721,27 @@ function pkgRoot(name) {
   catch { return null; }
 }
 
+function stageOptionalCefRuntime() {
+  if (!platKey.startsWith("linux-")) return false;
+  const implName = `@downdraft/native-webui-cef-${platKey}`;
+  const implRoot = pkgRoot(implName);
+  if (!implRoot) {
+    if (pkgRoot("@downdraft/webui-cef")) {
+      console.warn(`warning: @downdraft/webui-cef is installed but ${implName} did not resolve — packaged CEF webviews will be unavailable`);
+    }
+    return false;
+  }
+  const runtimeDir = join(implRoot, "lib");
+  const cefLib = join(runtimeDir, libFileName("downdraft_webui_cef", platKey));
+  if (!existsSync(cefLib) || !existsSync(join(runtimeDir, "libcef.so"))) {
+    console.warn(`warning: ${implName} resolved without a complete CEF runtime — packaged CEF webviews will be unavailable`);
+    return false;
+  }
+  cpSync(runtimeDir, nativeDir, { recursive: true });
+  console.log(`staged optional CEF runtime (${implName})`);
+  return true;
+}
+
 // Platform lib — the unified libdowndraft_platform (Rust, statically links
 // wgpu — no external deps) stages under native/<platform>-<arch>/. Probe
 // order: monorepo dev staging, the installed platform-native package, the
@@ -754,7 +775,7 @@ for (const f of readdirSync(platStageDir)) {
 // dist/ layouts (build-native.mjs), the installed @downdraft/engine package
 // (standalone apps), plus the legacy standalone-crate target/ + crate-dir
 // layouts.
-const engineCrates = CRATES.filter((c) => c.pkg !== "downdraft-platform");
+const engineCrates = CRATES.filter((c) => !["downdraft-platform", "downdraft-webui-cef"].includes(c.pkg));
 const engineRoot = pkgRoot("@downdraft/engine");
 const staged = new Set();
 engineCrates.forEach((crate) => {
@@ -781,6 +802,8 @@ engineCrates.forEach((crate) => {
     }
   }
 });
+
+stageOptionalCefRuntime();
 
 // App-native libs — convention: <app>/native/dist/<platform>-<arch>/ holds
 // artifacts the app built itself (cdylib .so/.dll/.dylib loaded via the FFI
