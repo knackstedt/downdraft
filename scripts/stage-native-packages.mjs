@@ -14,7 +14,7 @@
 // ============================================================================
 
 import { execFileSync } from "node:child_process";
-import { cpSync, existsSync, mkdirSync, readdirSync, rmSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -82,6 +82,20 @@ for (let _i = 0, _it = specs, _n = _it.length; _i < _n; _i++) {
     });
   });
   rmSync(extractDir, { recursive: true, force: true });
+
+  if (spec.plat.startsWith("win32")) {
+    const crtNeedles = ["VCRUNTIME140", "MSVCP140"];
+    const dynamicCrt = readdirSync(libDir)
+      .filter((f) => /^downdraft.*\.(dll|exe)$/i.test(f))
+      .filter((f) => {
+        const upper = readFileSync(join(libDir, f)).toString("latin1").toUpperCase();
+        return crtNeedles.some((needle) => upper.includes(needle));
+      });
+    if (dynamicCrt.length) {
+      console.error(`[stage] ${spec.tarball} links the dynamic MSVC runtime: ${dynamicCrt.join(", ")}`);
+      process.exit(1);
+    }
+  }
 
   if (spec.kind === "webui-cef") {
     const required = spec.plat.startsWith("win32")
