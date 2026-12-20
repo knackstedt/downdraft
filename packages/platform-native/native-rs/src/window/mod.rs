@@ -1561,8 +1561,8 @@ pub extern "C" fn dd_window_secondary_set_cursor(handle: c_int, name: *const c_c
         };
         w.set_cursor(icon);
         let id = w.id();
-        let grabbed = with_ctx(|ctx| ctx.input.get(&id).map(|i| i.grabbed).unwrap_or(false))
-            .unwrap_or(false);
+        let grabbed =
+            with_ctx(|ctx| ctx.input.get(&id).map(|i| i.grabbed).unwrap_or(false)).unwrap_or(false);
         if !grabbed {
             w.set_cursor_visible(true);
         }

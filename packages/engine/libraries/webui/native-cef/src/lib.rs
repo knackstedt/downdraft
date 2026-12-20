@@ -39,23 +39,23 @@ use cef::args::Args;
 use cef::rc::Rc as _;
 use cef::{
     api_hash, browser_host_create_browser, dictionary_value_create, execute_process, initialize,
-    list_value_create, process_message_create,
-    shutdown, sys, wrap_app, wrap_client, wrap_context_menu_handler, wrap_dialog_handler,
-    wrap_display_handler, wrap_jsdialog_handler, wrap_life_span_handler, wrap_load_handler,
-    wrap_permission_handler, wrap_render_handler, wrap_request_handler, App, Browser,
-    BrowserSettings, CefString, CefStringList, CefStringUserfree, Client, CommandLine,
-    ContextMenuHandler, ContextMenuParams, CursorInfo, CursorType, DialogHandler, DisplayHandler,
-    FileDialogCallback, FileDialogMode, Frame, ImplApp, ImplBrowser, ImplBrowserHost, ImplClient,
-    ImplCommandLine, ImplContextMenuHandler, ImplDialogHandler, ImplDictionaryValue, ImplDisplayHandler,
-    ImplFileDialogCallback, ImplFrame, ImplJsdialogHandler, ImplLifeSpanHandler, ImplListValue,
-    ImplLoadHandler, ImplMediaAccessCallback, ImplMenuModel, ImplPermissionHandler,
-    ImplPermissionPromptCallback, ImplProcessMessage, ImplRenderHandler, ImplRequestHandler,
-    JsdialogCallback, JsdialogHandler, JsdialogType, KeyEvent, KeyEventType, LifeSpanHandler,
-    LoadHandler, LogSeverity, MediaAccessCallback, MenuModel, MouseButtonType, MouseEvent,
-    PaintElementType, PermissionHandler, PermissionPromptCallback, PermissionRequestResult,
-    PointerType, ProcessId, ProcessMessage, Rect as CefRect, RenderHandler, RequestHandler,
-    ScreenInfo, Settings, TerminationStatus, TouchEvent, TouchEventType, WindowInfo, WrapApp,
-    WrapClient, WrapContextMenuHandler, WrapDialogHandler, WrapDisplayHandler, WrapJsdialogHandler,
+    list_value_create, process_message_create, shutdown, sys, wrap_app, wrap_client,
+    wrap_context_menu_handler, wrap_dialog_handler, wrap_display_handler, wrap_jsdialog_handler,
+    wrap_life_span_handler, wrap_load_handler, wrap_permission_handler, wrap_render_handler,
+    wrap_request_handler, App, Browser, BrowserSettings, CefString, CefStringList,
+    CefStringUserfree, Client, CommandLine, ContextMenuHandler, ContextMenuParams, CursorInfo,
+    CursorType, DialogHandler, DisplayHandler, FileDialogCallback, FileDialogMode, Frame, ImplApp,
+    ImplBrowser, ImplBrowserHost, ImplClient, ImplCommandLine, ImplContextMenuHandler,
+    ImplDialogHandler, ImplDictionaryValue, ImplDisplayHandler, ImplFileDialogCallback, ImplFrame,
+    ImplJsdialogHandler, ImplLifeSpanHandler, ImplListValue, ImplLoadHandler,
+    ImplMediaAccessCallback, ImplMenuModel, ImplPermissionHandler, ImplPermissionPromptCallback,
+    ImplProcessMessage, ImplRenderHandler, ImplRequestHandler, JsdialogCallback, JsdialogHandler,
+    JsdialogType, KeyEvent, KeyEventType, LifeSpanHandler, LoadHandler, LogSeverity,
+    MediaAccessCallback, MenuModel, MouseButtonType, MouseEvent, PaintElementType,
+    PermissionHandler, PermissionPromptCallback, PermissionRequestResult, PointerType, ProcessId,
+    ProcessMessage, Rect as CefRect, RenderHandler, RequestHandler, ScreenInfo, Settings,
+    TerminationStatus, TouchEvent, TouchEventType, WindowInfo, WrapApp, WrapClient,
+    WrapContextMenuHandler, WrapDialogHandler, WrapDisplayHandler, WrapJsdialogHandler,
     WrapLifeSpanHandler, WrapLoadHandler, WrapPermissionHandler, WrapRenderHandler,
     WrapRequestHandler,
 };
@@ -120,12 +120,19 @@ fn color_scheme_code(scheme: Option<String>) -> u32 {
 fn apply_color_scheme(shared: &ViewShared, browser: &Browser) {
     let scheme = shared.color_scheme.load(Ordering::Relaxed);
     let Some(host) = browser.host() else { return };
-    let Some(mut params) = dictionary_value_create() else { return };
-    let Some(mut features) = list_value_create() else { return };
+    let Some(mut params) = dictionary_value_create() else {
+        return;
+    };
+    let Some(mut features) = list_value_create() else {
+        return;
+    };
     if scheme != 0 {
         features.set_size(1);
         if let Some(mut feature) = dictionary_value_create() {
-            feature.set_string(Some(&cef_str("name")), Some(&cef_str("prefers-color-scheme")));
+            feature.set_string(
+                Some(&cef_str("name")),
+                Some(&cef_str("prefers-color-scheme")),
+            );
             feature.set_string(
                 Some(&cef_str("value")),
                 Some(&cef_str(if scheme == 2 { "dark" } else { "light" })),
@@ -153,7 +160,10 @@ fn default_cache_dir() -> PathBuf {
         }
         if let Ok(home) = std::env::var("HOME") {
             if !home.is_empty() {
-                return PathBuf::from(home).join(".cache").join("downdraft").join("webui-cef");
+                return PathBuf::from(home)
+                    .join(".cache")
+                    .join("downdraft")
+                    .join("webui-cef");
             }
         }
     }
@@ -1495,7 +1505,9 @@ fn dd_webui_set_color_scheme_impl(h: *mut c_void, scheme: c_int) -> c_int {
             return 0;
         }
         with_view!(h, 0, |v| {
-            v.shared.color_scheme.store(scheme as u32, Ordering::Relaxed);
+            v.shared
+                .color_scheme
+                .store(scheme as u32, Ordering::Relaxed);
             if let Some(b) = browser_of(v) {
                 apply_color_scheme(&v.shared, &b);
             }
