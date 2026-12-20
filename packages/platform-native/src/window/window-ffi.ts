@@ -281,6 +281,42 @@ export const winDesktop: Partial<WindowDesktopSymbols> = new Proxy(
   },
 );
 
+// Cursor-shape control is deliberately its own probe group: adding it must
+// not make an older platform lib lose the whole desktop-control group.
+const WINDOW_CURSOR_SPEC: Record<string, CFunction> = {
+  dd_window_secondary_set_cursor: { args: ["i32", "cstring"], returns: "i32" },
+};
+
+let _winCursor: Partial<WindowCursorSymbols> | null = null;
+
+function loadWindowCursor(): Partial<WindowCursorSymbols> {
+  if (_winCursor) return _winCursor;
+  try {
+    const libPath = windowLibPath();
+    const { symbols } = dlopen(libPath, WINDOW_CURSOR_SPEC);
+    _winCursor = symbols as unknown as Partial<WindowCursorSymbols>;
+  } catch {
+    _winCursor = {};
+  }
+  return _winCursor;
+}
+
+/** Optional CSS-cursor symbols — absent on libs predating them. */
+export const winCursor: Partial<WindowCursorSymbols> = new Proxy(
+  {} as Partial<WindowCursorSymbols>,
+  {
+    get(_target, prop: string) {
+      return (loadWindowCursor() as any)[prop];
+    },
+  },
+);
+
+export interface WindowCursorSymbols {
+  /** Apply a standard CSS cursor name ("default", "text", "pointer", …) to
+   *  a window. 1 applied / 0 unknown cursor, missing window, or old lib. */
+  dd_window_secondary_set_cursor: (handle: number, name: string) => number;
+}
+
 export interface WindowDesktopSymbols {
   /** Pre-create options for the NEXT dd_window_create (primary window) —
    *  WF_* flag bits (authoritative), position (i32 min = WM placement),

@@ -195,6 +195,7 @@ function buildHost(backend: WebUiBackend, initOpts: WebUiGlobalInitOpts = {}): W
     message: new Map<string, Set<(payload: unknown) => void>>(),
     console: new Map<string, Set<(level: number, text: string) => void>>(),
     cursor: new Map<string, Set<(cursor: string) => void>>(),
+    nav: new Map<string, Set<(nav: { url: string; canBack: boolean; canFwd: boolean; loading?: boolean }) => void>>(),
     status: new Map<string, Set<(status: WebUiViewStatus) => void>>(),
   };
   let evalReq = 0;
@@ -236,10 +237,14 @@ function buildHost(backend: WebUiBackend, initOpts: WebUiGlobalInitOpts = {}): W
           case "status":
             cbs.status.get(id)?.forEach((cb) => cb(ev.v));
             break;
-          case "nav":
-            // Forwarded as a message — nav watchers subscribe via onMessage.
+          case "nav": {
+            const nav = { url: ev.url, canBack: ev.canBack, canFwd: ev.canFwd, loading: ev.loading };
+            cbs.nav.get(id)?.forEach((cb) => cb(nav));
+            // Compatibility: early consumers watched navigation through the
+            // pseudo-message channel before onNav existed.
             cbs.message.get(id)?.forEach((cb) => cb({ __nav: { url: ev.url, canBack: ev.canBack, canFwd: ev.canFwd } }));
             break;
+          }
           case "load":
             cbs.message.get(id)?.forEach((cb) => cb({ __load: { url: ev.url } }));
             break;
@@ -267,9 +272,10 @@ function buildHost(backend: WebUiBackend, initOpts: WebUiGlobalInitOpts = {}): W
       const view = WebUIView.create(backend, {
         url: config.url,
         html: config.html,
-        transparent: config.transparent ?? true,
+        transparent: config.transparent ?? false,
         interactive: config.interactive ?? true,
         frameRate: config.frameRate,
+        colorScheme: config.colorScheme,
         userAgent: config.userAgent,
         maxCrashRetries: config.maxCrashRetries,
         // Host-bridge views are always engine-composited via pullFrame —
@@ -341,13 +347,16 @@ function buildHost(backend: WebUiBackend, initOpts: WebUiGlobalInitOpts = {}): W
     onMessage: (id, cb) => subs(cbs.message, id, cb),
     onConsole: (id, cb) => subs(cbs.console, id, cb),
     onCursor: (id, cb) => subs(cbs.cursor, id, cb),
+    onNav: (id, cb) => subs(cbs.nav, id, cb),
     onStatus: (id, cb) => subs(cbs.status, id, cb),
+    setColorScheme: (id, scheme) => { views.get(id)?.setColorScheme(scheme); },
 
     sendInputEvent: (id: string, ev: WebUiInputEvent): void => {
       const view = views.get(id);
       if (!view) return;
       switch (ev.type) {
         case "mouseMove": view.pointerMove(ev.x, ev.y); break;
+        case "mouseLeave": view.pointerLeave(ev.x, ev.y); break;
         case "mouseDown": view.pointerDown(ev.x, ev.y, ev.button); break;
         case "mouseUp": view.pointerUp(ev.x, ev.y, ev.button); break;
         case "mouseWheel": view.wheel(ev.x, ev.y, ev.deltaX ?? 0, ev.deltaY ?? 0); break;

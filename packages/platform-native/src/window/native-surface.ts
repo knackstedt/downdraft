@@ -501,6 +501,15 @@ export class NativeSurface extends MiniEventTarget {
 
   get pointerLocked(): boolean { return this._pointerLocked; }
 
+  /** Apply a CSS cursor name to the owning native window. Renderer modules
+   *  use this for embedded web/OSR views whose cursor styles are reported
+   *  out-of-band rather than through DOM style. */
+  setCursor(cursor: string): boolean {
+    const win = (globalThis as { __nativeWindow?: { setCursor?: (cursor: string) => boolean } })
+      .__nativeWindow;
+    return win?.setCursor?.(cursor) === true;
+  }
+
   requestPointerLock(): Promise<void> | void {
     this._pointerLocked = true;
     // Grab mouse + keyboard via the native window. The OS grab only applies once the

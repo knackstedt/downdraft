@@ -360,6 +360,7 @@ extern "C" {
     fn webkit_web_view_go_forward(view: gpointer);
     fn webkit_web_view_can_go_back(view: gpointer) -> c_int;
     fn webkit_web_view_can_go_forward(view: gpointer) -> c_int;
+    fn webkit_web_view_is_loading(view: gpointer) -> c_int;
     fn webkit_web_view_reload(view: gpointer);
     fn webkit_web_view_stop_loading(view: gpointer);
     fn webkit_web_view_set_zoom_level(view: gpointer, zoom_level: f64);
@@ -668,6 +669,10 @@ impl ViewShared {
 struct View {
     /// Registry busy flag (FFI claims).
     busy: AtomicBool,
+    /// Pressed wpe_input_pointer_modifier_button* bits. WebKit derives
+    /// drag-selection state from motion-event modifiers, not the preceding
+    /// button press.
+    mouse_buttons: AtomicU32,
     shared: Arc<ViewShared>,
     /// WebKitWebView GObject — owned, unref'd in destroy.
     webview: AtomicPtr<c_void>,
@@ -1237,15 +1242,48 @@ extern "C" fn on_load_changed(view: gpointer, event: c_int, data: gpointer) {
             )
         };
         core.events.push(format!(
-            "{{\"t\":\"nav\",\"url\":\"{}\",\"back\":{},\"fwd\":{}}}",
+            "{{\"t\":\"nav\",\"url\":\"{}\",\"canBack\":{},\"canFwd\":{},\"loading\":{}}}",
             common::json_escape(&url),
             if b != 0 { "true" } else { "false" },
-            if f != 0 { "true" } else { "false" }
+            if f != 0 { "true" } else { "false" },
+            if event == 3 { "false" } else { "true" }
         ));
         if event == 3 {
-            core.events.push("{\"t\":\"load\"}".to_string());
+            core.events.push(format!(
+                "{{\"t\":\"load\",\"url\":\"{}\"}}",
+                common::json_escape(&url)
+            ));
         }
     }
+}
+
+/// notify::uri — same-document history navigations (pushState/replaceState/
+/// hash changes) do not raise load-changed, but they are still browser-level
+/// navigations for the embedder's address bar and history buttons.
+extern "C" fn on_uri_notify(view: gpointer, _pspec: gpointer, data: gpointer) {
+    let shared = unsafe { &*(data as *const ViewShared) };
+    let url = unsafe {
+        let u = webkit_web_view_get_uri(view);
+        if u.is_null() {
+            String::new()
+        } else {
+            CStr::from_ptr(u).to_string_lossy().into_owned()
+        }
+    };
+    let (b, f, loading) = unsafe {
+        (
+            webkit_web_view_can_go_back(view),
+            webkit_web_view_can_go_forward(view),
+            webkit_web_view_is_loading(view),
+        )
+    };
+    shared.lock().events.push(format!(
+        "{{\"t\":\"nav\",\"url\":\"{}\",\"canBack\":{},\"canFwd\":{},\"loading\":{}}}",
+        common::json_escape(&url),
+        if b != 0 { "true" } else { "false" },
+        if f != 0 { "true" } else { "false" },
+        if loading != 0 { "true" } else { "false" }
+    ));
 }
 
 /// script-message-received::downdraft — page→host messages. The JSCValue is
@@ -1780,6 +1818,7 @@ fn create_impl(opts_json: *const c_char, width: c_int, height: c_int, scale: f32
             }
 
             connect(view, "load-changed", on_load_changed as gpointer, data);
+            connect(view, "notify::uri", on_uri_notify as gpointer, data);
             connect(
                 view,
                 "web-process-terminated",
@@ -1801,6 +1840,7 @@ fn create_impl(opts_json: *const c_char, width: c_int, height: c_int, scale: f32
 
             let v = Box::new(View {
                 busy: AtomicBool::new(false),
+                mouse_buttons: AtomicU32::new(0),
                 shared,
                 webview: AtomicPtr::new(view),
                 url: Mutex::new(String::new()),
@@ -2201,6 +2241,20 @@ fn input_pointer_impl(h: *mut c_void, t: c_int, x: f32, y: f32, btn: c_int) {
             let s = f32::from_bits(v.shared.scale_bits.load(Ordering::Acquire));
             unsafe {
                 let (px, py) = ((x * s).round() as c_int, (y * s).round() as c_int);
+                let bit = match btn {
+                    1 => 1u32 << 20,
+                    2 => 1u32 << 21,
+                    3 => 1u32 << 22,
+                    _ => 0,
+                };
+                let mut buttons = v.mouse_buttons.load(Ordering::Relaxed);
+                if t == 1 {
+                    buttons |= bit;
+                    v.mouse_buttons.store(buttons, Ordering::Relaxed);
+                } else if t == 3 {
+                    buttons = 0;
+                    v.mouse_buttons.store(0, Ordering::Relaxed);
+                }
                 if t == 0 || t == 3 {
                     let ev = WpePointerEvent {
                         type_: 1, // motion
@@ -2209,7 +2263,7 @@ fn input_pointer_impl(h: *mut c_void, t: c_int, x: f32, y: f32, btn: c_int) {
                         y: py,
                         button: 0,
                         state: 0,
-                        modifiers: 0,
+                        modifiers: buttons,
                     };
                     wpe_view_backend_dispatch_pointer_event(backend, &ev);
                 } else if t == 1 || t == 2 {
@@ -2223,7 +2277,7 @@ fn input_pointer_impl(h: *mut c_void, t: c_int, x: f32, y: f32, btn: c_int) {
                         y: py,
                         button: 0,
                         state: 0,
-                        modifiers: 0,
+                        modifiers: buttons,
                     };
                     wpe_view_backend_dispatch_pointer_event(backend, &mv);
                     let ev = WpePointerEvent {
@@ -2233,9 +2287,13 @@ fn input_pointer_impl(h: *mut c_void, t: c_int, x: f32, y: f32, btn: c_int) {
                         y: py,
                         button: btn as u32,
                         state: if t == 1 { 1 } else { 0 },
-                        modifiers: 0,
+                        modifiers: buttons,
                     };
                     wpe_view_backend_dispatch_pointer_event(backend, &ev);
+                    if t == 2 {
+                        buttons &= !bit;
+                        v.mouse_buttons.store(buttons, Ordering::Relaxed);
+                    }
                 }
             }
             pump();

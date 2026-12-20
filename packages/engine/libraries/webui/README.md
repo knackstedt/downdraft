@@ -77,7 +77,17 @@ Implemented identically by both cdylibs; bound once in
   `post_message(json)` → `globalThis.downdraft`; `poll_events` drains
   message/eval/console/cursor/status/nav events as a JSON array
 - **Input**: `input_pointer` / `input_wheel` / `input_key` / `input_touch`
-  / `input_ime` — view-local logical px, DOM button numbering
+  / `input_ime` — view-local logical px, ABI button numbering
+  (`0=none 1=left 2=middle 3=right`); `input_pointer` type `3` is a
+  hover-leave notification
+- **Browser behavior**: opaque browser-style document backgrounds by
+  default (`transparent` is an explicit overlay opt-in), disk-backed
+  profiles/session cookies, navigation events with `canBack`/`canFwd`/
+  `loading`, browser hover cursors, and pressed-button state on pointer
+  motion (required for drag text selection)
+- **Media emulation**: optional `dd_webui_set_color_scheme` extension —
+  `0=system/no override 1=light 2=dark`. The JS binding probes it separately
+  so older backend artifacts remain loadable
 - **Frames**: `take_frame` (dirty-union u64 + pixel pull) / `frame_rect` /
   `pixels` / `dimensions` / `pixel_format` — plus the shared-memory
   channel `buf_needed` / `bind_frame_buf` / `frame_into` /
@@ -104,6 +114,19 @@ CEF implements it over `CefProcessMessage` (render-process helper +
 V8 context bridge); WPE over `WebKitUserContentManager` script messages.
 Console output surfaces as `{t:"console"}` events; `console.*` in the
 page reaches `onConsole` subscribers on the host.
+
+### Backend capability notes
+
+The ABI and module API are uniform, but two browser-integration hooks are
+currently CEF-only in practice: per-view `prefers-color-scheme` emulation
+(through CDP `Emulation.setEmulatedMedia`) and hover-cursor notifications.
+WebKitGTK/WPE does not expose equivalent embedder hooks on the headless
+exportable path; `setColorScheme` degrades to a no-op there and the host
+cursor remains unchanged. WPE also does not currently enter drag-selection
+mode in exportable views even though the backend forwards pressed-button
+motion modifiers. These are backend gaps, not module-contract differences;
+keyboard selection, click/input routing, wheel scrolling, navigation events,
+and X1/X2 history routing work on both backends.
 
 ## Runtime staging
 
@@ -187,6 +210,10 @@ createWebUi({
     ui.mount({
       rect: { x: 40, y: 40, w: 640, h: 480 },
       url: "https://…",      // or html: "<!doctype html>…"
+      // Browser-like defaults: opaque viewport, persistent per-app profile,
+      // display-refresh painting, host prefers-color-scheme propagation.
+      // transparent: true is only for deliberate overlay compositing.
+      onNav: (nav) => { /* url/canBack/canFwd/loading for an address bar */ },
       onMessage: (payload) => { /* page → host */ },
       onConsole: (lvl, text) => { /* console.* */ },
     }).then((view) => {

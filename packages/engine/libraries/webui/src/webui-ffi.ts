@@ -19,7 +19,7 @@ import { existsSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import type { WebUiBackend, WebUiEvent, WebUiViewStatus } from "./types";
+import type { WebUiBackend, WebUiColorScheme, WebUiEvent, WebUiViewStatus } from "./types";
 
 // import.meta.url is per-module (correct in every context); the __dirname
 // global is the ENTRY file's dir under bun/node — wrong for library code —
@@ -92,12 +92,12 @@ export function findWebUiLibrary(backend: WebUiBackend): string | null {
 //
 // Precedence (documented in libraries/webui/README + the webui plan):
 //   1. createWebUi({ backend }) — the caller passes `explicit` here
-//   2. DD_WEBUI_BACKEND env ("cef" | "wpe" | "none" | "auto")
-//   3. downdraft.config.json webui.backend — the dev/release shell reads
-//      the config and re-exports it as DD_WEBUI_BACKEND, so by the time a
-//      app boots only env remains
-//   4. --webui= CLI flag — same mechanism (forwarded into env)
-//   5. platform default: cef on desktop, wpe on android
+//   2. DD_WEBUI_BACKEND env ("cef" | "wpe" | "none" | "auto"), as resolved
+//      by the dev shell. Its precedence upstream is --webui= CLI flag →
+//      pre-existing DD_WEBUI_BACKEND → downdraft.config.json webui.backend;
+//      the chosen value is re-exported as DD_WEBUI_BACKEND, so by the time
+//      an app boots only env remains
+//   3. platform default: cef on desktop, wpe on android
 // "none" → null (the module stays a no-op instead of crashing).
 
 export function resolveWebUiBackend(explicit?: WebUiBackend | "auto" | "none" | null): WebUiBackend | null {
@@ -171,7 +171,18 @@ const WEBUI_SPEC: Record<string, CFunction> = {
 
 export type WebUiSymbols = Record<keyof typeof WEBUI_SPEC, (...args: any[]) => any>;
 
-interface LoadedLib { symbols: WebUiSymbols; path: string }
+// Optional per-backend extensions. Probed separately so an older artifact
+// remains ABI-compatible with the frozen core instead of failing the whole
+// dlopen when it predates a feature.
+const WEBUI_EXT_SPEC: Record<string, CFunction> = {
+  dd_webui_set_color_scheme: { args: ["ptr", "i32"], returns: "i32" },
+};
+
+export interface WebUiExtSymbols {
+  dd_webui_set_color_scheme: (handle: number | bigint, scheme: number) => number;
+}
+
+interface LoadedLib { symbols: WebUiSymbols; ext: Partial<WebUiExtSymbols>; path: string }
 
 const cache = new Map<WebUiBackend, LoadedLib | null>();
 /** dlopen failure detail for diagnostics — a missing artifact returns null
@@ -188,7 +199,11 @@ export function loadWebUiLib(backend: WebUiBackend): LoadedLib | null {
   try {
     assertNativeAbi(path, LIB_NAME[backend], EXPECTED_WEBUI_ABI);
     const symbols = dlopen(path, WEBUI_SPEC).symbols as WebUiSymbols;
-    const entry = { symbols, path };
+    let ext: Partial<WebUiExtSymbols> = {};
+    try {
+      ext = dlopen(path, WEBUI_EXT_SPEC).symbols as unknown as Partial<WebUiExtSymbols>;
+    } catch { /* artifact predates the optional extension */ }
+    const entry = { symbols, ext, path };
     cache.set(backend, entry);
     return entry;
   } catch (e) {
@@ -213,7 +228,8 @@ export interface WebUiGlobalInitOpts {
   /** CEF: path to the render/GPU-process helper binary (staged next to the
    *  cdylib as downdraft_cef_helper). */
   helperPath?: string;
-  /** Cache/data dir (profile). Defaults to a temp profile per run. */
+  /** Cache/data dir (profile). The native host passes a per-app userData
+   *  profile; direct consumers get a stable per-user cache fallback. */
   cachePath?: string;
   userAgent?: string;
   /** CEF: use CefDoMessageLoopWork instead of the internal message loop —
@@ -293,6 +309,7 @@ function unpackRect(v: bigint): { x: number; y: number; w: number; h: number } |
 export class WebUIView {
   private handle: number | bigint;
   private lib: WebUiSymbols;
+  private ext: Partial<WebUiExtSymbols>;
   readonly backend: WebUiBackend;
   /** Dirty union of the frame pullFrame() last produced — frameRect()
    *  reports this (mirroring the "rect of the frame pullFrame just
@@ -303,8 +320,9 @@ export class WebUIView {
   height: number;
   scale: number;
 
-  private constructor(lib: WebUiSymbols, backend: WebUiBackend, handle: number | bigint, w: number, h: number, scale: number) {
+  private constructor(lib: WebUiSymbols, ext: Partial<WebUiExtSymbols>, backend: WebUiBackend, handle: number | bigint, w: number, h: number, scale: number) {
     this.lib = lib;
+    this.ext = ext;
     this.backend = backend;
     this.handle = handle;
     this.width = w;
@@ -314,7 +332,7 @@ export class WebUIView {
 
   static create(
     backend: WebUiBackend,
-    opts: { url?: string; html?: string; transparent?: boolean; interactive?: boolean; frameRate?: number; userAgent?: string; maxCrashRetries?: number; pullOnly?: boolean },
+    opts: { url?: string; html?: string; transparent?: boolean; interactive?: boolean; frameRate?: number; colorScheme?: WebUiColorScheme; userAgent?: string; maxCrashRetries?: number; pullOnly?: boolean },
     width: number,
     height: number,
     scale = 1,
@@ -325,7 +343,7 @@ export class WebUIView {
       JSON.stringify(opts), width | 0, height | 0, scale,
     ) as number | bigint;
     if (!h) return null;
-    const v = new WebUIView(entry.symbols, backend, h, width, height, scale);
+    const v = new WebUIView(entry.symbols, entry.ext, backend, h, width, height, scale);
     if (opts.maxCrashRetries !== undefined) v.setCrashPolicy(opts.maxCrashRetries);
     return v;
   }
@@ -364,6 +382,13 @@ export class WebUIView {
 
   setInteractive(on: boolean): void {
     this.lib.dd_webui_set_interactive(this.handle, on ? 1 : 0);
+  }
+
+  /** Apply prefers-color-scheme emulation. Returns false when the loaded
+   *  backend artifact predates the optional capability. */
+  setColorScheme(scheme: WebUiColorScheme): boolean {
+    const code = scheme === "dark" ? 2 : scheme === "light" ? 1 : 0;
+    return (this.ext.dd_webui_set_color_scheme?.(this.handle, code) ?? 0) === 1;
   }
 
   // ── JS bridge ──

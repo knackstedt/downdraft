@@ -86,7 +86,7 @@ use winit::event_loop::EventLoopProxy;
 use winit::platform::pump_events::EventLoopExtPumpEvents;
 #[cfg(not(target_os = "android"))]
 use winit::window::WindowAttributes;
-use winit::window::{CursorGrabMode, Fullscreen, Window, WindowId, WindowLevel};
+use winit::window::{CursorGrabMode, CursorIcon, Fullscreen, Window, WindowId, WindowLevel};
 
 /// Subsystem tags — dd_window_get_subsystem wire value.
 mod syswm {
@@ -1532,6 +1532,42 @@ pub extern "C" fn dd_window_secondary_set_close_intercept(handle: c_int, on: c_i
             ctx.input.entry(id).or_default().close_intercept = on != 0;
         });
     });
+}
+
+/// Set the window cursor from a CSS cursor name — the embedding layer for
+/// OSR/web views cannot use DOM cursor styling, but the browser reports the
+/// same standard names. Returns 1 when the name was recognized/applied.
+/// "none" hides the cursor; the next recognized non-none cursor restores it
+/// unless the window is currently input-grabbed.
+#[no_mangle]
+pub extern "C" fn dd_window_secondary_set_cursor(handle: c_int, name: *const c_char) -> c_int {
+    ffi!(0, {
+        if name.is_null() {
+            return 0;
+        }
+        let name = unsafe { CStr::from_ptr(name) }
+            .to_string_lossy()
+            .trim()
+            .to_ascii_lowercase();
+        let Some(w) = window_by_handle(handle.max(0) as u32) else {
+            return 0;
+        };
+        if name == "none" {
+            w.set_cursor_visible(false);
+            return 1;
+        }
+        let Ok(icon) = name.parse::<CursorIcon>() else {
+            return 0;
+        };
+        w.set_cursor(icon);
+        let id = w.id();
+        let grabbed = with_ctx(|ctx| ctx.input.get(&id).map(|i| i.grabbed).unwrap_or(false))
+            .unwrap_or(false);
+        if !grabbed {
+            w.set_cursor_visible(true);
+        }
+        1
+    })
 }
 
 // ── Event polling ──

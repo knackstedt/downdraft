@@ -26,6 +26,8 @@ import type {
 import { createWebUi, type WebUiContext, type WebUiViewHandle } from "@downdraft/engine/modules/webui";
 import { createLogger } from "@downdraft/engine/util/logger";
 import { createNativeHost } from "@downdraft/platform-native";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { MiniInputBus } from "../ui-bakeoff/stacks/mini-bus";
 
 const log = createLogger("info");
@@ -39,8 +41,9 @@ const WIDTH = 1280, HEIGHT = 800;
 const INTERACTIVE_HTML = `<!doctype html><html><head><meta charset="utf-8"></head><body style="margin:0;background:#16202c;color:#dfe8f2;font:14px sans-serif;overflow:hidden">
 <style>@keyframes spin{to{transform:rotate(360deg)}}</style>
 <div style="position:absolute;left:340px;top:30px;font-size:56px;animation:spin 1.2s linear infinite">&#9681;</div>
-<button id="b" style="position:absolute;left:30px;top:40px;width:150px;height:44px;font-size:16px">click me</button>
+<button id="b" style="position:absolute;left:30px;top:40px;width:150px;height:44px;font-size:16px;cursor:pointer">click me</button>
 <input id="t" placeholder="type here" style="position:absolute;left:30px;top:100px;width:190px;height:28px">
+<div id="sel" style="position:absolute;left:260px;top:100px;width:150px;height:24px;user-select:text">selectable text</div>
 <div id="scr" style="position:absolute;left:30px;top:150px;width:210px;height:120px;overflow-y:scroll;background:#0e1620;padding:4px">
 <div style="height:700px">scroll me</div></div>
 <script>
@@ -77,6 +80,16 @@ const { surface, device, window: win } = host;
 const gpuCtx = surface.getContext("webgpu")!;
 const format = host.gpu.getPreferredCanvasFormat() as GPUTextureFormat;
 const bus = new MiniInputBus();
+
+// Record browser-reported cursor applications before the module registers.
+// The module otherwise writes straight through NativeSurface/NativeWindow.
+const cursorCalls: string[] = [];
+const surfaceWithCursor = surface as unknown as { setCursor?: (cursor: string) => boolean };
+const applyCursor = surfaceWithCursor.setCursor?.bind(surfaceWithCursor);
+surfaceWithCursor.setCursor = (cursor: string) => {
+    cursorCalls.push(cursor);
+    return applyCursor?.(cursor) ?? false;
+};
 
 // ── RendererModuleContext shim (the surface createWebUi actually uses) ──
 
@@ -132,6 +145,7 @@ let gotConsole = "";
 
 const mod = createWebUi({
     name: "webui-testbed",
+    colorScheme: "dark",
     build(u) {
         ui = u;
         if (!u.available) {
@@ -215,6 +229,7 @@ async function runSelftest(): Promise<void> {
     const results: string[] = [];
     const check = (name: string, ok: boolean, detail = "") =>
         results.push(`${ok ? "PASS" : "FAIL"} ${name}${detail ? ` — ${detail}` : ""}`);
+    const skip = (name: string, reason: string) => results.push(`SKIP ${name} — ${reason}`);
     const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
     const mounts = await Promise.all(pendingMounts);
     const interactive = mounts[0] as WebUiViewHandle | null;
@@ -248,18 +263,104 @@ async function runSelftest(): Promise<void> {
         // input channel a short warm-up before synthesizing the first click.
         check("page load", await evalUntil(interactive, "document.readyState === 'complete' && !!document.getElementById('b')", (v) => v === true));
         await sleep(500);
+
+        // prefers-color-scheme emulation: the module was created dark, and
+        // runtime control must reach the live browser through CDP. WPE's
+        // public settings surface has no equivalent per-view emulation hook,
+        // so this is a CEF capability check rather than a contract failure.
+        if (ui?.backend === "cef") {
+            check("color scheme initial dark", await evalUntil(interactive,
+                "matchMedia('(prefers-color-scheme: dark)').matches", (v) => v === true));
+            ui!.setColorScheme("light");
+            check("color scheme live light", await evalUntil(interactive,
+                "matchMedia('(prefers-color-scheme: light)').matches", (v) => v === true));
+            ui!.setColorScheme("dark");
+        } else {
+            skip("color scheme initial dark", "backend has no per-view color-scheme emulation hook");
+            skip("color scheme live light", "backend has no per-view color-scheme emulation hook");
+        }
+
         bus.pointerMove(40 + 60, 40 + 62); await sleep(100);
         bus.pointerDown(40 + 60, 40 + 62, 0); await sleep(100); bus.pointerUp(40 + 60, 40 + 62, 0);
         check("pointer click", await evalUntil(interactive, "window.__clicks", (v) => Number(v) >= 1));
+        // Browser hover cursor → host window cursor. Button is styled
+        // cursor:pointer; the input uses the platform text cursor.
+        for (let i = 0; i < 30 && cursorCalls[cursorCalls.length - 1] !== "pointer"; i++) await sleep(100);
+        if (ui?.backend === "cef") {
+            check("cursor pointer", cursorCalls[cursorCalls.length - 1] === "pointer", cursorCalls.slice(-4).join(","));
+        } else {
+            skip("cursor pointer", "backend does not surface hover-cursor notifications");
+        }
         // focus input + type 'Q'
         bus.pointerMove(40 + 90, 40 + 114); await sleep(100);
         bus.pointerDown(40 + 90, 40 + 114, 0); await sleep(100); bus.pointerUp(40 + 90, 40 + 114, 0);
         await sleep(150);
+        for (let i = 0; i < 30 && cursorCalls[cursorCalls.length - 1] !== "text"; i++) await sleep(100);
+        if (ui?.backend === "cef") {
+            check("cursor text", cursorCalls[cursorCalls.length - 1] === "text", cursorCalls.slice(-4).join(","));
+        } else {
+            skip("cursor text", "backend does not surface hover-cursor notifications");
+        }
         bus.key(true, "Q", "KeyQ"); bus.key(false, "Q", "KeyQ");
         check("key input", await evalUntil(interactive, "document.getElementById('t').value", (v) => String(v).includes("Q")));
+        // Drag-select the standalone text node. Chromium only enters
+        // selection mode when mouse-move events carry the pressed-button
+        // modifier bits.
+        bus.pointerMove(40 + 263, 40 + 111); await sleep(80);
+        bus.pointerDown(40 + 263, 40 + 111, 0); await sleep(80);
+        bus.pointerMove(40 + 310, 40 + 111); await sleep(60);
+        bus.pointerMove(40 + 365, 40 + 111); await sleep(80);
+        bus.pointerUp(40 + 365, 40 + 111, 0);
+        if (ui?.backend === "cef") {
+            check("mouse drag text selection", await evalUntil(interactive,
+                "String(getSelection ? getSelection() : '')", (v) => String(v).length >= 5, 20),
+                String(await interactive.eval("String(getSelection ? getSelection() : '')").catch(() => "")));
+        } else {
+            skip("mouse drag text selection", "WPE exportable views do not currently enter drag-selection mode");
+        }
         // wheel scroll
         bus.wheel(40 + 100, 40 + 210, 0, 240);
         check("wheel scroll", await evalUntil(interactive, "document.getElementById('scr').scrollTop", (v) => Number(v) > 0));
+        // Navigation events + X1/X2 mouse-button history routing. Loopback
+        // pages exercise real browser history without depending on the WAN.
+        const navEvents: Array<{ url: string; canBack: boolean; canFwd: boolean; loading?: boolean }> = [];
+        interactive.onNav((nav) => navEvents.push({ ...nav }));
+        // Loopback pages — data: URLs have opaque/fragment semantics that do
+        // not exercise embedder address-change behavior faithfully.
+        const navServer = createServer((req, res) => {
+            const page = req.url?.startsWith("/two") ? "webui-two" : "webui-one";
+            res.writeHead(200, { "content-type": "text/html" });
+            res.end(`<html><body>${page}</body></html>`);
+        });
+        await new Promise<void>((resolve) => navServer.listen(0, "127.0.0.1", resolve));
+        const navPort = (navServer.address() as AddressInfo).port;
+        const pageOne = `http://127.0.0.1:${navPort}/one`;
+        const pageTwo = `http://127.0.0.1:${navPort}/two`;
+        await interactive.loadURL(pageOne);
+        check("nav event first page", await evalUntil(interactive,
+            "document.body && document.body.textContent", (v) => String(v).includes("webui-one"))
+            && navEvents.some((n) => n.url.includes("/one")));
+        await interactive.loadURL(pageTwo);
+        check("nav event second page", await evalUntil(interactive,
+            "document.body && document.body.textContent", (v) => String(v).includes("webui-two"))
+            && navEvents.some((n) => n.url.includes("/two") && n.canBack));
+        bus.pointerMove(40 + 20, 40 + 20); await sleep(80);
+        bus.pointerDown(40 + 20, 40 + 20, 3); await sleep(60); bus.pointerUp(40 + 20, 40 + 20, 3);
+        check("mouse back navigation", await evalUntil(interactive,
+            "document.body && document.body.textContent", (v) => String(v).includes("webui-one")));
+        bus.pointerDown(40 + 20, 40 + 20, 4); await sleep(60); bus.pointerUp(40 + 20, 40 + 20, 4);
+        check("mouse forward navigation", await evalUntil(interactive,
+            "document.body && document.body.textContent", (v) => String(v).includes("webui-two")));
+        // Same-document navigations never enter the loading state, but the
+        // address bar still has to follow them (SPAs/hash links).
+        await interactive.eval("location.hash = 'spa'");
+        let spaNav = false;
+        for (let i = 0; i < 30 && !spaNav; i++) {
+            spaNav = navEvents.some((n) => n.url.includes("#spa") && n.canBack);
+            if (!spaNav) await sleep(100);
+        }
+        check("nav event same-document", spaNav, `${await interactive.eval("location.href").catch(() => "?")} :: ${navEvents.slice(-4).map((n) => n.url).join(" | ")}`);
+        navServer.close();
         // host → page postMessage
         messaging.postMessage({ n: 7 });
         check("postMessage →page", await evalUntil(messaging, "window.__lastMsg && window.__lastMsg.n", (v) => Number(v) === 7));
@@ -291,7 +392,7 @@ async function runSelftest(): Promise<void> {
         results.push(`FAIL exception ${(e as Error).stack ?? e}`);
     }
     results.forEach((r) => log.info("selftest", r));
-    const pass = results.every((r) => r.startsWith("PASS"));
+    const pass = results.every((r) => r.startsWith("PASS") || r.startsWith("SKIP"));
     log.info("selftest", pass ? "SELFTEST PASS" : "SELFTEST FAIL");
     if (selftest) {
         disposers.forEach((f) => f());

@@ -56,6 +56,7 @@ import {
     KMOD_SHIFT,
     win,
     winDesktop,
+    winCursor,
     winClipboardExt,
     winDisplayExt,
     winExt,
@@ -1726,6 +1727,14 @@ export class NativeWindow extends MiniEventTarget {
    *  the platform supports it. */
   requestAttention(urgent = false): void {
     winDesktop.dd_window_secondary_request_attention?.(this.windowHandle, urgent ? 1 : 0);
+  }
+
+  /** Apply a standard CSS cursor name to this window. Returns false on old
+   *  native libs / unknown names. Primarily for embedded web views, where
+   *  the page-reported cursor cannot affect the host window by itself. */
+  setCursor(cursor: string): boolean {
+    try { return (winCursor.dd_window_secondary_set_cursor?.(this.windowHandle, cursor) ?? 0) === 1; }
+    catch { return false; }
   }
 
   /** Effective window theme — "light" | "dark" | "unknown" (absent lib or

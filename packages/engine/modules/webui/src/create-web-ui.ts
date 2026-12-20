@@ -16,6 +16,7 @@ import { downdraft } from "@downdraft/engine/app/main";
 import { resolveWebUiBackend } from "@downdraft/engine/libraries/webui";
 import type {
     WebUiBackend,
+    WebUiColorScheme,
     WebUiHostBridge,
     WebUiViewStatus,
 } from "@downdraft/engine/libraries/webui/types";
@@ -27,6 +28,13 @@ import { WebUiTextureSource } from "./texture-source";
 const log = createLogger("info");
 
 // ── Public surface ──
+
+export interface WebUiNavState {
+  url: string;
+  canBack: boolean;
+  canFwd: boolean;
+  loading?: boolean;
+}
 
 export interface WebUiPanelSpec {
   /** View id — auto-generated when omitted. */
@@ -40,18 +48,33 @@ export interface WebUiPanelSpec {
   scale?: number;
   /** Forward input to the page. Default true. */
   interactive?: boolean;
+  /** Transparent page background. Default false — browser panels render an
+   *  opaque browser-style document background unless overlay compositing is
+   *  explicitly requested. */
+  transparent?: boolean;
+  /** Repaint-rate hint in Hz. Default: createWebUi's frameRate, which in
+   *  turn follows the host display refresh rate (60 when unknown). */
+  frameRate?: number;
+  /** Per-panel prefers-color-scheme override. Default: module setting. */
+  colorScheme?: WebUiColorScheme;
   /** Compositor draw order — higher renders later. Default 0. */
   order?: number;
   maxCrashRetries?: number;
   onMessage?: (payload: unknown) => void;
   onConsole?: (level: number, text: string) => void;
   onStatus?: (status: WebUiViewStatus) => void;
+  onNav?: (nav: WebUiNavState) => void;
 }
 
 export interface WebUiViewHandle {
   readonly id: string;
   readonly rect: { x: number; y: number; w: number; h: number };
   readonly status: WebUiViewStatus;
+  /** Latest renderer-initiated navigation state reported by the browser. */
+  readonly nav: WebUiNavState;
+  /** Subscribe to navigation state changes. The callback fires immediately
+   *  with the latest state when one is already known. */
+  onNav(cb: (nav: WebUiNavState) => void): () => void;
   eval(js: string): Promise<unknown>;
   postMessage(payload: unknown): void;
   loadURL(url: string): Promise<void>;
@@ -73,6 +96,11 @@ export interface WebUiContext {
   readonly available: boolean;
   /** True when a pointer position is over an interactive panel. */
   isPointerOverUI(x?: number, y?: number): boolean;
+  /** Module-wide prefers-color-scheme mode. Panels without a per-panel
+   *  override are re-emulated when this changes; "system" follows the host
+   *  window theme where the platform reports it. */
+  setColorScheme(scheme: WebUiColorScheme): void;
+  readonly colorScheme: WebUiColorScheme;
 }
 
 export interface WebUiOptions {
@@ -83,6 +111,11 @@ export interface WebUiOptions {
   /** Compositor draw order for all webui panels — html-ui composites at 0,
    *  so embeds that must paint above Blitz chrome should pass > 0. */
   compositorOrder?: number;
+  /** Module-wide prefers-color-scheme propagation. Default "system". */
+  colorScheme?: WebUiColorScheme;
+  /** Repaint-rate hint for mounted views. Default follows the host display
+   *  refresh rate (falling back to 60Hz when the platform cannot report it). */
+  frameRate?: number;
   build(ui: WebUiContext): void;
 }
 
@@ -96,6 +129,9 @@ interface PanelState {
   src: WebUiTextureSource;
   comp: CompositePanel;
   unsubs: Array<() => void>;
+  cursor: string;
+  nav: WebUiNavState;
+  navCbs: Set<(nav: WebUiNavState) => void>;
 }
 
 let viewSeq = 0;
@@ -107,6 +143,8 @@ export function createWebUi(options: WebUiOptions): RendererModule {
   let unregCompositor: (() => void) | null = null;
   let unsubs: Array<() => void> = [];
   let pointerDownOn: string | null = null;
+  let pointerHoverPanel: string | null = null;
+  let navMousePanel: string | null = null;
   let focusedPanel: string | null = null;
 
   return {
@@ -132,6 +170,50 @@ export function createWebUi(options: WebUiOptions): RendererModule {
         const sf = (surface as { scaleFactor?: number | (() => number) }).scaleFactor;
         const v = typeof sf === "function" ? sf() : sf;
         return typeof v === "number" && isFinite(v) && v > 0.05 && v <= 5 ? v : 1;
+      };
+
+      // ── Display/browser behavior defaults ──
+      const displayFrameRate = () => {
+        if (options.frameRate !== undefined) return Math.max(1, Math.min(240, Math.round(options.frameRate)));
+        const rr = (globalThis as {
+          __nativeWindow?: { getDisplayInfo?: () => { refreshRate?: number } };
+        }).__nativeWindow?.getDisplayInfo?.().refreshRate;
+        return typeof rr === "number" && isFinite(rr) && rr > 1
+          ? Math.max(24, Math.min(240, Math.round(rr)))
+          : 60;
+      };
+      let moduleColorScheme: WebUiColorScheme = options.colorScheme ?? "system";
+      const resolveColorScheme = (mode: WebUiColorScheme): WebUiColorScheme => {
+        if (mode !== "system") return mode;
+        const theme = downdraft.getTheme?.();
+        return theme === "dark" || theme === "light" ? theme : "system";
+      };
+      const applyColorScheme = (p: PanelState) => {
+        bridge?.setColorScheme(p.id, resolveColorScheme(p.spec.colorScheme ?? moduleColorScheme));
+      };
+      const applyColorSchemes = () => panels.forEach(applyColorScheme);
+      const offTheme = downdraft.onThemeChanged?.(() => applyColorSchemes());
+      if (offTheme) unsubs.push(offTheme);
+
+      // The browser reports CSS cursor names but cannot move the embedding
+      // window's OS cursor itself. Apply them only while the pointer is over
+      // the originating panel; leaving every panel restores the default.
+      let nativeCursor = "default";
+      const setNativeCursor = (cursor: string) => {
+        const next = cursor || "default";
+        if (next === nativeCursor) return;
+        nativeCursor = next;
+        const s = surface as { setCursor?: (cursor: string) => boolean | void };
+        if (typeof s.setCursor === "function") {
+          s.setCursor(next);
+          return;
+        }
+        (globalThis as {
+          __nativeWindow?: { setCursor?: (cursor: string) => boolean | void };
+        }).__nativeWindow?.setCursor?.(next);
+      };
+      const syncCursor = (target: PanelState | null) => {
+        setNativeCursor(target?.cursor ?? "default");
       };
 
       // ── Bridge: explicit backend → forBackend sibling; else host default ──
@@ -185,10 +267,24 @@ export function createWebUi(options: WebUiOptions): RendererModule {
         bridge?.sendInputEvent(id, { ...ev });
       };
 
+      const syncHover = (target: PanelState | null, e: { clientX: number; clientY: number; shiftKey?: boolean; ctrlKey?: boolean; altKey?: boolean; metaKey?: boolean }) => {
+        const nextId = target?.id ?? null;
+        if (pointerHoverPanel !== nextId) {
+          const prev = pointerHoverPanel ? panels.find((p) => p.id === pointerHoverPanel) : null;
+          if (prev) {
+            const c = local(prev, e);
+            send(prev.id, { type: "mouseLeave", x: c.x, y: c.y, modifiers: modsOf(e) });
+          }
+          pointerHoverPanel = nextId;
+        }
+        syncCursor(target);
+      };
+
       const bus = ctx.getInputBus();
       unsubs.push(
         bus.onPointerMove((e, _ctrl) => {
           const target = panels.find((p) => p.id === pointerDownOn) ?? panelAt(e.clientX, e.clientY);
+          syncHover(target, e);
           if (target) {
             const c = local(target, e);
             send(target.id, { type: "mouseMove", x: c.x, y: c.y, modifiers: modsOf(e) });
@@ -196,6 +292,19 @@ export function createWebUi(options: WebUiOptions): RendererModule {
         }, -10),
         bus.onPointerDown((e, ctrl) => {
           const p = panelAt(e.clientX, e.clientY);
+          // DOM/auxiliary button numbering: 3=X1/back, 4=X2/forward. Real
+          // browsers treat these as navigation chords rather than page mouse
+          // buttons; CEF has no X1/X2 MouseButtonType, so route them to the
+          // view's history here.
+          if (e.button === 3 || e.button === 4) {
+            navMousePanel = null;
+            if (p) {
+              ctrl.stopPropagation();
+              navMousePanel = p.id;
+              bridge?.navigate(p.id, e.button === 3 ? "back" : "forward");
+            }
+            return;
+          }
           if (!p) {
             if (focusedPanel) { bridge?.setFocus(focusedPanel, false); focusedPanel = null; }
             return;
@@ -205,10 +314,19 @@ export function createWebUi(options: WebUiOptions): RendererModule {
           ctrl.stopPropagation();
           pointerDownOn = p.id;
           focusedPanel = p.id;
+          syncHover(p, e);
           bridge?.setFocus(p.id, true);
           send(p.id, { type: "mouseDown", x: c.x, y: c.y, button: btn(e.button), modifiers: modsOf(e) });
         }, -10),
         bus.onPointerUp((e, ctrl) => {
+          // The releasing half of a consumed back/forward press must not
+          // leak through as a left/right click or app canvas input.
+          if (navMousePanel) {
+            ctrl.stopPropagation();
+            navMousePanel = null;
+            return;
+          }
+          if (e.button === 3 || e.button === 4) return;
           const downOn = pointerDownOn ? panels.find((p) => p.id === pointerDownOn) : null;
           pointerDownOn = null;
           const p = downOn ?? panelAt(e.clientX, e.clientY);
@@ -216,6 +334,11 @@ export function createWebUi(options: WebUiOptions): RendererModule {
           ctrl.stopPropagation();
           const c = local(p, e);
           send(p.id, { type: "mouseUp", x: c.x, y: c.y, button: btn(e.button), modifiers: modsOf(e) });
+          // A released capture outside the panel ends the browser hover too;
+          // without the explicit leave Chromium retains stale hover/cursor
+          // state at the panel edge.
+          const over = panelAt(e.clientX, e.clientY);
+          syncHover(over, e);
         }, -10),
         bus.onWheel((e, ctrl) => {
           const p = panelAt(e.clientX, e.clientY);
@@ -230,6 +353,14 @@ export function createWebUi(options: WebUiOptions): RendererModule {
           // Real browsers want every key while focused — unlike Blitz's
           // editing-gate, a focused web panel owns the keyboard.
           ctrl.stopPropagation();
+          if ((e.altKey && e.key === "ArrowLeft") || e.key === "BrowserBack") {
+            bridge?.navigate(p.id, "back");
+            return;
+          }
+          if ((e.altKey && e.key === "ArrowRight") || e.key === "BrowserForward") {
+            bridge?.navigate(p.id, "forward");
+            return;
+          }
           send(p.id, { type: "keyDown", x: 0, y: 0, key: e.key, code: e.code, text: e.key.length === 1 ? e.key : undefined, repeat: e.repeat, modifiers: modsOf(e) });
         }, -10),
         bus.onKeyUp((e, ctrl) => {
@@ -306,7 +437,7 @@ export function createWebUi(options: WebUiOptions): RendererModule {
         if (!bridge || panels.length === 0) return;
         pullPanels();
         const fast = performance.now() < pixelPollFastUntil;
-        pixelPollTimer = setTimeout(pollPixels, fast ? 16 : 250);
+        pixelPollTimer = setTimeout(pollPixels, fast ? 8 : 250);
       };
       const syncPixelPolling = () => {
         if (bridge && panels.length > 0) {
@@ -336,7 +467,9 @@ export function createWebUi(options: WebUiOptions): RendererModule {
           url: spec.url,
           html: spec.html,
           interactive: spec.interactive ?? true,
-          frameRate: 60,
+          transparent: spec.transparent ?? false,
+          frameRate: spec.frameRate ?? displayFrameRate(),
+          colorScheme: resolveColorScheme(spec.colorScheme ?? moduleColorScheme),
           maxCrashRetries: spec.maxCrashRetries,
         });
         if (!ok) return null;
@@ -353,10 +486,6 @@ export function createWebUi(options: WebUiOptions): RendererModule {
           srgbView: true,
         };
         const unsubs: Array<() => void> = [];
-        if (spec.onMessage) unsubs.push(bridge.onMessage(id, spec.onMessage));
-        if (spec.onConsole) unsubs.push(bridge.onConsole(id, spec.onConsole));
-        if (spec.onStatus) unsubs.push(bridge.onStatus(id, spec.onStatus));
-
         const state: PanelState = {
           spec: { interactive: true, ...spec },
           id,
@@ -364,11 +493,34 @@ export function createWebUi(options: WebUiOptions): RendererModule {
           src,
           comp,
           unsubs,
+          cursor: "default",
+          nav: { url: spec.url ?? "", canBack: false, canFwd: false },
+          navCbs: new Set(),
         };
+        if (spec.onMessage) unsubs.push(bridge.onMessage(id, spec.onMessage));
+        if (spec.onConsole) unsubs.push(bridge.onConsole(id, spec.onConsole));
+        if (spec.onStatus) unsubs.push(bridge.onStatus(id, spec.onStatus));
+        unsubs.push(bridge.onCursor(id, (cursor) => {
+          state.cursor = cursor || "default";
+          if (pointerHoverPanel === id || pointerDownOn === id) syncCursor(state);
+        }));
+        unsubs.push(bridge.onNav(id, (nav) => {
+          state.nav = { ...nav };
+          spec.onNav?.(state.nav);
+          state.navCbs.forEach((cb) => cb(state.nav));
+        }));
+        applyColorScheme(state);
+
         const handle: WebUiViewHandle = {
           id,
           get rect() { return comp.rect; },
           get status() { return bridge?.status(id) ?? "failed"; },
+          get nav() { return state.nav; },
+          onNav: (cb) => {
+            state.navCbs.add(cb);
+            cb(state.nav);
+            return () => state.navCbs.delete(cb);
+          },
           eval: (js) => bridge!.eval(id, js),
           postMessage: (payload) => bridge?.postMessage(id, payload),
           loadURL: (url) => bridge!.loadURL(id, url),
@@ -397,6 +549,11 @@ export function createWebUi(options: WebUiOptions): RendererModule {
             syncPixelPolling();
             if (focusedPanel === id) focusedPanel = null;
             if (pointerDownOn === id) pointerDownOn = null;
+            if (navMousePanel === id) navMousePanel = null;
+            if (pointerHoverPanel === id) {
+              pointerHoverPanel = null;
+              setNativeCursor("default");
+            }
             src.destroy();
             markDirty();
             await bridge?.destroyView(id);
@@ -417,6 +574,11 @@ export function createWebUi(options: WebUiOptions): RendererModule {
           if (x === undefined || y === undefined) return panels.some((p) => p.spec.interactive);
           return panelAt(x, y) !== null;
         },
+        setColorScheme: (scheme) => {
+          moduleColorScheme = scheme;
+          applyColorSchemes();
+        },
+        get colorScheme() { return moduleColorScheme; },
       };
 
       options.build(ui);
@@ -428,6 +590,11 @@ export function createWebUi(options: WebUiOptions): RendererModule {
         unregCompositor = null;
         panels.forEach((p) => { p.unsubs.forEach((u) => u()); p.src.destroy(); });
         panels = [];
+        pointerHoverPanel = null;
+        pointerDownOn = null;
+        navMousePanel = null;
+        focusedPanel = null;
+        setNativeCursor("default");
         if (pixelPollTimer !== null) {
           clearTimeout(pixelPollTimer);
           pixelPollTimer = null;
