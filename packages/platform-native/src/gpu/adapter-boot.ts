@@ -207,14 +207,14 @@ export async function acquireAdapterAndDevice(
   // a dedicated instance that includes software ICDs — same second-instance
   // pattern as the GL tier.
   if (!adapter && (plan.tryHardwareFirst ? mayFallback : true)) {
-    adapter = await requestAdapter(true);
+    // Go straight to a software-ICD instance rather than probing the primary
+    // one first: the primary instance intentionally filters llvmpipe out
+    // when hardware exists, so that probe is almost always a noisy null
+    // adapter request before the dedicated instance succeeds.
+    const swGpu = new WgpuGPU(undefined, { software: true });
+    adapter = await swGpu.requestAdapter({ powerPreference, forceFallbackAdapter: true });
     usedSoftware = !!adapter;
-    if (!adapter) {
-      const swGpu = new WgpuGPU(undefined, { software: true });
-      adapter = await swGpu.requestAdapter({ powerPreference, forceFallbackAdapter: true });
-      usedSoftware = !!adapter;
-      if (adapter) adoptGpuInstance(swGpu, gpu, opts.window);
-    }
+    if (adapter) adoptGpuInstance(swGpu, gpu, opts.window);
   }
   if (!adapter) return null;
   const device = await adapter.requestDevice(describe(adapter));
