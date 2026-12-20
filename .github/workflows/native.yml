@@ -70,6 +70,7 @@ jobs:
       # machine-wide Visual C++ redistributable prerequisite.
       - name: Configure static CRT linkage on Windows
         if: runner.os == 'Windows'
+        shell: bash # windows-latest defaults to pwsh, where $GITHUB_ENV is not the env file
         run: echo "RUSTFLAGS=-Ctarget-feature=+crt-static" >> "$GITHUB_ENV"
 
       # Saves ~/.cargo + target/ keyed on Cargo.lock — the darwin-x64 leg
