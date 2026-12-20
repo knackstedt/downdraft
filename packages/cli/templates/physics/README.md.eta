@@ -1,46 +1,45 @@
 # <%= it.name %>
 
-<% if (it.description) { %><%= it.description %><% } else { %>A physics-based app built with the DownDraft Engine.<% } %>
+<% if (it.description) { %><%= it.description %><% } else { %>A physics-enabled app built with the DownDraft Engine.<% } %>
 
-## Getting Started
+## Develop
 
 ```bash
-# Install dependencies
 bun install
-
-# Start dev server
-npm run dev
-
-# Build for production
-npm run build
-
-# Export for distribution
-npm run export
+bun run dev       # native window + tiered HMR
 ```
 
-## Project Structure
+Press **F12** in the app window to toggle the devtools overlay.
 
-```
-src/          App source code
-  native-entry.ts  Native runtime entry (draft dev)
-assets/       Game assets
-  music/      Music tracks
-  sfx/        Sound effects
-  models/     3D models
-    characters/player/
-    characters/npcs/
-    props/
-  animations/ Mesh animation clips
-    humanoid/poses/
-  sprites/    Sprites and textures
-  packs/      Asset packs
-downdraft.config.json   Engine configuration (physics-rapier plugin enabled)
+## Build and package
+
+```bash
+bun run build     # compile the native binary
+bun run release   # build and package distributables
 ```
 
-## Plugins
+## Project structure
 
-- **@downdraft/engine/libraries/physics-rapier** — Rapier physics backend for rigid body simulation, colliders, and raycasting.
+```text
+src/
+  native-entry.ts      native boot entry — runNativeAppModule(...)
+  app-module.ts        renderer/simulation application module
+  sim-host.ts          main-thread worker host API
+  sim-worker.ts        simulation worker entry
+  shape-protocol.ts    sim-to-renderer shared-buffer layout
+  shape-renderer.ts    instanced WebGPU shape pass
+assets/                application assets
+downdraft.config.json  app identity, runtime, GPU, and dev-shell configuration
+```
 
-## Engine
+## Template contents
 
-Built with [DownDraft Engine](https://github.com/knackstedt/downdraft) — a TypeScript-first app engine on WebGPU — native runtime (Bun + SDL + wgpu).
+The simulation demonstrates physics-style components, gravity, integration, and collision shapes in the ECS worker. Falling boxes and spheres are visible immediately: the worker publishes their transforms into the simulation shared buffer, and `shape-renderer.ts` draws them as instanced meshes. The integration is deliberately readable template code; for the production Rapier-backed physics runtime, see the physics guide and `@downdraft/engine/libraries/physics-rapier`.
+
+## Documentation
+
+- [Physics guide](https://downdraft.dev/guides/physics/)
+- [Simulation workers](https://downdraft.dev/guides/simulation/)
+- [CLI reference](https://downdraft.dev/reference/cli/)
+
+Built with [DownDraft Engine](https://github.com/knackstedt/downdraft), a TypeScript-first app engine on the native winit + wgpu runtime.

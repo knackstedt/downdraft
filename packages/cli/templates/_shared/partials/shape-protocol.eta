@@ -1,0 +1,62 @@
+import { ENT, SimBufferWriter } from "@downdraft/engine";
+
+// Shape protocol used between sim-worker.ts and shape-renderer.ts.
+//
+// The standard sim SAB already reserves entity transform slots. This template
+// uses the app-specific `data` fields for full extents + color, and `type`
+// for the mesh kind. Dimensions are full extents: the cube mesh is 1×1×1
+// and the sphere mesh has diameter 1 before scaling.
+export const SHAPE_TYPE_CUBE = 1;
+export const SHAPE_TYPE_SPHERE = 2;
+
+export interface ShapeRenderState {
+  type: number;
+  position: [number, number, number];
+  rotation: [number, number, number, number];
+  dimensions: [number, number, number];
+  color: [number, number, number];
+  id?: number;
+}
+
+export function writeShapeSlot(
+  writer: SimBufferWriter,
+  slot: number,
+  shape: ShapeRenderState,
+): void {
+  const f32 = writer.getEntityF32(slot);
+  f32[ENT.POS_X] = shape.position[0];
+  f32[ENT.POS_Y] = shape.position[1];
+  f32[ENT.POS_Z] = shape.position[2];
+  f32[ENT.SCALE] = 1;
+  f32[ENT.ROT_X] = shape.rotation[0];
+  f32[ENT.ROT_Y] = shape.rotation[1];
+  f32[ENT.ROT_Z] = shape.rotation[2];
+  f32[ENT.ROT_W] = shape.rotation[3];
+  f32[ENT.DATA + 0] = shape.dimensions[0];
+  f32[ENT.DATA + 1] = shape.dimensions[1];
+  f32[ENT.DATA + 2] = shape.dimensions[2];
+  f32[ENT.DATA + 3] = shape.color[0];
+  f32[ENT.DATA + 4] = shape.color[1];
+  f32[ENT.DATA + 5] = shape.color[2];
+
+  const u32 = writer.getEntityU32(slot);
+  u32[ENT.TYPE] = shape.type;
+  u32[ENT.ID] = shape.id ?? slot + 1;
+}
+
+/** Convert XYZ Euler angles (radians) to a normalized quaternion. */
+export function quaternionFromEuler(
+  rotation: [number, number, number],
+): [number, number, number, number] {
+  const [rx, ry, rz] = rotation;
+  const cx = Math.cos(rx * 0.5), sx = Math.sin(rx * 0.5);
+  const cy = Math.cos(ry * 0.5), sy = Math.sin(ry * 0.5);
+  const cz = Math.cos(rz * 0.5), sz = Math.sin(rz * 0.5);
+
+  const x = sx * cy * cz + cx * sy * sz;
+  const y = cx * sy * cz - sx * cy * sz;
+  const z = cx * cy * sz + sx * sy * cz;
+  const w = cx * cy * cz - sx * sy * sz;
+  const length = Math.hypot(x, y, z, w) || 1;
+  return [x / length, y / length, z / length, w / length];
+}

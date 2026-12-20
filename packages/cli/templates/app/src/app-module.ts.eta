@@ -56,8 +56,8 @@ const status = (panel: { setText(sel: string, text: string): void }, text: strin
 export const appModule: AppModule = {
   // 2D, zero viewports, damage-driven — the renderer idles at ~0 GPU when
   // nothing on screen changes.
-  renderer: (canvas) => {
-    const r = new AppRenderer(canvas, {
+  renderer: (surface) => {
+    const r = new AppRenderer(surface, {
       mode: "2d",
       damageOnly: true,
       clearColor: { r: 0.12, g: 0.12, b: 0.14, a: 1 },

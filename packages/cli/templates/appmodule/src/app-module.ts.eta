@@ -6,8 +6,8 @@ import { SimHost } from "./sim-host";
 // ============================================================================
 // AppModule template — declarative app with libraries + plugins
 //
-// The SAME module drives both entry points:
-//   src/native-entry.ts — Bun + SDL + wgpu-native (draft dev, the default)
+// The module is booted by src/native-entry.ts on the native runtime —
+// winit + wgpu under Bun, Node, or Deno (`draft dev` or a packaged build).
 //
 // This template shows the full declarative pattern:
 // - Engine libraries (WaterLib) for SAB allocation + DI tokens
@@ -24,7 +24,7 @@ export const appModule: AppModule = {
   libraries: [WaterLib],
 
   // ── Renderer + Sim ──
-  renderer: (canvas) => new AppRenderer(canvas),
+  renderer: (surface) => new AppRenderer(surface),
   sim: (seed?: SimWorkerSeed) => new SimHost(seed?.libraryBuffers),
   simConfig: { seed: 12345, appmode: 0, rules: {} },
 
@@ -41,7 +41,7 @@ export const appModule: AppModule = {
   // ── Save ──
   save: {
     mode: "auto",
-    engineVersion: "0.1.0",
+    engineVersion: "<%= it.version %>",
     maxGenerations: 3,
   },
 

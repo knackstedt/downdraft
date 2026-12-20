@@ -1,11 +1,11 @@
 import { existsSync, mkdirSync, readFileSync, rmSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
+import { downdraftDependencyRange } from "./engine-version";
 import { newProject } from "./new";
 import { listTemplates } from "./scaffold";
 
 const TEST_DIR = join(tmpdir(), "downdraft-cli-test");
-const origCwd = process.cwd();
 const GAME_ASSET_DIRS = [
   "music",
   "sfx",
@@ -30,14 +30,7 @@ function ensureCleanDir() {
   if (!existsSync(TEST_DIR)) {
     mkdirSync(TEST_DIR, { recursive: true });
   }
-  // chdir to tmpdir so confinePath(process.cwd(), TEST_DIR) accepts the
-  // absolute tmp path instead of rejecting it as outside the engine repo.
-  process.chdir(tmpdir());
 }
-
-afterAll(() => {
-  process.chdir(origCwd);
-});
 
 describe("CLI new — minimal template", () => {
   beforeAll(() => {
@@ -70,15 +63,16 @@ describe("CLI new — minimal template", () => {
     const pkg = JSON.parse(readFileSync(join(TEST_DIR, "package.json"), "utf-8"));
     expect(pkg.name).toBe("my-app");
     expect(pkg.type).toBe("module");
-    expect(pkg.dependencies["@downdraft/engine"]).toBe("^0.1.0");
+    expect(pkg.dependencies["@downdraft/engine"]).toBe(downdraftDependencyRange());
     expect(pkg.scripts.dev).toBe("draft dev");
     expect(pkg.scripts.build).toBe("draft release --stage=build");
     expect(pkg.scripts.release).toBe("draft release");
     expect(pkg.scripts.mobile).toBeUndefined();
     expect(pkg.scripts.typecheck).toBe("tsc --noEmit");
     expect(pkg.scripts.lint).toBe("oxlint");
-    expect(pkg.scripts.test).toBe("bun test src");
+    expect(pkg.scripts.test).toBe("bun test src --pass-with-no-tests");
     expect(pkg.scripts.postinstall).toBeUndefined();
+    expect(pkg.trustedDependencies).toEqual(["@downdraft/platform-native", "koffi"]);
   });
 
   it("should not emit a packaging build block", async () => {
@@ -93,7 +87,6 @@ describe("CLI new — minimal template", () => {
     const authorDir = join(tmpdir(), "downdraft-cli-test-author");
     try { rmSync(authorDir, { recursive: true, force: true }); } catch {}
     mkdirSync(authorDir, { recursive: true });
-    process.chdir(tmpdir());
     await newProject([
       authorDir,
       "--template=minimal",
@@ -114,8 +107,9 @@ describe("CLI new — minimal template", () => {
     expect(pkg.devDependencies).toBeDefined();
     expect(pkg.devDependencies["typescript"]).toBeDefined();
     expect(pkg.devDependencies["oxlint"]).toBeDefined();
-    expect(pkg.dependencies["@downdraft/engine"]).toBe("^0.1.0");
-    expect(pkg.devDependencies["@downdraft/cli"]).toBe("^0.1.0");
+    expect(pkg.devDependencies["tsx"]).toBeDefined();
+    expect(pkg.dependencies["@downdraft/engine"]).toBe(downdraftDependencyRange());
+    expect(pkg.devDependencies["@downdraft/cli"]).toBe(downdraftDependencyRange());
   });
 
   it("should scaffold .vscode config files", async () => {
@@ -173,6 +167,9 @@ describe("CLI new — minimal template", () => {
   it("should write valid downdraft.config.json", async () => {
     const config = JSON.parse(readFileSync(join(TEST_DIR, "downdraft.config.json"), "utf-8"));
     expect(config.name).toBe("my-app");
+    expect(config.native.appId).toBe("downdraft-my-app");
+    expect(config.native.title).toBe("my-app");
+    expect(config.gpu).toBeUndefined();
     expect(config.builder).toBeUndefined();
   });
 
@@ -228,12 +225,15 @@ describe("CLI new — physics template", () => {
 
   it("should include physics-rapier dependency", async () => {
     const pkg = JSON.parse(readFileSync(join(TEST_DIR, "package.json"), "utf-8"));
-    expect(pkg.dependencies["@downdraft/engine"]).toBe("^0.1.0");
+    expect(pkg.dependencies["@downdraft/engine"]).toBe(downdraftDependencyRange());
   });
 
-  it("should include physics-rapier plugin in config", async () => {
+  it("should write a valid app config", async () => {
     const config = JSON.parse(readFileSync(join(TEST_DIR, "downdraft.config.json"), "utf-8"));
-    expect(config.plugins).toContain("physics-rapier");
+    expect(config.name).toBe("physics-app");
+    expect(config.version).toBeDefined();
+    expect(config.native.appId).toBe("downdraft-physics-app");
+    expect(config.gpu.mode).toBe("performance");
   });
 
   it("should write sim-worker.ts with physics imports", async () => {
@@ -242,6 +242,17 @@ describe("CLI new — physics template", () => {
     expect(sim).toContain("Collider");
     expect(sim).toContain("PhysicsTransform");
     expect(sim).toContain("createSimWorker");
+    expect(sim).toContain("writeShapeSlot");
+  });
+
+  it("should scaffold the visible shape renderer", async () => {
+    expect(existsSync(join(TEST_DIR, "src/shape-protocol.ts"))).toBe(true);
+    expect(existsSync(join(TEST_DIR, "src/shape-renderer.ts"))).toBe(true);
+    const renderer = readFileSync(join(TEST_DIR, "src/shape-renderer.ts"), "utf-8");
+    expect(renderer).toContain("SimBufferReader");
+    expect(renderer).toContain("RenderPass");
+    const module = readFileSync(join(TEST_DIR, "src/app-module.ts"), "utf-8");
+    expect(module).toContain("installShapeRenderer");
   });
 });
 
@@ -313,22 +324,58 @@ describe("CLI new — full template", () => {
     expect(pkg.scripts.release).toBe("draft release");
   });
 
-  it("should include all plugin dependencies", async () => {
+  it("should include engine dependencies", async () => {
     const pkg = JSON.parse(readFileSync(join(TEST_DIR, "package.json"), "utf-8"));
-    expect(pkg.dependencies["@downdraft/engine"]).toBe("^0.1.0");
-    expect(pkg.dependencies["@downdraft/engine"]).toBe("^0.1.0");
-    expect(pkg.dependencies["@downdraft/engine"]).toBe("^0.1.0");
-    expect(pkg.dependencies["@downdraft/engine"]).toBe("^0.1.0");
-    expect(pkg.dependencies["@downdraft/engine"]).toBe("^0.1.0");
+    expect(pkg.dependencies["@downdraft/engine"]).toBe(downdraftDependencyRange());
+    expect(pkg.dependencies["@downdraft/platform-native"]).toBe(downdraftDependencyRange());
   });
 
-  it("should include all plugins in config", async () => {
+  it("should write a valid app config", async () => {
     const config = JSON.parse(readFileSync(join(TEST_DIR, "downdraft.config.json"), "utf-8"));
-    expect(config.plugins).toContain("physics-rapier");
-    expect(config.plugins).toContain("water");
-    expect(config.plugins).toContain("marching-cubes");
-    expect(config.plugins).toContain("models");
-    expect(config.plugins).toContain("devtools");
+    expect(config.name).toBe("full-app");
+    expect(config.version).toBeDefined();
+    expect(config.native.appId).toBe("downdraft-full-app");
+    expect(config.gpu.mode).toBe("performance");
+  });
+
+  it("should scaffold the visible shape renderer", async () => {
+    expect(existsSync(join(TEST_DIR, "src/shape-protocol.ts"))).toBe(true);
+    expect(existsSync(join(TEST_DIR, "src/shape-renderer.ts"))).toBe(true);
+    const renderer = readFileSync(join(TEST_DIR, "src/shape-renderer.ts"), "utf-8");
+    expect(renderer).toContain("SimBufferReader");
+    expect(renderer).toContain("RenderPass");
+    const module = readFileSync(join(TEST_DIR, "src/app-module.ts"), "utf-8");
+    expect(module).toContain("installShapeRenderer");
+    const sim = readFileSync(join(TEST_DIR, "src/sim-worker.ts"), "utf-8");
+    expect(sim).toContain("writeShapeSlot");
+  });
+});
+
+describe("CLI new — appmodule template", () => {
+  beforeAll(() => {
+    ensureCleanDir();
+  });
+
+  afterAll(() => {
+    cleanup();
+  });
+
+  it("should scaffold a declarative AppModule project", async () => {
+    await newProject([TEST_DIR, "--template=appmodule", "--name=module-app", "--version=1.2.3"]);
+
+    expect(existsSync(join(TEST_DIR, "src/native-entry.ts"))).toBe(true);
+    expect(existsSync(join(TEST_DIR, "src/app-module.ts"))).toBe(true);
+    expect(existsSync(join(TEST_DIR, "src/sim-host.ts"))).toBe(true);
+    expect(existsSync(join(TEST_DIR, "src/sim-worker.ts"))).toBe(true);
+
+    const config = JSON.parse(readFileSync(join(TEST_DIR, "downdraft.config.json"), "utf-8"));
+    expect(config.native.appId).toBe("downdraft-module-app");
+    expect(config.gpu.mode).toBe("performance");
+
+    const module = readFileSync(join(TEST_DIR, "src/app-module.ts"), "utf-8");
+    expect(module).toContain("WaterLib");
+    expect(module).toContain("renderer: (surface)");
+    expect(module).toContain('engineVersion: "1.2.3"');
   });
 });
 
@@ -353,7 +400,8 @@ describe("CLI new — AI companion", () => {
   it("should write valid MCP config", async () => {
     const config = JSON.parse(readFileSync(join(TEST_DIR, ".devin/config.json"), "utf-8"));
     expect(config.mcpServers.downdraft).toBeDefined();
-    expect(config.mcpServers.downdraft.command).toBe("bun");
+    expect(config.mcpServers.downdraft.command).toBe("bunx");
+    expect(config.mcpServers.downdraft.args).toEqual(["draft", "mcp", "stdio"]);
   });
 
   it("should write engine prompt with API reference", async () => {
@@ -364,12 +412,28 @@ describe("CLI new — AI companion", () => {
   });
 });
 
+describe("CLI new — target path handling", () => {
+  it("accepts an absolute target outside the current working directory", async () => {
+    const outsideDir = join(tmpdir(), "downdraft-cli-outside-cwd");
+    try { rmSync(outsideDir, { recursive: true, force: true }); } catch {}
+
+    await newProject([outsideDir, "--template=minimal", "--name=outside-app"]);
+
+    expect(existsSync(join(outsideDir, "package.json"))).toBe(true);
+    expect(existsSync(join(outsideDir, "src/native-entry.ts"))).toBe(true);
+
+    try { rmSync(outsideDir, { recursive: true, force: true }); } catch {}
+  });
+});
+
 describe("CLI new — template listing", () => {
   it("should list available templates", () => {
     const templates = listTemplates();
     expect(templates).toContain("minimal");
     expect(templates).toContain("physics");
     expect(templates).toContain("full");
+    expect(templates).toContain("appmodule");
+    expect(templates).toContain("app");
   });
 });
 
@@ -445,6 +509,8 @@ describe("CLI --help and --version", () => {
     expect(help).toContain("release");
     expect(help).toContain("test");
     expect(help).toContain("assets");
+    expect(help).toContain("plugin");
+    expect(help).toContain("mod");
     expect(help).not.toContain("mobile");
     expect(help).toContain("--version");
   });
@@ -454,6 +520,8 @@ describe("CLI --help and --version", () => {
     expect(getCommand("nonexistent")).toBeUndefined();
     expect(getCommand("mobile")).toBeUndefined();
     expect(getCommand("test")?.name).toBe("test");
+    expect(getCommand("plugin")?.schema.flags?.some((f) => f.name === "format")).toBe(true);
+    expect(getCommand("mod")?.schema.flags?.some((f) => f.name === "with")).toBe(true);
   });
 
   it("dev parses the --native back-compat flag", async () => {

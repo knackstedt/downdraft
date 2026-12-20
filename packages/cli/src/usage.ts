@@ -25,7 +25,6 @@ export interface CommandEntry {
 // Mobile target vocabulary: android | ios | all
 // ---------------------------------------------------------------------------
 
-const DESKTOP_TARGETS = ["win", "linux", "mac", "all"] as const;
 const RELEASE_TARGETS = ["win", "linux", "mac", "android", "all"] as const;
 const RELEASE_STAGES = ["build", "package", "release"] as const;
 const RENDERER_TARGETS = ["gpu", "cpu"] as const;
@@ -73,7 +72,7 @@ export const COMMANDS: CommandEntry[] = [
     schema: {
       positionals: [{ name: "path", description: "Target directory (default: current dir)" }],
       flags: [
-        { name: "template", type: "string", default: "minimal", description: "Project template (minimal | physics | full | appmodule)" },
+        { name: "template", type: "string", default: "minimal", description: "Project template (minimal | physics | full | appmodule | app)" },
         { name: "name", type: "string", description: "Project name (defaults to directory basename)" },
         { name: "description", type: "string", description: "Project description" },
         { name: "author", type: "string", description: "Author name (written as { name } in package.json)" },
@@ -124,7 +123,7 @@ export const COMMANDS: CommandEntry[] = [
   {
     name: "debug",
     usage: "draft debug [path] [options]",
-    summary: "Run the engine in debug mode with profiling/visualization",
+    summary: "Debug-mode diagnostic shell (currently does not launch the app)",
     schema: {
       positionals: [{ name: "path", description: "Project path (default: current dir)" }],
       flags: [
@@ -175,6 +174,49 @@ export const COMMANDS: CommandEntry[] = [
         { name: "port", alias: "p", type: "number", description: "run action: pin the MCP port (default: auto)" },
         { name: "timeout", type: "number", description: "Per-request timeout ms; readiness budget for run" },
         { name: "verbose", alias: "v", type: "boolean", description: "Verbose logging" },
+      ],
+    },
+  },
+  {
+    name: "plugin",
+    usage: "draft plugin <new|list> [args] [options]",
+    summary: "Manage user-authored plugins (scaffold plugin.json manifests or list discovered plugins/mods)",
+    schema: {
+      positionals: [
+        { name: "command", required: true, description: "new | list" },
+        { name: "args", variadic: true, description: "new: <name>; list: optional app filter" },
+      ],
+      flags: [
+        { name: "format", type: "string", enum: ["worker-js", "quickjs", "wasm", "asset"], description: "Plugin format for new (default: worker-js)" },
+        { name: "app", type: "string", description: "Target app appId (required for new)" },
+        { name: "name", type: "string", description: "Display name (default: derived from id)" },
+        { name: "version", type: "string", default: "1.0.0", description: "Plugin version" },
+        { name: "author", type: "string", description: "Author name" },
+        { name: "description", type: "string", description: "Short description" },
+        { name: "target", type: "string", description: "Target directory (default: current dir)" },
+        { name: "force", type: "boolean", description: "Overwrite if the target directory exists" },
+      ],
+    },
+  },
+  {
+    name: "mod",
+    usage: "draft mod <new|list> [args] [options]",
+    summary: "Manage user-authored mods (alias for draft plugin; scaffolds mod.json manifests)",
+    schema: {
+      positionals: [
+        { name: "command", required: true, description: "new | list" },
+        { name: "args", variadic: true, description: "new: <name>; list: optional app filter" },
+      ],
+      flags: [
+        { name: "format", type: "string", enum: ["worker-js", "quickjs", "wasm", "asset"], description: "Plugin format for new (default: asset)" },
+        { name: "app", type: "string", description: "Target app appId (required for new)" },
+        { name: "name", type: "string", description: "Display name (default: derived from id)" },
+        { name: "version", type: "string", default: "1.0.0", description: "Plugin version" },
+        { name: "author", type: "string", description: "Author name" },
+        { name: "description", type: "string", description: "Short description" },
+        { name: "target", type: "string", description: "Target directory (default: current dir)" },
+        { name: "force", type: "boolean", description: "Overwrite if the target directory exists" },
+        { name: "with", type: "string", enum: ["assets", "maps", "physics", "shader-postfx", "shader-material"], description: "Include extension bucket (repeatable)" },
       ],
     },
   },

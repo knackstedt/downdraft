@@ -2,6 +2,7 @@ import { confinePath, createLogger } from "@downdraft/engine";
 import { Eta } from "eta";
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "fs";
 import { basename, dirname, join, relative, resolve } from "path";
+import { downdraftDependencyRange } from "./engine-version";
 
 const log = createLogger();
 
@@ -59,8 +60,10 @@ export async function scaffold(targetPath: string, opts: ScaffoldOptions): Promi
     process.exit(1);
   }
 
-  // Validate the target path to prevent path traversal outside the current working directory.
-  const absTarget = confinePath(process.cwd(), targetPath);
+  // The target is the user-selected project root and may intentionally be
+  // anywhere on disk (including outside the cwd). confinePath applies to
+  // template inputs above, not to this destination.
+  const absTarget = resolve(targetPath);
 
   if (existsSync(absTarget)) {
     const entries = readdirSync(absTarget);
@@ -82,6 +85,7 @@ export async function scaffold(targetPath: string, opts: ScaffoldOptions): Promi
     aiCompanion: opts.aiCompanion,
     template: opts.template,
     plugins: getPluginsForTemplate(opts.template),
+    engineVersion: downdraftDependencyRange(),
   };
 
   log.info("scaffold", `  Template:  ${opts.template}`);

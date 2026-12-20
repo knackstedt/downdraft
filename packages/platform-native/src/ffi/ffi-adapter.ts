@@ -1,3 +1,6 @@
+// oxlint-disable-next-line typescript/triple-slash-reference -- ambient runtime declarations are compile-time only
+/// <reference path="./runtime-globals.d.ts" />
+
 // ============================================================================
 // ffi-adapter.ts — Runtime-agnostic FFI: works under Bun (bun:ffi), Node
 // (koffi), and Deno (Deno.dlopen).

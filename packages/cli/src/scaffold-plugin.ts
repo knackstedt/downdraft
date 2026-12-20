@@ -15,6 +15,7 @@ import type { PluginFormat, PluginThread, PluginTier } from "@downdraft/engine";
 import { createLogger } from "@downdraft/engine";
 import { existsSync, mkdirSync, writeFileSync } from "fs";
 import { join, resolve } from "path";
+import { downdraftDependencyRange } from "./engine-version";
 
 const log = createLogger();
 
@@ -71,7 +72,7 @@ export async function scaffoldPlugin(opts: PluginScaffoldOptions): Promise<void>
     version: opts.version,
     author: opts.author ?? "",
     description: opts.description ?? "",
-    engineVersion: "^0.1.0",
+    engineVersion: downdraftDependencyRange(),
     app: opts.app,
     format: opts.format,
     tier: defaults.tier,

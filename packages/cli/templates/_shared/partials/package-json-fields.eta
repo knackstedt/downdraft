@@ -8,5 +8,9 @@
     "release": "draft release",
     "typecheck": "tsc --noEmit",
     "lint": "oxlint",
-    "test": "bun test src"
+    "test": "bun test src --pass-with-no-tests"
   },
+  "trustedDependencies": [
+    "@downdraft/platform-native",
+    "koffi"
+  ],

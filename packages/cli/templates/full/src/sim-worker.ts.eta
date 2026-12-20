@@ -3,36 +3,45 @@ import {
   Component,
   createLogger,
   createSimWorker,
-  Query,
   q,
+  SimBufferWriter,
   spawn,
   Stage,
+  system,
   systemWithParams,
   World,
+  type Query,
 } from "@downdraft/engine";
+import {
+  quaternionFromEuler,
+  SHAPE_TYPE_CUBE,
+  SHAPE_TYPE_SPHERE,
+  writeShapeSlot,
+} from "./shape-protocol";
 
 const log = createLogger();
 
-// Full template sim worker — an ECS World with a rotation system.
-// createSimWorker owns the tick loop, worker protocol, and stats;
-// this file provides onInit + onTick.
+// Full template sim worker — an ECS World with a rotation system. The worker
+// owns the authoritative state; the renderer never reads the World directly.
+// A Stage.Render system publishes the small render state needed by the
+// instanced shape pass into the shared sim SAB each tick.
 
 // --- Components ---
 
 type TransformData = {
   position: [number, number, number];
   rotation: [number, number, number];
-  scale: number;
+  scale: [number, number, number];
 };
 
 const Transform = Component.register<TransformData>("Transform", {
   position: [0, 0, 0],
   rotation: [0, 0, 0],
-  scale: 1,
+  scale: [1, 1, 1],
 });
 
 type RenderableData = {
-  mesh: string;
+  mesh: "cube" | "sphere";
   color: [number, number, number];
 };
 
@@ -43,50 +52,67 @@ const Renderable = Component.register<RenderableData>("Renderable", {
 
 // --- Queries ---
 
-const rotateQuery = new Query([Transform.id, Renderable.id]);
+const renderableParam = q(Transform, Renderable);
+const renderableQuery = renderableParam.query;
 
 let world: World;
+let writer: SimBufferWriter;
 
 createSimWorker({
   fixedDt: 1 / 60,
 
-  onInit() {
+  onInit(sab) {
+    writer = new SimBufferWriter(sab);
+    writer.init();
     world = new World();
 
-    // Spawn ground entity
+    // Ground entity — a thin cube rather than a scaled unit cube, so the
+    // render state demonstrates non-uniform dimensions.
     spawn(world,
-      c(Transform, { position: [0, -0.5, 0], scale: 10 }),
-      c(Renderable, { mesh: "cube", color: [0.3, 0.5, 0.3] }),
+      c(Transform, { position: [0, -0.5, 0], scale: [20, 1, 20] }),
+      c(Renderable, { mesh: "cube", color: [0.22, 0.36, 0.24] }),
     );
 
-    // Spawn rotating entities
+    // Spawn rotating entities.
     for (let i = 0; i < 5; i++) {
+      const size = 0.8 + i * 0.12;
       spawn(world,
-        c(Transform, { position: [(i - 2) * 2, 0.5, 0] }),
+        c(Transform, { position: [(i - 2) * 2, 0.75, 0], scale: [size, size, size] }),
         c(Renderable, {
           mesh: i % 2 === 0 ? "cube" : "sphere",
-          color: [Math.random(), Math.random(), Math.random()],
+          color: [0.25 + 0.15 * i, 0.9 - 0.12 * i, 0.35 + 0.1 * ((i + 2) % 5)],
         }),
       );
     }
 
-    // Register system using systemWithParams for typed dependency injection
-    const rotateSystem = systemWithParams(
+    // Rotate the dynamic entities. systemWithParams demonstrates typed
+    // dependency injection; the same Query object is reused by the publish
+    // system below so both systems iterate one archetype set.
+    world.schedule.addSystem(systemWithParams(
       "rotate-entities",
       Stage.Update,
-      [q(Transform, Renderable)],
+      [renderableParam],
       (ctx, entities) => {
         entities.iterate(ctx.tick, (_entity, comps) => {
           const transform = comps[0] as TransformData;
+          if (transform.position[1] < 0) return; // ground
           const [rx, ry, rz] = transform.rotation;
-          transform.rotation = [rx, ry + ctx.dt * 0.5, rz];
+          transform.rotation = [rx, ry + ctx.dt * 0.65, rz];
         });
       },
-    );
+    ));
 
-    world.schedule.addSystem(rotateSystem);
+    // Render-prep: copy only what the renderer needs into the SAB. This is
+    // the template's minimal example of the engine's zero-copy sim→renderer
+    // boundary — no entity objects or ECS internals cross the worker boundary.
+    world.schedule.addSystem(system(
+      "publish-shape-state",
+      Stage.Render,
+      (ctx) => publishShapeState(ctx.tick, renderableQuery),
+      { queries: [renderableQuery] },
+    ));
 
-    log.info("sim", "full demo initialized — 5 entities on a ground plane");
+    log.info("sim", "full demo initialized — rotating shapes publishing to the sim SAB");
   },
 
   onTick(dt) {
@@ -97,3 +123,22 @@ createSimWorker({
     log.info("sim", "sim worker shutdown");
   },
 });
+
+function publishShapeState(tick: number, query: Query): void {
+  let count = 0;
+  query.iterate(tick, (entity, comps) => {
+    const transform = comps[0] as TransformData;
+    const renderable = comps[1] as RenderableData;
+    writeShapeSlot(writer, count, {
+      type: renderable.mesh === "sphere" ? SHAPE_TYPE_SPHERE : SHAPE_TYPE_CUBE,
+      position: transform.position,
+      rotation: quaternionFromEuler(transform.rotation),
+      dimensions: transform.scale,
+      color: renderable.color,
+      id: entity.index + 1,
+    });
+    count++;
+  });
+  writer.setEntityCount(count);
+  writer.incrementTick();
+}

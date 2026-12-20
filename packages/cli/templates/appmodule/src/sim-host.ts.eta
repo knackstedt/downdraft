@@ -1,4 +1,4 @@
-import { SimWorkerHost } from "@downdraft/engine";
+import { allocateSimBuffer, SimWorkerHost } from "@downdraft/engine";
 
 // Sim worker host — spawns sim-worker.ts on the main (renderer) thread and
 // exposes the sim SAB + event stream to startApp().
@@ -9,9 +9,10 @@ export class SimHost extends SimWorkerHost {
   private libraryBuffers?: Record<string, SharedArrayBuffer>;
 
   constructor(libraryBuffers?: Record<string, SharedArrayBuffer>) {
-    // Replace with your app's sim-buffer allocation (see the SAB APIs in
-    // @downdraft/engine, e.g. defineRecordBuffer/allocateSimBuffer).
-    super(new SharedArrayBuffer(4096));
+    // allocateSimBuffer() creates the standard entity/sim channel: seqlock
+    // header, entity transform slots, interpolation state, and app-specific
+    // data fields. The sim worker publishes entities into it every tick.
+    super(allocateSimBuffer());
     this.libraryBuffers = libraryBuffers;
   }
 

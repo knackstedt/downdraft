@@ -1,7 +1,7 @@
 import { confinePath } from "@downdraft/engine";
 import { existsSync, mkdtempSync, rmSync } from "fs";
 import { tmpdir } from "os";
-import { join } from "path";
+import { join, relative } from "path";
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { scaffold, type ScaffoldOptions } from "./scaffold";
 
@@ -15,7 +15,7 @@ const baseOpts: ScaffoldOptions = {
   force: true,
 };
 
-describe("scaffold path traversal", () => {
+describe("scaffold target and template paths", () => {
   let origCwd: string;
   let tempRoot: string;
 
@@ -37,12 +37,26 @@ describe("scaffold path traversal", () => {
     expect(existsSync(join(tempRoot, target))).toBe(true);
   });
 
-  it("rejects parent directory traversal in target path", async () => {
-    await expect(scaffold("../../etc/passwd", baseOpts)).rejects.toThrow("escapes base directory");
+  it("accepts parent directory traversal in the user-selected target path", async () => {
+    const outsideRoot = mkdtempSync(join(tmpdir(), "scaffold-outside-"));
+    try {
+      const target = relative(tempRoot, outsideRoot);
+      expect(target.startsWith("..")).toBe(true);
+      await scaffold(target, { ...baseOpts, force: true });
+      expect(existsSync(join(outsideRoot, "package.json"))).toBe(true);
+    } finally {
+      rmSync(outsideRoot, { recursive: true, force: true });
+    }
   });
 
-  it("rejects absolute paths outside the project", async () => {
-    await expect(scaffold("/etc/passwd", baseOpts)).rejects.toThrow("escapes base directory");
+  it("accepts absolute target paths outside the current working directory", async () => {
+    const outsideRoot = mkdtempSync(join(tmpdir(), "scaffold-outside-"));
+    try {
+      await scaffold(outsideRoot, { ...baseOpts, force: true });
+      expect(existsSync(join(outsideRoot, "package.json"))).toBe(true);
+    } finally {
+      rmSync(outsideRoot, { recursive: true, force: true });
+    }
   });
 
   it("rejects parent directory traversal in template name", async () => {
