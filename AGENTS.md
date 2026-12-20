@@ -16,6 +16,7 @@ All publishable `@downdraft/*` packages share one version, driven by the **root 
 
 **New publishable packages need a one-off manual bootstrap** — OIDC trusted publishing cannot perform a package's *first* publish (npm only exposes a package's trusted-publisher settings once it exists; npm/cli#8544). Before tagging a release that adds a new `packages/*` publishable: `npm publish --access public` from its dir once, then configure the trusted publisher on npmjs.com (package Settings → Trusted publishing → GitHub Actions → this repo, workflow `publish.yml`, allow "npm publish"). `publish-packages.mjs` fails fast on never-published names — a mid-run `E404` on `PUT /@downdraft%2f<name>` means this step was skipped (v0.7.x: `@downdraft/devtools`).
 
+Large native/npm artifacts (notably the ~150-190MB CEF tarballs) can take several minutes to appear in registry metadata or on the tarball CDN after npm reports a successful publish. Do not treat an immediate `npm view` 404 as a failed publish and do not republish the same immutable version during that propagation window — the retry can fail with `EPUBLISHCONFLICT` even though the original upload was accepted. Wait until metadata/tarballs are visible, then rerun the workflow if needed; already-visible versions are skipped.
 
 ## Runtime status: native is the active runtime
 
