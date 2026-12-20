@@ -126,7 +126,7 @@ const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
 
 /** Encode a JSON control message into a wire frame. */
-export function encodeControl(msg: ClientMsg | ServerMsg): Uint8Array {
+export function encodeControl(msg: ClientMsg | ServerMsg): Uint8Array<ArrayBuffer> {
   const json = textEncoder.encode(JSON.stringify(msg));
   const out = new Uint8Array(1 + json.byteLength);
   out[0] = MsgClass.Json;
