@@ -143,7 +143,10 @@ export function createWebUi(options: WebUiOptions): RendererModule {
           : hostBridge.forBackend?.(want) ?? null;
       }
       if (!bridge) {
-        if (want) log.warn("webui", `backend "${want}" unavailable — webui panels disabled (is libdowndraft_webui_${want} staged?)`);
+        if (want) {
+          const hint = want === "cef" ? "install @downdraft/webui-cef or " : "";
+          log.warn("webui", `backend "${want}" unavailable — webui panels disabled (${hint}stage libdowndraft_webui_${want})`);
+        }
       }
 
       // ── Input routing at UI priority (-10, same as html-ui) ──

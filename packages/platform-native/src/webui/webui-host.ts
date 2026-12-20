@@ -117,7 +117,7 @@ export function createWebUiHost(opts: {
   if (!backend) return null;
   if (hosts.has(backend)) return hosts.get(backend)!;
   if (!findWebUiLibrary(backend)) {
-    log.warn("webui", `libdowndraft_webui_${backend} not staged — webui tier disabled`);
+    log.debug("webui", `libdowndraft_webui_${backend} not staged — webui tier disabled`);
     hosts.set(backend, null);
     return null;
   }
