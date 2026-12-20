@@ -206,103 +206,12 @@ export interface LiquidBodyDef {
   shape: LiquidBodyShape;
 }
 
-/** The two pools in the map. Geometry is shared with the collider builders so
- *  the physics and visuals always agree. */
-export const POOL_MAIN: LiquidBodyDef & { shape: BasinBodyDef } = {
-  id: "pool_main",
-  label: "Pool",
-  kind: "water",
-  mode: "sim",
-  shape: {
-    shape: "basin",
-    // 20m × 12m pool east of spawn.
-    x0: 6, z0: -24, x1: 26, z1: -12,
-    wallInset: 0.35,
-    // Depth profile along +x: a shallow wading shelf, a play slope, then a
-    // deep end with a small diving-well dip.
-    depthAt: (u: number): number => {
-      const shallow = 1.0, deep = 3.0;
-      if (u < 0.18) return shallow;
-      if (u < 0.62) {
-        const t = (u - 0.18) / 0.44;
-        return shallow + (deep - shallow) * t * t * (3 - 2 * t); // smoothstep
-      }
-      return deep + 0.5 * Math.exp(-((u - 0.9) * (u - 0.9)) / 0.004); // diving well
-    },
-    surfaceY: -0.25,
-  },
-};
-
-export const POOL_ROUND: LiquidBodyDef & { shape: CylinderBodyDef } = {
-  id: "pool_round",
-  label: "Round Pool",
-  kind: "water",
-  mode: "sim",
-  shape: {
-    shape: "cylinder",
-    cx: -16, cz: 14,
-    radius: 4.0, wall: 0.18,
-    wallTop: 1.25, floorY: 0.12,
-    surfaceY: 1.05,
-  },
-};
-
-export const SANDBOX_LIQUID_BODIES: LiquidBodyDef[] = [POOL_MAIN, POOL_ROUND];
-
-// ── Hazard row — one small in-ground basin per other liquid kind, south of
-// the main pool (z −36..−30). 8×6m each, 2m gaps, mixed depth profiles and
-// render modes so the kind attributes are easy to compare side by side.
-
-function hazardBasin(
-  id: string, label: string, kind: LiquidKindId, mode: "fake" | "sim",
-  x0: number, z0: number, x1: number, z1: number,
-  surfaceY: number, depthAt: (u: number) => number,
-): LiquidBodyDef & { shape: BasinBodyDef } {
-  return {
-    id, label, kind, mode,
-    shape: { shape: "basin", x0, z0, x1, z1, wallInset: 0.35, depthAt, surfaceY },
-  };
-}
-
-export const POOL_LAVA = hazardBasin(
-  "pool_lava", "Lava Pit", "lava", "fake",
-  -36, -36, -28, -30, -0.35,
-  // Shallow bowl — lava pools sit low in a depression.
-  (u) => 0.4 + 1.0 * Math.pow(4 * u * (1 - u), 1.5),
-);
-export const POOL_ACID = hazardBasin(
-  "pool_acid", "Acid Bath", "acid", "sim",
-  -26, -36, -18, -30, -0.2,
-  // Flat floor with a dissolving pit at the east end.
-  (u) => 1.0 + 0.6 * Math.exp(-((u - 0.85) * (u - 0.85)) / 0.01),
-);
-export const POOL_TAR = hazardBasin(
-  "pool_tar", "Tar Pit", "tar", "fake",
-  -16, -36, -8, -30, -0.1,
-  // Barely a depression — tar sits in a shallow pan.
-  () => 0.55,
-);
-export const POOL_HONEY = hazardBasin(
-  "pool_honey", "Honey Pot", "honey", "fake",
-  -6, -36, 2, -30, -0.2,
-  // Gentle bowl.
-  (u) => 0.7 + 0.4 * (1 - (2 * u - 1) * (2 * u - 1)),
-);
-export const POOL_SOUP = hazardBasin(
-  "pool_soup", "Soup Bowl", "soup", "sim",
-  4, -36, 12, -30, -0.2,
-  // Deep pot with a small raised hump mid-west (the "meatball").
-  (u) => 1.3 - 0.35 * Math.exp(-((u - 0.35) * (u - 0.35)) / 0.008),
-);
-
-SANDBOX_LIQUID_BODIES.push(POOL_LAVA, POOL_ACID, POOL_TAR, POOL_HONEY, POOL_SOUP);
-
 /** All in-ground basin shapes — the ground shader and the ground collider
  *  both cut a hole for each of these. */
-export function basinRects(): BasinBodyDef[] {
+export function basinRects(bodies: LiquidBodyDef[]): BasinBodyDef[] {
   const out: BasinBodyDef[] = [];
-  for (let i = 0; i < SANDBOX_LIQUID_BODIES.length; i++) {
-    const s = SANDBOX_LIQUID_BODIES[i].shape;
+  for (let i = 0; i < bodies.length; i++) {
+    const s = bodies[i].shape;
     if (s.shape === "basin") out.push(s);
   }
   return out;
@@ -343,7 +252,7 @@ export interface LiquidSample {
  *  not checked — props below the floor are falling out anyway). */
 export function liquidAt(
   x: number, y: number, z: number,
-  bodies: LiquidBodyDef[] = SANDBOX_LIQUID_BODIES,
+  bodies: LiquidBodyDef[],
 ): LiquidSample | null {
   for (let i = 0; i < bodies.length; i++) {
     const body = bodies[i];
@@ -390,7 +299,7 @@ export function edgeDirAt(shape: LiquidBodyShape, x: number, z: number): [number
  *  actually swimming toward. */
 export function swimEnvAt(
   x: number, feetY: number, z: number,
-  bodies: LiquidBodyDef[] = SANDBOX_LIQUID_BODIES,
+  bodies: LiquidBodyDef[],
 ): { inWater: boolean; waterHeight: number; kind: LiquidKindDef | null; edgeDist: number; edgeDir: [number, number] | null } {
   const s = liquidAt(x, feetY + 0.4, z, bodies);
   if (!s) return { inWater: false, waterHeight: 0, kind: null, edgeDist: Infinity, edgeDir: null };

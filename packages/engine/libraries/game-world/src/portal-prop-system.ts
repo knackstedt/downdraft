@@ -25,12 +25,10 @@ export const PORTAL_BACK_BAND = 0.35;
 export const PORTAL_TRANSIT_MAX_RADIUS = 1.0;
 export const PORTAL_TRANSIT_MIN_SPEED = 1.8;
 export const PORTAL_TRANSIT_MAX_TICKS = 300;
-export const PORTAL_SHOT_GROUPS = 0xfffffffb;
-
 export interface PortalPropSystemOptions {
-  /** Raycast filter for portal-gun shots. The default matches the reference
-   *  sandbox player-group bit; games with different collision groups should
-   *  pass their own. */
+  /** Raycast filter for portal-gun shots. Omit to use the physics backend's
+   *  unfiltered raycast; games with player/character collision bits should
+   *  pass a filter that excludes them. */
   shotCollisionGroups?: number;
   /** Highest physics entity index treated as a dynamic prop candidate;
    *  indices above it are static world geometry. Default 0xFF00. */
@@ -191,7 +189,7 @@ export class PortalPropSystem<B = unknown> {
     if (!this.physics.raycast) return false;
     const dl = Math.hypot(direction[0], direction[1], direction[2]) || 1;
     const dir: Vec3 = [direction[0] / dl, direction[1] / dl, direction[2] / dl];
-    const hit = this.physics.raycast(origin, dir, PORTAL_MAX_RANGE, { collisionGroups: this.options.shotCollisionGroups ?? PORTAL_SHOT_GROUPS });
+    const hit = this.physics.raycast(origin, dir, PORTAL_MAX_RANGE, this.options.shotCollisionGroups === undefined ? undefined : { collisionGroups: this.options.shotCollisionGroups });
     if (!hit) return false;
     const n = hit.normal;
     const upHint: Vec3 = Math.abs(n[1]) > 0.7 ? [dir[0], 0, dir[2]] : [0, 1, 0];

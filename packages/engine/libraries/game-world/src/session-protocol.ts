@@ -1,5 +1,5 @@
 // ============================================================================
-// protocol.ts — Andrew's Sandbox session protocol
+// protocol.ts — game-world session protocol
 //
 // Wire layout: one WebSocket binary frame per message.
 //   byte 0 = MsgClass (JSON / SNAPSHOT / PING)
@@ -15,8 +15,6 @@
 export const PROTO_VERSION = 1;
 /** Default WS listen port for hosted sessions. */
 export const DEFAULT_NET_PORT = 47666;
-/** LAN discovery application tag (LanDiscovery filters on this). */
-export const LAN_APP_TAG = "andrews-sandbox";
 
 /** Wire message class — first byte of every frame. */
 export const MsgClass = {

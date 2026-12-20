@@ -12,7 +12,7 @@
 import type { PhysicsBody } from "@downdraft/engine";
 import type { UniversalPhysicsAPI } from "@downdraft/engine/libraries/physics-rapier";
 import {
-    floorYAt, inFootprint, LIQUID_KINDS, liquidKind, SANDBOX_LIQUID_BODIES,
+    floorYAt, inFootprint, LIQUID_KINDS, liquidKind,
     type LiquidBodyDef, type LiquidBodyShape, type LiquidKindDef, type LiquidKindId,
 } from "./liquids";
 import { buildSurfaceGrid } from "./pool-geometry";
@@ -157,7 +157,7 @@ export class HazardSystem {
   private _posScratch: number[] = [];
   private _tmpP: number[] = [0, 0, 0];
 
-  constructor(private host: HazardHost, defs: LiquidBodyDef[] = SANDBOX_LIQUID_BODIES) {
+  constructor(private host: HazardHost, defs: LiquidBodyDef[]) {
     this.bodies = defs.map((def) => {
       // Same grid resolution as the renderer (buildSurfaceGrid(48, 40)) so
       // deposits land on matching cells.
