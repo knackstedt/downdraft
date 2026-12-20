@@ -24,6 +24,7 @@ import {
     loadWebUiLib,
     resolveWebUiBackend,
     webUiGlobalInit,
+    webUiGlobalShutdown,
     webUiLoadError,
     WebUIView
 } from "@downdraft/engine/libraries/webui";
@@ -394,6 +395,7 @@ function buildHost(backend: WebUiBackend, initOpts: WebUiGlobalInitOpts = {}): W
       views.clear();
       evalPending.forEach((p) => p.reject(new Error("host disposed")));
       evalPending.clear();
+      webUiGlobalShutdown(backend);
       hosts.delete(backend);
     },
   };
