@@ -1,6 +1,6 @@
 {
   "name": "@downdraft/engine",
-  "version": "0.15.3-beta.1",
+  "version": "0.15.3",
   "repository": {
     "type": "git",
     "url": "https://github.com/knackstedt/downdraft.git",
@@ -904,8 +904,8 @@
     "zustand": "^5.0.2"
   },
   "peerDependencies": {
-    "@downdraft/devtools": "^0.15.3-beta.1",
-    "@downdraft/platform-native": "^0.15.3-beta.1"
+    "@downdraft/devtools": "^0.15.3",
+    "@downdraft/platform-native": "^0.15.3"
   },
   "peerDependenciesMeta": {
     "@downdraft/devtools": {
