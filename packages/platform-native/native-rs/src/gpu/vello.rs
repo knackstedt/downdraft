@@ -93,8 +93,8 @@ pub extern "C" fn wgpu_shim_vello_render(
             return -2;
         }
         if abi != mine {
-            eprintln!(
-                "[wgpu_shim] vello encoding ABI mismatch (producer={abi:#x}, platform={mine:#x}) — CPU raster fallback"
+            downdraft_native_log::dd_log!(warn, "gpu",
+                "vello encoding ABI mismatch (producer={abi:#x}, platform={mine:#x}) — CPU raster fallback"
             );
             return -2;
         }
@@ -128,7 +128,11 @@ pub extern "C" fn wgpu_shim_vello_render(
                     ) {
                         Ok(r) => Arc::new(Mutex::new(r)),
                         Err(e) => {
-                            eprintln!("[wgpu_shim] vello renderer init failed: {e:?}");
+                            downdraft_native_log::dd_log!(
+                                warn,
+                                "gpu",
+                                "vello renderer init failed: {e:?}"
+                            );
                             return -3;
                         }
                     };
@@ -161,7 +165,7 @@ pub extern "C" fn wgpu_shim_vello_render(
         ) {
             Ok(()) => 0,
             Err(e) => {
-                eprintln!("[wgpu_shim] vello render failed: {e:?}");
+                downdraft_native_log::dd_log!(warn, "gpu", "vello render failed: {e:?}");
                 -4
             }
         }

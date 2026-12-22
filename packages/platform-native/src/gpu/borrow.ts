@@ -16,18 +16,26 @@
 //     thread. Use this instead of `new WgpuTexture(ptr, ...)`: a bare wrap is
 //     never registered with the finalizer, so a dropped wrapper leaks.
 //
+//   cloneGpuTexture — owning-alias handoff. wgpu textures are Arc-backed, so
+//     cloning the shim handle shares the same GPU texture while giving the
+//     receiving thread its own box to release. Cross-thread texture handoff
+//     should use this whenever the platform library exports it: unlike a raw
+//     borrow, the source handle's later destruction cannot invalidate the
+//     consumer. Buffers have no clone path here — use the deferred-destroy
+//     convention below.
+//
 // Deferred-destroy convention (borrow direction): the owner must not destroy
 // a resource a worker may still be writing through. Since writes happen on
 // the worker thread, the owner only knows the worker swapped targets when it
-// acks the new binding (or enough time passes that an in-flight FFI call is
-// impossible). Consumers implement their own ack/timeout — see the html-ui
-// texBind/texAck protocol for a reference implementation.
+// acks the new binding. Consumers implement their own ack protocol; html-ui's
+// texBind/texAck has the same shape, though panel textures themselves now use
+// owning aliases rather than borrows.
 // ============================================================================
 
 import type { ptr } from "../ffi/ffi-adapter";
 import { markTransferred, trackForRelease } from "./registry";
 import type { WgpuQueue } from "./wgpu-device";
-import { wgpu } from "./wgpu-ffi";
+import { loadWgpuTextureClone, wgpu } from "./wgpu-ffi";
 import { WgpuBuffer, WgpuTexture } from "./wgpu-resources";
 
 /** Metadata needed to reconstruct a WgpuTexture wrapper on another thread.
@@ -61,6 +69,41 @@ function textureDesc(meta: BorrowedTextureMeta): GPUTextureDescriptor {
     usage: meta.usage ?? (0x04 | 0x02), // TEXTURE_BINDING | COPY_DST
     label: meta.label,
   } as GPUTextureDescriptor;
+}
+
+/** True when the platform library can mint owning cross-thread texture aliases. */
+export function canCloneGpuTexture(): boolean {
+  return loadWgpuTextureClone() !== null;
+}
+
+/**
+ * Clone `source` into an independently owned handle aliasing the same GPU
+ * texture. The returned wrapper is owning: either destroy/release it locally,
+ * or pass it through exportGpuResource() before posting its ptr to a worker.
+ * Returns null when the platform library predates wgpu_shim_clone_texture —
+ * callers must fall back to a copy/SAB path rather than borrowing the raw
+ * source handle across threads.
+ */
+export function cloneGpuTexture(source: WgpuTexture): WgpuTexture | null {
+  const syms = loadWgpuTextureClone();
+  if (!syms) return null;
+  const clonePtr = syms.wgpu_shim_clone_texture(source.ptr);
+  if (!clonePtr) return null;
+  const tex = new WgpuTexture(clonePtr, {
+    size: {
+      width: source.width,
+      height: source.height,
+      depthOrArrayLayers: source.depthOrArrayLayers,
+    },
+    format: source.format,
+    mipLevelCount: source.mipLevelCount,
+    sampleCount: source.sampleCount,
+    dimension: source.dimension,
+    usage: source.usage,
+    label: source.label,
+  } as GPUTextureDescriptor);
+  trackForRelease(tex, () => wgpu.wgpu_shim_release_texture(clonePtr));
+  return tex;
 }
 
 /**

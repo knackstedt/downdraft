@@ -230,8 +230,8 @@ fn report_tick(insts: &[(usize, Instance)]) {
                 r.num_allocated, r.num_kept_from_user, r.num_released_from_user
             )
         };
-        eprintln!(
-            "[wgpu-report] surfaces={} textures={} views={} bindgroups={} cmdbuf={} buffers={} devices={} queues={}",
+        downdraft_native_log::dd_log!(debug, "gpu-report",
+            "surfaces={} textures={} views={} bindgroups={} cmdbuf={} buffers={} devices={} queues={}",
             f(&rep.surfaces), f(&h.textures), f(&h.texture_views), f(&h.bind_groups),
             f(&h.command_buffers), f(&h.buffers), f(&h.devices), f(&h.queues),
         );
@@ -258,12 +258,18 @@ fn block_on_gpu<F: Future>(fut: F) -> Option<F::Output> {
         let elapsed = start.elapsed();
         if !warned && elapsed > std::time::Duration::from_secs(2) {
             warned = true;
-            eprintln!(
-                "[wgpu_shim] GPU future not resolving after 2s — device hung or callback dropped"
+            downdraft_native_log::dd_log!(
+                warn,
+                "gpu",
+                "GPU future not resolving after 2s — device hung or callback dropped"
             );
         }
         if elapsed > std::time::Duration::from_secs(15) {
-            eprintln!("[wgpu_shim] block_on_gpu timed out after 15s — returning failure to caller");
+            downdraft_native_log::dd_log!(
+                error,
+                "gpu",
+                "block_on_gpu timed out after 15s — returning failure to caller"
+            );
             return None;
         }
         // Same pacing as pump_until — spin fast for µs-scale resolves, then
@@ -293,10 +299,18 @@ fn pump_until<T>(rx: &std::sync::mpsc::Receiver<T>) -> Option<T> {
         let elapsed = start.elapsed();
         if !warned && elapsed > std::time::Duration::from_secs(2) {
             warned = true;
-            eprintln!("[wgpu_shim] GPU callback not delivered after 2s — device may be lost or the queue hung");
+            downdraft_native_log::dd_log!(
+                warn,
+                "gpu",
+                "GPU callback not delivered after 2s — device may be lost or the queue hung"
+            );
         }
         if elapsed > std::time::Duration::from_secs(15) {
-            eprintln!("[wgpu_shim] pump_until timed out after 15s — returning failure to caller");
+            downdraft_native_log::dd_log!(
+                error,
+                "gpu",
+                "pump_until timed out after 15s — returning failure to caller"
+            );
             return None;
         }
         // Spin fast at first (maps normally complete in µs), then fall back to
@@ -323,7 +337,7 @@ fn log_uncaptured(err: Error) {
         seen.clear();
     }
     if seen.insert(h) {
-        eprintln!("[wgpu] uncaptured error: {msg}");
+        downdraft_native_log::dd_log!(error, "gpu", "uncaptured error: {msg}");
     }
 }
 
@@ -725,8 +739,10 @@ fn apply_vulkan_icd_filter(include_software: bool) {
             let hides_output_gpu = output_icds
                 .is_some_and(|icds| !icds.iter().any(|icd| allow.iter().any(|a| a == icd)));
             if hides_output_gpu {
-                eprintln!(
-                    "[wgpu_shim] ignoring sticky ICD allowlist {allow:?} — it hides the Wayland output GPU"
+                downdraft_native_log::dd_log!(
+                    warn,
+                    "gpu",
+                    "ignoring sticky ICD allowlist {allow:?} — it hides the Wayland output GPU"
                 );
             } else {
                 let kept: BTreeSet<&'static str> = want
@@ -819,7 +835,11 @@ pub extern "C" fn wgpu_shim_create_instance_ex(backend_id: i32) -> Handle {
             .unwrap()
             .push((handle as usize, instance));
         if G_INSTANCES.lock().unwrap().len() > 1 {
-            eprintln!("[wgpu_shim] WARNING: second wgpu instance created — instances share the process-global pump; release the first before creating another");
+            downdraft_native_log::dd_log!(
+                warn,
+                "gpu",
+                "second wgpu instance created — instances share the process-global pump; release the first before creating another"
+            );
         }
         handle
     })
@@ -850,11 +870,11 @@ fn do_request_adapter(instance: &Instance, power_preference: i32, force_fallback
     match block_on_gpu(instance.request_adapter(&options)) {
         Some(Ok(adapter)) => boxed(adapter),
         Some(Err(e)) => {
-            eprintln!("[wgpu_shim] adapter request failed: {e}");
+            downdraft_native_log::dd_log!(error, "gpu", "adapter request failed: {e}");
             ptr::null_mut()
         }
         None => {
-            eprintln!("[wgpu_shim] adapter request timed out");
+            downdraft_native_log::dd_log!(error, "gpu", "adapter request timed out");
             ptr::null_mut()
         }
     }
@@ -915,8 +935,10 @@ fn do_request_adapter_for_surface(
                 if let Some(adapter) = chosen {
                     let info = adapter.get_info();
                     if follow_output_adapter(preference, info.device_type) {
-                        eprintln!(
-                            "[wgpu_shim] Wayland output adapter: {} ({vendor:#x}:{device:#x})",
+                        downdraft_native_log::dd_log!(
+                            debug,
+                            "gpu",
+                            "Wayland output adapter: {} ({vendor:#x}:{device:#x})",
                             info.name
                         );
                         return boxed(adapter);
@@ -935,11 +957,19 @@ fn do_request_adapter_for_surface(
     match block_on_gpu(instance.request_adapter(&options)) {
         Some(Ok(adapter)) => boxed(adapter),
         Some(Err(e)) => {
-            eprintln!("[wgpu_shim] surface-compatible adapter request failed: {e}");
+            downdraft_native_log::dd_log!(
+                error,
+                "gpu",
+                "surface-compatible adapter request failed: {e}"
+            );
             ptr::null_mut()
         }
         None => {
-            eprintln!("[wgpu_shim] surface-compatible adapter request timed out");
+            downdraft_native_log::dd_log!(
+                error,
+                "gpu",
+                "surface-compatible adapter request timed out"
+            );
             ptr::null_mut()
         }
     }
@@ -1082,7 +1112,11 @@ fn finish_device_request(
             let lost = std::sync::Arc::new(Mutex::new(None));
             let lost_cb = lost.clone();
             device.set_device_lost_callback(move |reason, msg| {
-                eprintln!("[wgpu_shim] device lost (reason={reason:?}): {msg}");
+                downdraft_native_log::dd_log!(
+                    error,
+                    "gpu",
+                    "device lost (reason={reason:?}): {msg}"
+                );
                 *lost_cb.lock().unwrap() = Some((enums::device_lost_reason(reason), msg));
             });
             device.on_uncaptured_error(std::sync::Arc::new(log_uncaptured));
@@ -1098,11 +1132,11 @@ fn finish_device_request(
             h
         }
         Some(Err(e)) => {
-            eprintln!("[wgpu_shim] device request failed: {e}");
+            downdraft_native_log::dd_log!(error, "gpu", "device request failed: {e}");
             ptr::null_mut()
         }
         None => {
-            eprintln!("[wgpu_shim] device request timed out");
+            downdraft_native_log::dd_log!(error, "gpu", "device request timed out");
             ptr::null_mut()
         }
     }
@@ -1437,8 +1471,10 @@ pub extern "C" fn wgpu_shim_create_shader_module(device: Handle, wgsl: *const c_
         // (and cryptically) at first pipeline use — report them here where
         // the failing source is still in hand.
         match wgpu::naga::front::wgsl::parse_str(&code) {
-            Err(e) => eprintln!(
-                "[wgpu_shim] shader parse error: {}\n--- source head ---\n{}\n---",
+            Err(e) => downdraft_native_log::dd_log!(
+                error,
+                "gpu",
+                "shader parse error: {}\n--- source head ---\n{}\n---",
                 e.emit_to_string_with_path(&code, "shader.wgsl"),
                 &code[..code.len().min(300)]
             ),
@@ -1448,8 +1484,10 @@ pub extern "C" fn wgpu_shim_create_shader_module(device: Handle, wgsl: *const c_
                     wgpu::naga::valid::Capabilities::all(),
                 );
                 if let Err(e) = v.validate(&m) {
-                    eprintln!(
-                        "[wgpu_shim] shader validation error: {}\n--- source head ---\n{}\n---",
+                    downdraft_native_log::dd_log!(
+                        error,
+                        "gpu",
+                        "shader validation error: {}\n--- source head ---\n{}\n---",
                         e.emit_to_string_with_path(&code, "shader.wgsl"),
                         &code[..code.len().min(300)]
                     );
@@ -1476,6 +1514,21 @@ pub extern "C" fn wgpu_shim_shader_get_compilation_info(_shader: Handle) -> *mut
 
 // ── Textures ──
 
+/// Clone a texture handle into a new, independently owned box. wgpu textures
+/// are Arc-backed aliases, so this shares the same underlying texture — it
+/// does not allocate or copy GPU storage. Cross-thread consumers must receive
+/// this owning alias rather than borrowing the creator's raw box: the creator
+/// may then release its handle at any time without invalidating the consumer.
+#[no_mangle]
+pub extern "C" fn wgpu_shim_clone_texture(texture: Handle) -> Handle {
+    ffi!(ptr::null_mut(), unsafe {
+        if texture.is_null() {
+            return ptr::null_mut();
+        }
+        boxed(obj::<Texture>(texture).clone())
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 #[no_mangle]
 pub extern "C" fn wgpu_shim_create_texture(
@@ -1493,7 +1546,11 @@ pub extern "C" fn wgpu_shim_create_texture(
 ) -> Handle {
     ffi!(ptr::null_mut(), unsafe {
         let Some(format) = enums::texture_format(format) else {
-            eprintln!("[wgpu_shim] create_texture: invalid texture format 0x{format:x}");
+            downdraft_native_log::dd_log!(
+                error,
+                "gpu",
+                "create_texture: invalid texture format 0x{format:x}"
+            );
             return ptr::null_mut();
         };
         let mut vf = Vec::new();
@@ -1503,8 +1560,10 @@ pub extern "C" fn wgpu_shim_create_texture(
                 match enums::texture_format(f) {
                     Some(f) => vf.push(f),
                     None => {
-                        eprintln!(
-                            "[wgpu_shim] create_texture: invalid view format 0x{f:x} at index {i}"
+                        downdraft_native_log::dd_log!(
+                            error,
+                            "gpu",
+                            "create_texture: invalid view format 0x{f:x} at index {i}"
                         );
                         return ptr::null_mut();
                     }
@@ -1551,7 +1610,11 @@ pub extern "C" fn wgpu_shim_texture_create_view(
             match enums::texture_format(format) {
                 Some(f) => Some(f),
                 None => {
-                    eprintln!("[wgpu_shim] texture_create_view: invalid format 0x{format:x}");
+                    downdraft_native_log::dd_log!(
+                        error,
+                        "gpu",
+                        "texture_create_view: invalid format 0x{format:x}"
+                    );
                     return ptr::null_mut();
                 }
             }
@@ -1787,8 +1850,8 @@ pub extern "C" fn wgpu_shim_create_bind_group_layout(
             let e = &flat[i * 11..];
             let ty = if e[6] != 0 {
                 let Some(format) = enums::texture_format(e[7]) else {
-                    eprintln!(
-                        "[wgpu_shim] create_bind_group_layout: invalid storage texture format 0x{:x} (binding {})",
+                    downdraft_native_log::dd_log!(error, "gpu",
+                        "create_bind_group_layout: invalid storage texture format 0x{:x} (binding {})",
                         e[7], e[0]
                     );
                     return ptr::null_mut();
@@ -2440,8 +2503,10 @@ fn build_render_pipeline(d: &OwnedRenderPipelineDesc) -> Handle {
             for i in 0..nt {
                 let t = &d.color_targets[i * 9..];
                 let Some(format) = enums::texture_format(t[0]) else {
-                    eprintln!(
-                        "[wgpu_shim] create_render_pipeline: invalid color target format 0x{:x} at index {i}",
+                    downdraft_native_log::dd_log!(
+                        error,
+                        "gpu",
+                        "create_render_pipeline: invalid color target format 0x{:x} at index {i}",
                         t[0]
                     );
                     return ptr::null_mut();
@@ -2484,8 +2549,10 @@ fn build_render_pipeline(d: &OwnedRenderPipelineDesc) -> Handle {
     let depth_stencil_state = match &d.depth_stencil {
         Some(ds) if ds[0] != 0 => {
             let Some(format) = enums::texture_format(ds[0]) else {
-                eprintln!(
-                    "[wgpu_shim] create_render_pipeline: invalid depth format 0x{:x}",
+                downdraft_native_log::dd_log!(
+                    error,
+                    "gpu",
+                    "create_render_pipeline: invalid depth format 0x{:x}",
                     ds[0]
                 );
                 return ptr::null_mut();
@@ -2775,8 +2842,10 @@ pub extern "C" fn wgpu_shim_pipeline_cache_init(
                 *shim.pipeline_cache.lock().unwrap() = Some(cache);
                 return 1;
             }
-            eprintln!(
-                "[wgpu] pipeline cache seed rejected (foreign device or corrupt) — starting fresh"
+            downdraft_native_log::dd_log!(
+                warn,
+                "gpu",
+                "pipeline cache seed rejected (foreign device or corrupt) — starting fresh"
             );
             return match try_attach(None) {
                 Some(cache) => {
@@ -3981,7 +4050,11 @@ pub(crate) fn create_surface_for_window(
         use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
         let wh = window.window_handle().map(|h| h.as_raw());
         let dh = window.display_handle().map(|h| h.as_raw());
-        eprintln!("[wgpu_shim] create_surface: window_handle={wh:?} display_handle={dh:?}");
+        downdraft_native_log::dd_log!(
+            debug,
+            "gpu",
+            "create_surface: window_handle={wh:?} display_handle={dh:?}"
+        );
         android_segv_probe::install();
     }
     let instance = unsafe { obj::<Instance>(instance) };
@@ -3992,7 +4065,7 @@ pub(crate) fn create_surface_for_window(
             h
         }
         Err(e) => {
-            eprintln!("[wgpu_shim] surface creation failed: {e}");
+            downdraft_native_log::dd_log!(error, "gpu", "surface creation failed: {e}");
             ptr::null_mut()
         }
     }
@@ -4064,11 +4137,19 @@ pub extern "C" fn wgpu_shim_surface_configure(
 ) {
     ffi!((), unsafe {
         let Some(format) = enums::texture_format(format) else {
-            eprintln!("[wgpu_shim] surface_configure: invalid texture format 0x{format:x}");
+            downdraft_native_log::dd_log!(
+                error,
+                "gpu",
+                "surface_configure: invalid texture format 0x{format:x}"
+            );
             return;
         };
         if !surface_is_live(surface) {
-            eprintln!("[wgpu_shim] surface_configure: stale surface handle {surface:p}");
+            downdraft_native_log::dd_log!(
+                error,
+                "gpu",
+                "surface_configure: stale surface handle {surface:p}"
+            );
             return;
         }
         // Drop any stashed frame first — configure() panics while a
@@ -4087,8 +4168,10 @@ pub extern "C" fn wgpu_shim_surface_configure(
             usage_bits = caps.usages;
         }
         if usage_bits != TextureUsages::from_bits_retain(usage) {
-            eprintln!(
-                "[wgpu_shim] surface_configure: usage {usage:#x} clamped to {:?} by surface caps",
+            downdraft_native_log::dd_log!(
+                warn,
+                "gpu",
+                "surface_configure: usage {usage:#x} clamped to {:?} by surface caps",
                 usage_bits
             );
         }
@@ -4182,7 +4265,11 @@ pub extern "C" fn wgpu_shim_surface_present(surface: Handle) {
                 .cloned();
             match queue {
                 Some(q) => q.present(st),
-                None => eprintln!("[wgpu_shim] surface_present: no queue for surface {surface:p}"),
+                None => downdraft_native_log::dd_log!(
+                    error,
+                    "gpu",
+                    "surface_present: no queue for surface {surface:p}"
+                ),
             }
         }
     });
@@ -4228,11 +4315,15 @@ pub extern "C" fn wgpu_shim_surface_pick_format(
 ) -> u32 {
     ffi!(0, unsafe {
         if adapter.is_null() {
-            eprintln!("[wgpu_shim] surface_pick_format: null adapter");
+            downdraft_native_log::dd_log!(error, "gpu", "surface_pick_format: null adapter");
             return 0;
         }
         if !surface_is_live(surface) {
-            eprintln!("[wgpu_shim] surface_pick_format: stale surface handle {surface:p}");
+            downdraft_native_log::dd_log!(
+                error,
+                "gpu",
+                "surface_pick_format: stale surface handle {surface:p}"
+            );
             return 0;
         }
         let caps = obj::<Surface>(surface).get_capabilities(obj::<Adapter>(adapter));
@@ -4259,7 +4350,11 @@ pub extern "C" fn wgpu_shim_surface_pick_format(
                 for i in 0..count {
                     let code = *candidates.add(i);
                     if enums::texture_format(code).is_some() {
-                        eprintln!("[wgpu_shim] surface_pick_format: empty caps — using first candidate {code}");
+                        downdraft_native_log::dd_log!(
+                            warn,
+                            "gpu",
+                            "surface_pick_format: empty caps — using first candidate {code}"
+                        );
                         return code;
                     }
                 }
@@ -4305,7 +4400,11 @@ pub extern "C" fn wgpu_shim_release_device(p: Handle) {
         // that passes the membership check must not race the drop.
         if !G_LIVE_DEVICES.lock().unwrap().remove(&(p as usize)) {
             if !p.is_null() {
-                eprintln!("[wgpu_shim] release_device: stale or double release {p:p}");
+                downdraft_native_log::dd_log!(
+                    warn,
+                    "gpu",
+                    "release_device: stale or double release {p:p}"
+                );
             }
             return;
         }
@@ -4333,7 +4432,11 @@ pub extern "C" fn wgpu_shim_release_surface(p: Handle) {
         G_SURFACE_QUEUES.lock().unwrap().remove(&(p as usize));
         if !G_LIVE_SURFACES.lock().unwrap().remove(&(p as usize)) {
             if !p.is_null() {
-                eprintln!("[wgpu_shim] release_surface: stale or double release {p:p}");
+                downdraft_native_log::dd_log!(
+                    warn,
+                    "gpu",
+                    "release_surface: stale or double release {p:p}"
+                );
             }
             return;
         }

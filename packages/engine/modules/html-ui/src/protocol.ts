@@ -93,12 +93,15 @@ export type UiToWorker =
    *  worker so the broker's retire() doesn't stall on a stuck attach count. */
   | { type: "gpuDetach" }
   /**
-   * Bind a doc's upload target. The host owns the texture (created on the
-   * main thread); the worker wraps `texPtr` non-owningly (borrowGpuTexture)
-   * and queue.writeTextures dirty rects into it. Sent at mount, again after
+   * Bind a doc's upload target. `texPtr` is a worker-owned alias cloned by
+   * the host from the panel texture: it shares the same GPU storage but has
+   * an independently owned shim handle. `bind` is a monotonically increasing
+   * correlation token because raw handle values can be reused after a worker
+   * frees an alias. The worker queue.writeTextures dirty rects into it and
+   * destroys the alias when the binding drops. Sent at mount, again after
    * every resize (rebind), and never on the SAB fallback path.
    */
-  | { type: "texBind"; id: string; texPtr: number | bigint; w: number; h: number; format: string };
+  | { type: "texBind"; id: string; texPtr: number | bigint; bind: number; w: number; h: number; format: string };
 
 /** Backend → host */
 export type WorkerToUi =
@@ -112,7 +115,7 @@ export type WorkerToUi =
    *  - GPU-direct (`gpu: true`): the worker already queue.writeTextured the
    *    dirty rect into the bound panel texture — stats/bookkeeping only.
    */
-  | { type: "frame"; id: string; x: number; y: number; w: number; h: number; pw: number; ph: number; pixels?: ArrayBuffer; seq?: number; stride?: number; gpu?: boolean; texPtr?: number | bigint;
+  | { type: "frame"; id: string; x: number; y: number; w: number; h: number; pw: number; ph: number; pixels?: ArrayBuffer; seq?: number; stride?: number; gpu?: boolean; texPtr?: number | bigint; bind?: number;
       /** Caret rect of the focused editable in doc CSS px (same space as
        *  node rects / event coords) — present on every emitted frame when
        *  the cdylib supports it; absent/zero when nothing editable has
@@ -133,12 +136,13 @@ export type WorkerToUi =
   /** Ack of gpuDetach — the host may now terminate the worker. */
   | { type: "gpuDetached" }
   /**
-   * The worker dropped its borrowed wrapper for `texPtr` — sent when a
-   * texBind replaces the previous target or a doc is destroyed. The host
-   * defers destroying a bound texture until this ack (or a fallback timer)
-   * so a writeTexture can't be in flight on the freed handle.
+   * The worker destroyed its owned alias `texPtr` — sent when a texBind
+   * replaces the previous target, a bind is rejected, or a doc is destroyed.
+   * This is host bookkeeping for bind retry/suppression; the host texture's
+   * lifetime no longer depends on it because workers never borrow host-owned
+   * texture handles.
    */
-  | { type: "texAck"; id: string; texPtr: number | bigint }
+  | { type: "texAck"; id: string; texPtr: number | bigint; bind: number }
   | { type: "events"; id: string; events: OsrDomEvent[] }
   /** Streamed rects for watchRects selectors — emitted right after a frame
    *  so positions always describe the raster just presented. Doc CSS px;

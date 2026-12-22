@@ -33,7 +33,7 @@ HtmlUiHost ── protocol msgs ──►      DocBackend (worker or local fallb
 
 ### Direct GPU upload
 
-On native, the ui worker can attach the shared device (see [GPU in Workers](/architecture/gpu-worker-sharing/)) and `queue.writeTexture` dirty rectangles **straight into panel textures** — the pixel data never round-trips through the main thread. The `texBind`/`texAck` deferred-destroy protocol is the reference implementation of cross-thread resource lifetime. The fallback path posts frames for the host to upload.
+On native, the ui worker can attach the shared device (see [GPU in Workers](/architecture/gpu-worker-sharing/)) and `queue.writeTexture` dirty rectangles **straight into panel textures** — the pixel data never round-trips through the main thread. The host mints an owning Arc-backed alias of each panel texture for the worker, so resizing or disposing the host texture cannot dangling-reference a worker FFI call; `texBind`/`texAck` remains as bind/drop bookkeeping. The fallback path posts frames for the host to upload.
 
 ### Compositing
 

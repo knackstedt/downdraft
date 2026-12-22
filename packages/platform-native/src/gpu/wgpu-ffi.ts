@@ -463,6 +463,20 @@ export interface WgpuVelloSymbols {
   wgpu_shim_vello_encoding_abi: () => number | bigint;
 }
 
+// ── Owning texture-alias symbol ──
+// GPU resources handed to another thread must be independently owned aliases,
+// not borrows of the creator's boxed handle. This optional export is separate
+// from the core spec so a stale platform library fails closed (GPU-direct
+// upload disabled) rather than throwing while the required symbols bind.
+const WGPU_TEXTURE_CLONE_SPEC: Record<string, CFunction> = {
+  // (texture) → owning clone handle, or null
+  wgpu_shim_clone_texture: { args: ["ptr"], returns: "ptr" },
+};
+
+export interface WgpuTextureCloneSymbols {
+  wgpu_shim_clone_texture: (texture: ptr) => ptr;
+}
+
 export interface WgpuAsyncSymbols {
   wgpu_shim_request_adapter_async: (instance: ptr, powerPreference: number) => number | bigint;
   wgpu_shim_request_device_async: (
@@ -510,6 +524,7 @@ let _wgpuAsync: WgpuAsyncSymbols | null | undefined;
 let _wgpuEx: WgpuExSymbols | null | undefined;
 let _wgpuSurfaceAdapter: WgpuSurfaceAdapterSymbols | null | undefined;
 let _wgpuVello: WgpuVelloSymbols | null | undefined;
+let _wgpuTextureClone: WgpuTextureCloneSymbols | null | undefined;
 
 function wgpuShimPath(): string {
   if (process.env.WGPU_SHIM_PATH) {
@@ -590,6 +605,23 @@ export function loadWgpuVello(): WgpuVelloSymbols | null {
     _wgpuVello = null;
   }
   return _wgpuVello;
+}
+
+/**
+ * The optional owning texture-clone symbol, or null when the resolved
+ * platform library predates it. GPU-direct consumers must treat that as
+ * unavailable — borrowing the owner's raw texture handle across threads is
+ * not a safe fallback.
+ */
+export function loadWgpuTextureClone(): WgpuTextureCloneSymbols | null {
+  if (_wgpuTextureClone !== undefined) return _wgpuTextureClone;
+  try {
+    const { symbols } = dlopen(wgpuShimPath(), WGPU_TEXTURE_CLONE_SPEC);
+    _wgpuTextureClone = symbols as unknown as WgpuTextureCloneSymbols;
+  } catch {
+    _wgpuTextureClone = null;
+  }
+  return _wgpuTextureClone;
 }
 
 /**

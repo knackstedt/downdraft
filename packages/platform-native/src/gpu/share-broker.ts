@@ -15,8 +15,10 @@
 //   await broker.retire();                        // before device.destroy()
 // ============================================================================
 
+import { cloneGpuTexture } from "./borrow";
 import {
     createDeviceStateCells,
+    exportGpuResource,
     markDeviceLost,
     retireSharedDevice,
     shareDevice,
@@ -26,6 +28,7 @@ import {
     type GpuDeviceHandle,
 } from "./shared-device";
 import type { WgpuDevice } from "./wgpu-device";
+import type { WgpuTexture } from "./wgpu-resources";
 
 /** What a worker needs to attachSharedDevice() — postMessage-safe. */
 export interface GpuSharePayload {
@@ -45,6 +48,26 @@ export class GpuShareBroker {
     /** The handle + cells SAB to postMessage to each attaching worker. */
     payload(): GpuSharePayload {
         return { gpu: this.handle, cells: this.cells.sab };
+    }
+
+    /**
+     * Mint an owning alias of `texture` for a worker. The alias shares the
+     * same GPU texture (no copy), but its boxed handle is independent: the
+     * host may destroy the source handle immediately without invalidating
+     * the worker. The caller posts `ptr`, then either transfer()s ownership
+     * to the worker after a successful post or destroy()s the undelivered
+     * alias. Null means the platform library predates wgpu_shim_clone_texture
+     * — callers must use their CPU/SAB fallback rather than borrowing the
+     * source ptr.
+     */
+    cloneTextureForWorker(texture: WgpuTexture): { ptr: WgpuTexture["ptr"]; destroy(): void; transfer(): void } | null {
+        const cloned = cloneGpuTexture(texture);
+        if (!cloned) return null;
+        return {
+            ptr: cloned.ptr,
+            destroy: () => cloned.destroy(),
+            transfer: () => { exportGpuResource(cloned); },
+        };
     }
 
     /** The raw cells — retireSharedDevice() on this drains ALL attached views. */

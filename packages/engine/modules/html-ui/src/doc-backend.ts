@@ -65,6 +65,18 @@ function withCaretCss(html: string): string {
   return i >= 0 ? html.slice(0, i) + HIDE_CARET_CSS + html.slice(i) : html + HIDE_CARET_CSS;
 }
 
+interface DocGpuTextureBinding {
+  /** Worker-owned alias handle — also the texPtr correlation value sent to
+   *  the host. This is never the host's boxed texture handle. */
+  ptr: number | bigint;
+  /** Host-issued bind serial — raw handle values can be reused after free. */
+  bind: number;
+  /** Owning wrapper for the alias; destroy() releases only the worker's box. */
+  tex: { destroy?: () => void };
+  w: number;
+  h: number;
+}
+
 interface DocState {
   doc: OsrDoc;
   scale: number;
@@ -77,13 +89,13 @@ interface DocState {
   sab: SharedArrayBuffer | null;
   sabU32: Int32Array | null;
   sabDisabled: boolean;
-  /** GPU-direct upload target — a non-owning wrap of the host-owned panel
-   *  texture (see texBind), with the dims the host bound it at. Present ⇒
+  /** GPU-direct upload target — an owning wrap of the worker-owned texture
+   *  alias sent in texBind, with the dims the host bound it at. Present ⇒
    *  emitFrame uploads straight to the GPU; absent ⇒ SAB/legacy emit.
    *  Dropped on view loss, write failure, or raster-dims mismatch (resize
-   *  in flight) — each drop re-arms the SAB channel so the host resumes
-   *  its own uploads until the next texBind lands. */
-  gpuTex: { ptr: number | bigint; tex: unknown; w: number; h: number } | null;
+   *  in flight) — each drop destroys the alias and re-arms the SAB channel
+   *  so the host resumes its own uploads until the next texBind lands. */
+  gpuTex: DocGpuTextureBinding | null;
   stats: { frames: number; resolveMs: number; paintMs: number; diffMs: number; bytes: number };
   statsLast: number;
   /** smoothWheel (PanelSpec): wheel deltas accumulate here and drain as
@@ -154,7 +166,9 @@ export interface DocGpuHooks {
     cells: SharedArrayBuffer,
   ): Promise<{
     view: DocGpuView;
-    borrowTexture(ptr: number | bigint, meta: { width: number; height: number; format: GPUTextureFormat; usage?: number }): unknown;
+    /** Wrap a worker-owned texture alias sent by the host. The returned
+     *  object owns the alias handle and may destroy it when the bind drops. */
+    importTexture(ptr: number | bigint, meta: { width: number; height: number; format: GPUTextureFormat; usage?: number }): { destroy?: () => void } | null;
     /** Present when the platform lib exports the fingerprinted
      *  wgpu_shim_vello_render handoff (both render + encoding_abi symbols). */
     velloRender?: DocVelloRender;
@@ -170,18 +184,45 @@ export function createDocCore(emit: (m: WorkerToUi) => void, gpuHooks?: DocGpuHo
 
   // ── GPU-direct upload state ──
   // The shared-device view lives once per worker (all docs share it); each
-  // doc borrows its own host-owned texture via texBind. platform-native is
-  // an optional peer — attach lazily so non-native hosts never resolve it.
+  // doc owns the texture alias the host minted for it via texBind. platform-
+  // native is an optional peer — attach lazily so non-native hosts never
+  // resolve it.
   let gpuView: DocGpuView | null = null;
   let gpuDevicePtr: number | bigint = 0;
-  let borrowGpuTexture:
-    | ((ptr: number | bigint, meta: { width: number; height: number; format: GPUTextureFormat; usage?: number }) => unknown)
+  let importGpuTexture:
+    | ((ptr: number | bigint, meta: { width: number; height: number; format: GPUTextureFormat; usage?: number }) => { destroy?: () => void } | null)
     | null = null;
   /** wgpu_shim_vello_render bound at attach — GPU rasterization of the
    *  doc's encoded vello scene straight into the bound panel texture.
    *  Cleared permanently on the first non-zero render result: ABI drift
    *  and init failures don't heal within a session. */
   let velloRender: DocVelloRender | null = null;
+
+  /** Drop a bound texture alias. The host's texture lifetime is independent,
+   *  so texAck is purely bookkeeping that lets it repost a bind — destroy
+   *  first, then ack, so the ack never precedes the last possible alias use. */
+  function dropGpuTexture(id: string, s: DocState, ack = true): void {
+    const g = s.gpuTex;
+    if (!g) return;
+    s.gpuTex = null;
+    try { g.tex.destroy?.(); } catch { /* teardown best-effort */ }
+    if (ack) emit({ type: "texAck", id, texPtr: g.ptr, bind: g.bind });
+  }
+
+  /** Release a transferred alias the worker can't use. The host has already
+   *  given up ownership, so ignoring texBind without destroying it would leak
+   *  the texture reference even though the host texture itself stays safe. */
+  function discardTexBind(
+    id: string,
+    m: { texPtr: number | bigint; bind: number; w: number; h: number; format: string },
+  ): void {
+    try {
+      importGpuTexture?.(m.texPtr, {
+        width: m.w, height: m.h, format: m.format as GPUTextureFormat,
+      })?.destroy?.();
+    } catch { /* a failed import has no wrapper to destroy */ }
+    emit({ type: "texAck", id, texPtr: m.texPtr, bind: m.bind });
+  }
 
   /** Allocate + bind the doc's SAB frame channel; emits a bind message.
    *  The SAB doubles as the worker-local raster scratch in GPU-direct mode,
@@ -277,7 +318,7 @@ export function createDocCore(emit: (m: WorkerToUi) => void, gpuHooks?: DocGpuHo
    * Emit one raster — GPU-direct when this doc has a bound texture, the view
    * is live, and the raster dims still match the bound texture (a resize
    * resizes the doc before its texBind lands — writing would overrun and
-   * wgpu drops the call silently). Anything else drops the borrow and
+   * wgpu drops the call silently). Anything else drops the alias and
    * re-arms the SAB channel so the host resumes its own uploads; the next
    * texBind restores GPU-direct.
    */
@@ -302,7 +343,7 @@ export function createDocCore(emit: (m: WorkerToUi) => void, gpuHooks?: DocGpuHo
             );
           });
           rects.forEach((b) => {
-            emit({ type: "frame", id, x: b.x, y: b.y, w: b.w, h: b.h, pw, ph, gpu: true, texPtr: g.ptr, caret: syncCaret(s) });
+            emit({ type: "frame", id, x: b.x, y: b.y, w: b.w, h: b.h, pw, ph, gpu: true, texPtr: g.ptr, bind: g.bind, caret: syncCaret(s) });
           });
           emitWatchedRects(id, s);
           return;
@@ -312,9 +353,8 @@ export function createDocCore(emit: (m: WorkerToUi) => void, gpuHooks?: DocGpuHo
         }
       }
       // Dead view, failed write, or the raster no longer matches the bound
-      // texture — drop the borrow and re-arm SAB delivery.
-      emit({ type: "texAck", id, texPtr: g.ptr });
-      s.gpuTex = null;
+      // texture — drop the alias and re-arm SAB delivery.
+      dropGpuTexture(id, s);
       if (s.sab) emit({ type: "bind", id, buf: s.sab, gpuFallback: true });
     }
     emitSabFrame(id, s);
@@ -406,7 +446,7 @@ export function createDocCore(emit: (m: WorkerToUi) => void, gpuHooks?: DocGpuHo
               emit({
                 type: "frame", id,
                 x: r?.x ?? 0, y: r?.y ?? 0, w: r?.w ?? g.w, h: r?.h ?? g.h,
-                pw: g.w, ph: g.h, gpu: true, texPtr: g.ptr,
+                pw: g.w, ph: g.h, gpu: true, texPtr: g.ptr, bind: g.bind,
                 caret: syncCaret(s),
               });
               emitWatchedRects(id, s);
@@ -488,7 +528,7 @@ export function createDocCore(emit: (m: WorkerToUi) => void, gpuHooks?: DocGpuHo
       switch (m.type) {
         case "create": {
           const old = docs.get(m.id);
-          if (old?.gpuTex) emit({ type: "texAck", id: m.id, texPtr: old.gpuTex.ptr });
+          if (old) dropGpuTexture(m.id, old);
           old?.doc.destroy();
           if (/float\s*:/.test(m.html)) emit({ type: "error", id: m.id, message: "CSS float hangs Blitz layout — use flex instead" });
           const doc = OsrDoc.create(m.cssW * m.scale, m.cssH * m.scale, m.scale, withCaretCss(m.html));
@@ -554,7 +594,7 @@ export function createDocCore(emit: (m: WorkerToUi) => void, gpuHooks?: DocGpuHo
               return view
                 ? {
                     view: view as unknown as DocGpuView,
-                    borrowTexture: br.borrowGpuTexture,
+                    importTexture: br.importGpuTexture,
                     velloRender: vello
                       ? (
                           devicePtr: number | bigint,
@@ -575,8 +615,8 @@ export function createDocCore(emit: (m: WorkerToUi) => void, gpuHooks?: DocGpuHo
             .then(attach)
             .then((res) => {
               gpuView = res?.view ?? null;
-              gpuDevicePtr = m.gpu.devicePtr;
-              borrowGpuTexture = res?.borrowTexture ?? null;
+              gpuDevicePtr = res ? m.gpu.devicePtr : 0;
+              importGpuTexture = res?.importTexture ?? null;
               velloRender = res?.velloRender ?? null;
               emit({ type: "gpuReady", ok: !!res });
             })
@@ -584,38 +624,44 @@ export function createDocCore(emit: (m: WorkerToUi) => void, gpuHooks?: DocGpuHo
           break;
         }
         case "gpuDetach": {
-          for (const s of docs.values()) s.gpuTex = null;
+          for (const [id, s] of docs.entries()) dropGpuTexture(id, s);
           gpuView?.detach();
           gpuView = null;
+          importGpuTexture = null;
           velloRender = null;
           gpuDevicePtr = 0;
           emit({ type: "gpuDetached" });
           break;
         }
         case "texBind": {
-          // Bind this doc's host-owned upload target. The ack tells the host
-          // it may destroy the previous texture — the deferred-destroy
-          // window closes once our last write to it can't be in flight.
+          // Bind this doc's worker-owned texture alias. The host cloned its
+          // panel texture before posting, so accepting the bind is only a
+          // bookkeeping/ownership operation — no host handle lifetime race.
           const s = docs.get(m.id);
-          if (!s) break;
-          // No SAB scratch means frameInto can't raster — the doc only
-          // emits legacy pixels frames, so a borrow would never be used.
-          if (!s.sabU32) break;
-          if (!gpuView || !borrowGpuTexture) break;
+          if (!s) { discardTexBind(m.id, m); break; }
+          // A true duplicate reposts the same bind serial; it is already
+          // owned here and must not be destroyed as a stale replacement.
+          if (s.gpuTex && s.gpuTex.bind === m.bind) break;
+          // No SAB scratch means frameInto can't raster, and without the
+          // shared-device view the alias can never be written. Release the
+          // transferred ownership and tell the host the bind was rejected.
+          if (!s.sabU32 || !gpuView || !importGpuTexture) {
+            discardTexBind(m.id, m);
+            break;
+          }
           try {
-            if (s.gpuTex && BigInt(s.gpuTex.ptr) !== BigInt(m.texPtr)) emit({ type: "texAck", id: m.id, texPtr: s.gpuTex.ptr });
-            s.gpuTex = {
-              ptr: m.texPtr, w: m.w, h: m.h,
-              tex: borrowGpuTexture(m.texPtr, {
-                width: m.w, height: m.h, format: m.format as GPUTextureFormat,
-              }),
-            };
+            const tex = importGpuTexture(m.texPtr, {
+              width: m.w, height: m.h, format: m.format as GPUTextureFormat,
+            });
+            if (!tex) throw new Error("texture alias import returned null");
+            dropGpuTexture(m.id, s);
+            s.gpuTex = { ptr: m.texPtr, bind: m.bind, w: m.w, h: m.h, tex };
             // Push the retained pixels into the fresh texture so the panel
             // doesn't blank while waiting for the next repaint.
             if (s.sabU32 && s.doc.refreshInto() === 1) emitFrame(m.id, s);
           } catch {
-            s.gpuTex = null;
-            // Borrow failed — the host believes we're bound, so re-arm the
+            dropGpuTexture(m.id, s, false);
+            // Import failed — the host believes we're bound, so re-arm the
             // SAB channel or the panel goes black.
             if (s.sab) emit({ type: "bind", id: m.id, buf: s.sab, gpuFallback: true });
           }
@@ -634,7 +680,7 @@ export function createDocCore(emit: (m: WorkerToUi) => void, gpuHooks?: DocGpuHo
         }
         case "destroy": {
           const s = docs.get(m.id);
-          if (s?.gpuTex) emit({ type: "texAck", id: m.id, texPtr: s.gpuTex.ptr });
+          if (s) dropGpuTexture(m.id, s);
           s?.doc.destroy();
           docs.delete(m.id);
           break;
@@ -815,9 +861,12 @@ export function createDocCore(emit: (m: WorkerToUi) => void, gpuHooks?: DocGpuHo
       destroyed = true;
       clearInterval(timer);
       if (memStatsTimer) clearInterval(memStatsTimer);
+      for (const [id, s] of docs.entries()) {
+        dropGpuTexture(id, s, false);
+        s.doc.destroy();
+      }
       gpuView?.detach();
       gpuView = null;
-      for (const s of docs.values()) s.doc.destroy();
       docs.clear();
     },
   };

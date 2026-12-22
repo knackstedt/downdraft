@@ -115,6 +115,18 @@ export function getHostCapabilities(): HostCapabilities {
  *  the {gpu, cells} attach payload a worker needs for attachSharedDevice(). */
 export interface GpuShareBrokerLike {
   payload(): { gpu: unknown; cells: SharedArrayBuffer };
+  /** Mint an alias of a host texture for a worker (same GPU storage, no
+   *  copy). `texture` must be the platform-native texture wrapper, not merely
+   *  a ptr-shaped object. Post `ptr`, then call transfer() after the post
+   *  succeeds; destroy it instead when the message cannot be delivered.
+   *  Absent/null on older platform artifacts — consumers must use their
+   *  CPU/SAB fallback rather
+   *  than borrowing the host's raw texture handle. */
+  cloneTextureForWorker?(texture: unknown): {
+    ptr: number | bigint;
+    destroy(): void;
+    transfer(): void;
+  } | null;
   attached(): number;
   isAlive(): boolean;
   markLost(): void;

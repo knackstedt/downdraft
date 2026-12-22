@@ -30,13 +30,14 @@ These rules are the entire safety model — every API exists to enforce them:
 - **Cells** — `DeviceStateCells` is a small SharedArrayBuffer with generation / attached / alive slots. Generation distinguishes a reborn device from a stale handle; the alive bit is the synchronous kill switch.
 - **Worker side** — `attachSharedDevice(handle, cells)` builds the non-owning view. `createGpuWorkerContext` implements the conventional `gpuAttach`/`gpuReady`/`gpuDetach`/`gpuDetached` message prelude so worker authors don't hand-roll the handshake.
 
-## Borrowing resources across threads
+## Borrowing and cloning resources across threads
 
-`borrow.ts` implements the non-owning-resource convention:
+`borrow.ts` implements the resource-handoff conventions:
 
-- A worker can **borrow** owner-created textures/buffers (`borrowGpuTexture`/`borrowGpuBuffer`) — the wrapper forwards usage but its `destroy()` is disarmed. `markTransferred` exists for the inverse case: when ownership genuinely moves, the release hook on the original object is disarmed so only one side frees.
-- The owner can **import** worker-exported resources with `importGpuTexture`/`importGpuBuffer`, producing owning wrappers of worker-created resources.
-- **Deferred destroy** — because worker and owner encode/submit asynchronously, a resource must not be freed while the other side may still reference it in a pending submission. The reference implementation is html-ui's `texBind`/`texAck` protocol: the consumer acks the bind before the producer recycles or destroys the texture.
+- Prefer an **owning texture alias** for cross-thread texture use. `GpuShareBroker.cloneTextureForWorker` uses `wgpu_shim_clone_texture` to clone the owner's handle; wgpu textures are Arc-backed, so the alias shares the same GPU storage without copying pixels, while its boxed FFI handle is independently owned. The owner may release its handle immediately — texture resizing cannot dangling-reference a worker FFI call. The caller posts the alias pointer, then `transfer()`s ownership after the post succeeds (or `destroy()`s an undelivered alias).
+- A worker can **borrow** owner-created textures/buffers (`borrowGpuTexture`/`borrowGpuBuffer`) — the wrapper forwards usage but its `destroy()` is disarmed. This remains appropriate only with an explicit deferred-destroy protocol; it is not safe to infer safety from a timeout because a busy worker may not have entered the FFI call yet.
+- The owner can **import** worker-exported resources with `importGpuTexture`/`importGpuBuffer`, producing owning wrappers of worker-created resources. `markTransferred` disarms the release hook on the exporting object so only one side frees.
+- **Deferred destroy** — because worker and owner encode/submit asynchronously, a borrowed resource must not be freed while the other side may still reference it in a pending submission. html-ui's `texBind`/`texAck` still demonstrates the acknowledgement shape, but panel textures now use owning aliases; there the ack is bind bookkeeping rather than a lifetime guard.
 
 ## Ordered pass submission — `GpuPassMailbox`
 

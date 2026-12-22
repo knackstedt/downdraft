@@ -326,12 +326,12 @@ describe.skipIf(!hasLib)("html-ui gpu-direct", () => {
     const { msgs, emit } = collect();
     const writes: unknown[][] = [];
     const { view } = fakeView(writes);
-    const fakeTex = { tag: "borrowed" };
+    const fakeTex = { tag: "borrowed", destroy: () => {} };
     const borrows: { ptr: unknown; meta: unknown }[] = [];
     const core = createDocCore(emit, {
       attach: async () => ({
         view,
-        borrowTexture: (ptr, meta) => { borrows.push({ ptr, meta }); return fakeTex; },
+        importTexture: (ptr, meta) => { borrows.push({ ptr, meta }); return fakeTex; },
       }),
     });
     core.handle({ type: "gpuAttach", gpu: GPU_HANDLE, cells: new SharedArrayBuffer(32) });
@@ -344,7 +344,7 @@ describe.skipIf(!hasLib)("html-ui gpu-direct", () => {
     // bind always goes out (informational: no gpuFallback flag).
     expect(msgs.some((m) => m.type === "bind" && m.gpuFallback !== true)).toBe(true);
 
-    core.handle({ type: "texBind", id: "p1", texPtr: 7n, w: 100, h: 50, format: "rgba8unorm" });
+    core.handle({ type: "texBind", id: "p1", texPtr: 7n, bind: 1, w: 100, h: 50, format: "rgba8unorm" });
     expect(borrows.length).toBe(1);
     expect(borrows[0]!.ptr).toBe(7n);
     // texBind refreshInto() pushes retained pixels into the new texture.
@@ -381,12 +381,12 @@ describe.skipIf(!hasLib)("html-ui gpu-direct", () => {
     const writes: unknown[][] = [];
     const { view } = fakeView(writes);
     const core = createDocCore(emit, {
-      attach: async () => ({ view, borrowTexture: () => ({}) }),
+      attach: async () => ({ view, importTexture: () => ({}) }),
     });
     core.handle({ type: "gpuAttach", gpu: GPU_HANDLE, cells: new SharedArrayBuffer(32) });
     await flush();
     core.handle({ type: "create", id: "p1", cssW: 100, cssH: 50, scale: 1, html: `${CSS}<div>x</div>` });
-    core.handle({ type: "texBind", id: "p1", texPtr: 5n, w: 100, h: 50, format: "rgba8unorm" });
+    core.handle({ type: "texBind", id: "p1", texPtr: 5n, bind: 1, w: 100, h: 50, format: "rgba8unorm" });
     expect(writes.length).toBe(1);
 
     // The doc resizes before the new texBind lands — writing the bigger
@@ -402,7 +402,7 @@ describe.skipIf(!hasLib)("html-ui gpu-direct", () => {
     // The new-dims texBind reconverges: the borrow was already dropped (no
     // texAck this time), and frames go GPU-direct again.
     msgs.length = 0;
-    core.handle({ type: "texBind", id: "p1", texPtr: 6n, w: 200, h: 100, format: "rgba8unorm" });
+    core.handle({ type: "texBind", id: "p1", texPtr: 6n, bind: 2, w: 200, h: 100, format: "rgba8unorm" });
     expect(msgs.some((m) => m.type === "texAck")).toBe(false);
     expect(msgs.some((m) => m.type === "frame" && m.gpu === true && m.texPtr === 6n)).toBe(true);
     core.dispose();
@@ -426,12 +426,12 @@ describe.skipIf(!hasLib)("html-ui gpu-direct", () => {
     const writes: unknown[][] = [];
     const { view, alive } = fakeView(writes);
     const core = createDocCore(emit, {
-      attach: async () => ({ view, borrowTexture: () => ({}) }),
+      attach: async () => ({ view, importTexture: () => ({}) }),
     });
     core.handle({ type: "gpuAttach", gpu: GPU_HANDLE, cells: new SharedArrayBuffer(32) });
     await flush();
     core.handle({ type: "create", id: "p1", cssW: 100, cssH: 50, scale: 1, html: `${CSS}<div>x</div>` });
-    core.handle({ type: "texBind", id: "p1", texPtr: 9n, w: 100, h: 50, format: "rgba8unorm" });
+    core.handle({ type: "texBind", id: "p1", texPtr: 9n, bind: 1, w: 100, h: 50, format: "rgba8unorm" });
 
     alive.v = false; // device lost / view invalidated
     msgs.length = 0;
@@ -449,14 +449,14 @@ describe.skipIf(!hasLib)("html-ui gpu-direct", () => {
     const writes: unknown[][] = [];
     const { view } = fakeView(writes);
     const core = createDocCore(emit, {
-      attach: async () => ({ view, borrowTexture: () => ({}) }),
+      attach: async () => ({ view, importTexture: () => ({}) }),
     });
     core.handle({ type: "gpuAttach", gpu: GPU_HANDLE, cells: new SharedArrayBuffer(32) });
     await flush();
     core.handle({ type: "create", id: "p1", cssW: 100, cssH: 50, scale: 1, html: "<div>x</div>" });
-    core.handle({ type: "texBind", id: "p1", texPtr: 1n, w: 100, h: 50, format: "rgba8unorm" });
+    core.handle({ type: "texBind", id: "p1", texPtr: 1n, bind: 1, w: 100, h: 50, format: "rgba8unorm" });
     msgs.length = 0;
-    core.handle({ type: "texBind", id: "p1", texPtr: 2n, w: 200, h: 100, format: "rgba8unorm" });
+    core.handle({ type: "texBind", id: "p1", texPtr: 2n, bind: 2, w: 200, h: 100, format: "rgba8unorm" });
     expect(msgs.some((m) => m.type === "texAck" && m.texPtr === 1n)).toBe(true);
     core.dispose();
   });
@@ -466,31 +466,189 @@ describe.skipIf(!hasLib)("html-ui gpu-direct", () => {
     const writes: unknown[][] = [];
     const { view } = fakeView(writes);
     const core = createDocCore(emit, {
-      attach: async () => ({ view, borrowTexture: () => ({}) }),
+      attach: async () => ({ view, importTexture: () => ({}) }),
     });
     core.handle({ type: "gpuAttach", gpu: GPU_HANDLE, cells: new SharedArrayBuffer(32) });
     await flush();
     core.handle({ type: "create", id: "p1", cssW: 100, cssH: 50, scale: 1, html: "<div>x</div>" });
-    core.handle({ type: "texBind", id: "p1", texPtr: 3n, w: 100, h: 50, format: "rgba8unorm" });
+    core.handle({ type: "texBind", id: "p1", texPtr: 3n, bind: 1, w: 100, h: 50, format: "rgba8unorm" });
 
     msgs.length = 0;
-    core.handle({ type: "texBind", id: "p1", texPtr: 3n, w: 100, h: 50, format: "rgba8unorm" });
+    core.handle({ type: "texBind", id: "p1", texPtr: 3n, bind: 1, w: 100, h: 50, format: "rgba8unorm" });
     expect(msgs.some((m) => m.type === "texAck")).toBe(false);
     core.dispose();
   });
 
-  test("gpuDetach drops the view and acks", async () => {
+  test("texBind rebind destroys the previous worker-owned alias", async () => {
     const { msgs, emit } = collect();
-    const { view, alive } = fakeView([]);
+    const writes: unknown[][] = [];
+    const { view } = fakeView(writes);
+    const destroyed: unknown[] = [];
     const core = createDocCore(emit, {
-      attach: async () => ({ view, borrowTexture: () => ({}) }),
+      attach: async () => ({
+        view,
+        importTexture: (ptr) => ({ destroy: () => { destroyed.push(ptr); } }),
+      }),
     });
     core.handle({ type: "gpuAttach", gpu: GPU_HANDLE, cells: new SharedArrayBuffer(32) });
     await flush();
+    core.handle({ type: "create", id: "p1", cssW: 100, cssH: 50, scale: 1, html: "<div>x</div>" });
+    core.handle({ type: "texBind", id: "p1", texPtr: 1n, bind: 1, w: 100, h: 50, format: "rgba8unorm" });
+    core.handle({ type: "texBind", id: "p1", texPtr: 2n, bind: 2, w: 100, h: 50, format: "rgba8unorm" });
+    expect(destroyed).toEqual([1n]);
+    expect(msgs.some((m) => m.type === "texAck" && m.texPtr === 1n)).toBe(true);
+    core.dispose();
+  });
+
+  test("an unusable texBind destroys the transferred alias before acking", async () => {
+    const { msgs, emit } = collect();
+    const { view } = fakeView([]);
+    const destroyed: unknown[] = [];
+    const core = createDocCore(emit, {
+      attach: async () => ({
+        view,
+        importTexture: (ptr) => ({ destroy: () => { destroyed.push(ptr); } }),
+      }),
+    });
+    core.handle({ type: "gpuAttach", gpu: GPU_HANDLE, cells: new SharedArrayBuffer(32) });
+    await flush();
+    // No doc exists for the id — ownership was still transferred, so the
+    // alias must be released rather than silently leaked.
+    core.handle({ type: "texBind", id: "missing", texPtr: 4n, bind: 1, w: 100, h: 50, format: "rgba8unorm" });
+    expect(destroyed).toEqual([4n]);
+    expect(msgs.some((m) => m.type === "texAck" && m.id === "missing" && m.texPtr === 4n)).toBe(true);
+    core.dispose();
+  });
+
+  test("gpuDetach destroys texture aliases, drops the view and acks", async () => {
+    const { msgs, emit } = collect();
+    const writes: unknown[][] = [];
+    const { view, alive } = fakeView(writes);
+    const destroyed: unknown[] = [];
+    const core = createDocCore(emit, {
+      attach: async () => ({
+        view,
+        importTexture: (ptr) => ({ destroy: () => { destroyed.push(ptr); } }),
+      }),
+    });
+    core.handle({ type: "gpuAttach", gpu: GPU_HANDLE, cells: new SharedArrayBuffer(32) });
+    await flush();
+    core.handle({ type: "create", id: "p1", cssW: 100, cssH: 50, scale: 1, html: "<div>x</div>" });
+    core.handle({ type: "texBind", id: "p1", texPtr: 8n, bind: 1, w: 100, h: 50, format: "rgba8unorm" });
+    msgs.length = 0;
     core.handle({ type: "gpuDetach" });
+    expect(destroyed).toEqual([8n]);
+    expect(msgs.some((m) => m.type === "texAck" && m.texPtr === 8n)).toBe(true);
     expect(msgs.some((m) => m.type === "gpuDetached")).toBe(true);
     expect(alive.v).toBe(false);
     core.dispose();
+  });
+});
+
+describe("html-ui host gpu-direct texture binding", () => {
+  test("posts worker-owned aliases, replaces host textures immediately, and tolerates stale acks", () => {
+    (globalThis as { GPUShaderStage?: unknown }).GPUShaderStage ??=
+      { VERTEX: 1, FRAGMENT: 2, COMPUTE: 4 };
+    (globalThis as { GPUTextureUsage?: unknown }).GPUTextureUsage ??=
+      { COPY_SRC: 1, COPY_DST: 2, TEXTURE_BINDING: 4, STORAGE_BINDING: 8, RENDER_ATTACHMENT: 16 };
+    (globalThis as { GPUBufferUsage?: unknown }).GPUBufferUsage ??=
+      { MAP_READ: 1, MAP_WRITE: 2, COPY_SRC: 4, COPY_DST: 8, INDEX: 16, VERTEX: 32, UNIFORM: 64, STORAGE: 128 };
+
+    const textures: { ptr: bigint; destroyed: boolean }[] = [];
+    let nextTexture = 1n;
+    const device = {
+      createShaderModule: () => ({}),
+      createBindGroupLayout: () => ({}),
+      createSampler: () => ({}),
+      createPipelineLayout: () => ({}),
+      createRenderPipeline: () => ({}),
+      createBuffer: () => ({ destroy: () => {} }),
+      createBindGroup: () => ({}),
+      createTexture: () => {
+        const tex = { ptr: nextTexture++, destroyed: false, createView: () => ({}), destroy: () => { tex.destroyed = true; } };
+        textures.push(tex);
+        return tex;
+      },
+      queue: { writeTexture() {}, writeBuffer() {}, copyExternalImageToTexture() {} },
+    } as unknown as GPUDevice;
+
+    const aliases: { ptr: bigint; source: bigint; destroyed: boolean; transferred: boolean }[] = [];
+    let nextAlias = 1000n;
+    const share = {
+      payload: () => ({
+        gpu: { devicePtr: 1n, instancePtr: 1n, queuePtr: 1n, generation: 1 },
+        cells: new SharedArrayBuffer(32),
+      }),
+      cloneTextureForWorker: (texture: { ptr: bigint }) => {
+        const alias = {
+          ptr: nextAlias++,
+          source: texture.ptr,
+          destroyed: false,
+          transferred: false,
+          destroy: () => { alias.destroyed = true; },
+          transfer: () => { alias.transferred = true; },
+        };
+        aliases.push(alias);
+        return alias;
+      },
+    };
+    const oldNativeHost = (globalThis as { __nativeHost?: unknown }).__nativeHost;
+    (globalThis as { __nativeHost?: unknown }).__nativeHost = { gpuShare: share };
+
+    const msgs: UiToWorker[] = [];
+    let sink: ((m: WorkerToUi) => void) | null = null;
+    const backend: DocBackend = {
+      kind: "worker",
+      post: (m) => { msgs.push(m); },
+      onMessage: (fn) => { sink = fn; },
+      dispose: () => {},
+    };
+
+    try {
+      const host = new HtmlUiHost(device, "rgba8unorm", backend);
+      expect(msgs.some((m) => m.type === "gpuAttach")).toBe(true);
+      sink!({ type: "gpuReady", ok: true });
+      const panel = host.mount({ id: "p", rect: { x: 0, y: 0, w: 100, h: 50 }, html: "<div>x</div>" });
+      expect(aliases.length).toBe(1);
+      expect(aliases[0]!.transferred).toBe(true);
+      const firstBind = msgs.find((m) => m.type === "texBind");
+      expect(firstBind && firstBind.type === "texBind" ? firstBind.texPtr : null).toBe(aliases[0]!.ptr);
+      expect(aliases[0]!.ptr).not.toBe(textures[0]!.ptr);
+
+      // Resizing retextures immediately. The first host texture is destroyed
+      // without waiting for texAck because the worker only ever received an
+      // independently owned alias.
+      panel.setRect({ x: 0, y: 0, w: 200, h: 100 });
+      expect(textures[0]!.destroyed).toBe(true);
+      expect(aliases.length).toBe(2);
+
+      // A stale ack/frame for alias 1 must not clear or duplicate the in-flight
+      // alias-2 bind — the serial disambiguates handles even if the allocator
+      // later reuses a freed alias address.
+      sink!({ type: "texAck", id: "p", texPtr: aliases[0]!.ptr, bind: 1 });
+      sink!({
+        type: "frame", id: "p", x: 0, y: 0, w: 400, h: 200, pw: 400, ph: 200,
+        gpu: true, texPtr: aliases[0]!.ptr, bind: 1,
+      });
+      expect(aliases.length).toBe(2);
+
+      // Once the live alias is dropped, the same stale evidence does trigger
+      // exactly one fresh clone/rebind.
+      sink!({ type: "texAck", id: "p", texPtr: aliases[1]!.ptr, bind: 2 });
+      sink!({
+        type: "frame", id: "p", x: 0, y: 0, w: 400, h: 200, pw: 400, ph: 200,
+        gpu: true, texPtr: aliases[0]!.ptr, bind: 1,
+      });
+      expect(aliases.length).toBe(3);
+      expect(aliases[2]!.transferred).toBe(true);
+      host.dispose();
+    } finally {
+      if (oldNativeHost === undefined) {
+        delete (globalThis as { __nativeHost?: unknown }).__nativeHost;
+      } else {
+        (globalThis as { __nativeHost?: unknown }).__nativeHost = oldNativeHost;
+      }
+    }
   });
 });
 

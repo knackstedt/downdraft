@@ -150,12 +150,22 @@ interface Panel {
    *  While false the host uploads SAB frames itself — the doc's raster
    *  scratch SAB is always current, so fallback needs no negotiation. */
   gpuBound: boolean;
-  /** The texPtr the worker is confirmed to be writing — keeps retired
-   *  textures alive until the worker drops its borrow (texAck). */
+  /** The worker-owned texture-alias handle the worker is confirmed to be
+   *  writing. Aliases share the panel texture's GPU storage but have an
+   *  independent lifetime, so this never keeps the host texture alive. */
   boundPtr: bigint | null;
-  /** The texPtr of the last texBind posted — suppresses duplicate posts
-   *  and keeps the target alive while the bind may still be in flight. */
+  /** Bind serial belonging to boundPtr — raw handles can be reused after
+   *  the worker frees an alias, so ptr equality alone is not proof. */
+  boundBindSerial: number | null;
+  /** The worker-owned alias handle of the last texBind posted — suppresses
+   *  duplicate posts and identifies the live target in gpu:true frames. */
   postedBindPtr: bigint | null;
+  /** Serial of the last texBind posted. */
+  postedBindSerial: number | null;
+  /** Host texture handle whose alias is postedBindPtr. Cloning happens only
+   *  when this changes — the serial, not the reusable raw handle, is the
+   *  cross-thread correlation token. */
+  postedBindSrcPtr: bigint | null;
   /** Surface-fit tracking (PanelSpec.fit) + the trailing-edge relayout
    *  timer — fit panels follow surface resizes via setSurfaceSize. */
   fit: boolean;
@@ -399,23 +409,27 @@ export class HtmlUiHost {
 
   // ── GPU-direct upload ──
   // The ui worker attaches to the host's shared wgpu device (one attach per
-  // worker, all docs share it) and borrows each panel's texture by ptr —
-  // uploads become the worker's queue.writeTexture calls instead of ours.
+  // worker, all docs share it). Panel textures are handed over as worker-owned
+  // wgpu aliases cloned by the broker — never as borrows of the host's boxed
+  // handle — so texture replacement can't race a worker FFI call into a
+  // use-after-free.
   private gpuUpload = true;
   private gpuAttachSent = false;
   private gpuReady = false;
   private gpuDetachAcked = false;
   private terminating = false;
-  /** Textures retired while still possibly borrowed by the worker —
-   *  destroyed on texAck or a fallback timer (whichever lands first). */
-  private retiredTex = new Map<bigint, { tex: GPUTexture; timer: ReturnType<typeof setTimeout> }>();
+  private nextBindSerial = 1;
 
   /** Hand the worker the shared-device attach payload. Retried from mount()
    *  — like the profiling bridge, the native host may postdate the ctor. */
   private attachGpu(): void {
     if (this.gpuAttachSent || !this.gpuUpload || this.backend.kind !== "worker") return;
     if (!getHostCapabilities().supportsMultiWorkerGpu) return;
-    const payload = getNativeHost()?.gpuShare?.payload?.();
+    const share = getNativeHost()?.gpuShare;
+    // Older platform artifacts lack wgpu_shim_clone_texture. Raw texture
+    // borrows are not a safe compatibility fallback — keep the SAB path.
+    if (!share?.cloneTextureForWorker) return;
+    const payload = share.payload?.();
     if (!payload) return;
     this.gpuAttachSent = true;
     this.send({
@@ -476,7 +490,8 @@ export class HtmlUiHost {
       editing: false, caret: null, sprite: null, spriteUbo: null, spriteBg: null, spriteBgTex: null,
       trackedRects: {},
       sab: null, sabI32: null, lastSeq: 0, lastRect: null,
-      gpuBound: false, boundPtr: null, postedBindPtr: null,
+      gpuBound: false, boundPtr: null, boundBindSerial: null,
+      postedBindPtr: null, postedBindSerial: null, postedBindSrcPtr: null,
       fit: !!spec.fit,
       fitDebounceMs: typeof spec.fit === "object" ? Math.max(0, spec.fit.debounceMs ?? 0) : 0,
       fitTimer: null,
@@ -987,24 +1002,18 @@ export class HtmlUiHost {
     if (this.gpuAttachSent && this.backend.kind === "worker" && !this.gpuDetachAcked) {
       // Graceful detach: let the worker drop its shared-device view before
       // terminate() kills it — an un-detached view stalls the broker's
-      // retire() until timeout, and retired textures must outlive the
-      // worker's last writeTexture. Both settle on gpuDetached or 150ms.
+      // retire() until timeout. The worker's texture aliases are worker-owned,
+      // so even the unacked path only leaks those aliases; it cannot dangling-
+      // reference the host textures destroyed above.
       this.terminating = true;
       this.send({ type: "gpuDetach" });
       const backend = this.backend;
       untrackedTimeout(() => {
         if (!this.gpuDetachAcked) backend.dispose();
-        this.destroyRetired();
       }, 150);
       return;
     }
     this.backend.dispose();
-    this.destroyRetired();
-  }
-
-  private destroyRetired(): void {
-    for (const r of this.retiredTex.values()) { clearTimeout(r.timer); r.tex.destroy(); }
-    this.retiredTex.clear();
   }
 
   // ── Input coalescing ──
@@ -1199,6 +1208,7 @@ export class HtmlUiHost {
         if (m.gpuFallback === true) {
           p.gpuBound = false;
           p.boundPtr = null;
+          p.boundBindSerial = null;
         }
         break;
       }
@@ -1212,10 +1222,7 @@ export class HtmlUiHost {
       }
       case "gpuDetached": {
         this.gpuDetachAcked = true;
-        if (this.terminating) {
-          this.backend.dispose();
-          this.destroyRetired();
-        }
+        if (this.terminating) this.backend.dispose();
         break;
       }
       case "watched": {
@@ -1227,20 +1234,24 @@ export class HtmlUiHost {
         break;
       }
       case "texAck": {
-        // The worker dropped its borrow of this ptr — safe to destroy the
-        // retired texture now (no worker FFI call can still be in flight).
+        // The worker destroyed this alias. The ack is bookkeeping only — the
+        // host never dereferences alias handles, and host textures no longer
+        // wait on it — but a live ack must release the bind suppression so a
+        // later bind can be posted. Match the serial as well as the handle:
+        // the allocator can reuse a freed box address for a later alias.
         const ptr = BigInt(m.texPtr);
-        const r = this.retiredTex.get(ptr);
-        if (r) {
-          this.retiredTex.delete(ptr);
-          clearTimeout(r.timer);
-          r.tex.destroy();
-        }
-        // Release bookkeeping — a bind for the same ptr may be reposted.
         const p = this.panels.get(m.id);
         if (p) {
-          if (p.postedBindPtr === ptr) p.postedBindPtr = null;
-          if (p.boundPtr === ptr) { p.boundPtr = null; p.gpuBound = false; }
+          if (p.postedBindPtr === ptr && p.postedBindSerial === m.bind) {
+            p.postedBindPtr = null;
+            p.postedBindSerial = null;
+            p.postedBindSrcPtr = null;
+          }
+          if (p.boundPtr === ptr && p.boundBindSerial === m.bind) {
+            p.boundPtr = null;
+            p.boundBindSerial = null;
+            p.gpuBound = false;
+          }
         }
         break;
       }
@@ -1259,30 +1270,34 @@ export class HtmlUiHost {
         if (!p) return;
         p.caret = m.caret ?? null;
         if (m.gpu === true) {
-          // GPU-direct: the worker already wrote the dirty rect into a
-          // texture — nothing to upload when it's the displayed one. A
-          // mismatched texPtr means the worker is writing a stale target
-          // (a bind it ignored, or a texture retired underneath it): fall
-          // back to SAB and repost the live texture's bind to reconverge.
+          // GPU-direct: the worker already wrote the dirty rect into the
+          // aliased panel texture — nothing to upload when it's the live
+          // binding. A mismatched texPtr is usually just the old alias during
+          // a bind transition; don't clone-and-post again while the current
+          // source already has a bind in flight. If the worker rejects that
+          // bind its texAck clears the suppression and a later mismatch does
+          // repost, so the protocol still reconverges.
           this.markDirty();
-          const cur = p.texture ? BigInt((p.texture as unknown as { ptr: number | bigint }).ptr) : null;
+          const cur = p.postedBindPtr;
+          const hostTex = p.texture ? BigInt((p.texture as unknown as { ptr: number | bigint }).ptr) : null;
+          const inFlight = cur !== null && hostTex !== null && p.postedBindSrcPtr === hostTex;
           const fp = m.texPtr !== undefined ? BigInt(m.texPtr) : null;
-          if (fp === null || fp !== cur) {
-            if (p.gpuBound) { p.gpuBound = false; p.boundPtr = null; }
-            // postedBindPtr only proves a bind was POSTED — the worker can
-            // silently drop it (no SAB scratch yet, gpu attach still in
-            // flight), and then the suppression here meant the bind was
-            // never reposted: permanent divergence, writes landing in a
-            // retired texture, black panels forever. Force the repost —
-            // FIFO delivery means the worker always ends on the newest
-            // bind, so this converges.
-            if (cur !== null) { p.postedBindPtr = null; this.bindPanelTex(p); }
+          const liveFrame = fp !== null && fp === cur && m.bind === p.postedBindSerial;
+          if (!liveFrame) {
+            if (p.gpuBound) { p.gpuBound = false; p.boundPtr = null; p.boundBindSerial = null; }
+            if (!inFlight) {
+              p.postedBindPtr = null;
+              p.postedBindSerial = null;
+              p.postedBindSrcPtr = null;
+              this.bindPanelTex(p);
+            }
             break;
           }
           // Confirmed: the worker uploads the displayed texture itself —
           // host-side SAB uploads stay skipped until the next fallback.
           p.gpuBound = true;
           p.boundPtr = fp;
+          p.boundBindSerial = p.postedBindSerial;
           if (p.texW !== m.pw || p.texH !== m.ph) this.bindPanelTex(p);
           break;
         }
@@ -1441,36 +1456,37 @@ export class HtmlUiHost {
     const ph = Math.max(1, Math.round((p.docH !== null ? p.docH * this.effZoom(p) : p.rect.h) * p.scale));
     this.ensureTexture(p, pw, ph);
     if (!p.texture) return;
-    const ptr = BigInt((p.texture as unknown as { ptr: number | bigint }).ptr);
-    if (p.postedBindPtr === ptr || (p.gpuBound && p.boundPtr === ptr)) return;
-    this.send({ type: "texBind", id: p.id, texPtr: ptr, w: pw, h: ph, format: "rgba8unorm" });
-    p.postedBindPtr = ptr;
+    const srcPtr = BigInt((p.texture as unknown as { ptr: number | bigint }).ptr);
+    if (p.postedBindPtr !== null && p.postedBindSrcPtr === srcPtr) return;
+    const share = getNativeHost()?.gpuShare;
+    const alias = share?.cloneTextureForWorker?.(p.texture);
+    if (!alias) {
+      // cloneTextureForWorker was present at attach time but the native call
+      // failed — stay on the SAB upload path instead of borrowing unsafely.
+      this.gpuReady = false;
+      log.warn("html-ui", "GPU-direct disabled: platform library cannot clone texture handles");
+      return;
+    }
+    const bind = this.nextBindSerial++;
+    if (!this.send({ type: "texBind", id: p.id, texPtr: alias.ptr, bind, w: pw, h: ph, format: "rgba8unorm" })) {
+      alias.destroy();
+      return;
+    }
+    alias.transfer();
+    p.postedBindPtr = BigInt(alias.ptr);
+    p.postedBindSerial = bind;
+    p.postedBindSrcPtr = srcPtr;
   }
 
   /**
-   * Release a panel's texture — deferred when the worker may still be
-   * writing through it. A bound texture's ptr could be mid-writeTexture on
-   * the worker right now; destroying the handle while an FFI call derefs it
-   * is a use-after-free inside the shim. Bound textures go to retiredTex
-   * and die on texAck (worker swapped) or a 1s fallback timer (worker gone).
+   * Release a panel texture. Workers never borrow this host handle — their
+   * write target is an independently owned alias cloned while the texture
+   * was live — so replacement cannot leave a worker dereferencing the box.
    */
   private retireTexture(p: Panel): void {
     const t = p.texture;
     p.texture = null;
-    if (!t) return;
-    const ptr = (t as unknown as { ptr?: number | bigint }).ptr;
-    const borrowed = ptr !== undefined
-      && ((p.boundPtr !== null && BigInt(ptr) === p.boundPtr)
-        || (p.postedBindPtr !== null && BigInt(ptr) === p.postedBindPtr));
-    if (borrowed) {
-      const key = BigInt(ptr);
-      const timer = untrackedTimeout(() => {
-        if (this.retiredTex.delete(key)) t.destroy();
-      }, 1000);
-      this.retiredTex.set(key, { tex: t, timer });
-      return;
-    }
-    t.destroy();
+    t?.destroy();
   }
 
   private ensureTexture(p: Panel, w: number, h: number): void {
@@ -1505,11 +1521,13 @@ export class HtmlUiHost {
     p.bindGroup = this.blit.createBindGroup(p.texture, p.ubo, "rgba8unorm");
   }
 
-  private send(msg: Parameters<DocBackend["post"]>[0], transfer?: Transferable[]): void {
+  private send(msg: Parameters<DocBackend["post"]>[0], transfer?: Transferable[]): boolean {
     try {
       this.backend.post(msg, transfer);
+      return true;
     } catch (err) {
       log.error("html-ui", `backend.post threw for ${msg.type}: ${err}`);
+      return false;
     }
   }
 }
