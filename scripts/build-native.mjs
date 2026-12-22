@@ -112,11 +112,15 @@ function androidEnv(target) {
   const envKey = target.replaceAll("-", "_").toUpperCase();
   const cc = `${bin}/${abiPrefix}${androidApi}-clang`;
   const cxx = `${cc}++`;
+  const ar = `${bin}/llvm-ar`;
+  const ranlib = `${bin}/llvm-ranlib`;
   return {
     ...process.env,
     [`CARGO_TARGET_${envKey}_LINKER`]: cc,
     [`CC_${envKey.toLowerCase()}`]: cc,
     [`CXX_${envKey.toLowerCase()}`]: cxx,
+    [`AR_${envKey.toLowerCase()}`]: ar,
+    [`RANLIB_${envKey.toLowerCase()}`]: ranlib,
   };
 }
 
