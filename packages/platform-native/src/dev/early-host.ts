@@ -56,13 +56,16 @@ export interface EarlyHostParts {
 export async function bootEarlyHost(cfg: {
   window: EarlyHostWindowConfig;
   appId?: string;
+  /** Linux desktop-entry identity (Wayland app_id / X11 WM_CLASS). Defaults
+   *  to appId; unlike appId it does not scope storage or instance locking. */
+  desktopAppId?: string;
   splash?: boolean;
   singleInstance?: boolean;
 }): Promise<EarlyHostParts | null> {
   // Optional single-instance BEFORE the window: a refused second instance
   // must exit without ever mapping one. createNativeHost re-acquires — same
   // PID is a no-op reclaim. The lock is opt-in; appId alone only scopes
-  // storage and window identity.
+  // storage and instance identity.
   const deterministic = process.env.DOWNDRAFT_DETERMINISTIC === "1";
   if (cfg.appId && cfg.singleInstance === true && !deterministic && !(await acquireSingleInstanceLock(cfg.appId))) {
     return null;
@@ -75,10 +78,10 @@ export async function bootEarlyHost(cfg: {
       height: cfg.window.height ?? 720,
       focused: cfg.window.focused,
       hidden: isHeadlessWindowRequested(),
-      // Same appId that scopes userData — also the desktop identity baked
-      // into the winit attrs (Wayland app_id / X11 WM_CLASS) so dev-run
-      // apps don't all collapse into one taskbar group.
-      appId: cfg.appId,
+      // Desktop identity baked into the winit attrs (Wayland app_id /
+      // X11 WM_CLASS) so dev-run apps don't all collapse into one taskbar
+      // group. Storage/locking still use cfg.appId above.
+      appId: cfg.desktopAppId ?? cfg.appId,
     });
     const surface = window.getSurface();
     (globalThis as any).__nativeWindow = window;

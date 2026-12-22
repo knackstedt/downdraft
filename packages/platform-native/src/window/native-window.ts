@@ -107,7 +107,8 @@ export interface NativeWindowConfig {
    *  No-op on other platforms and on libs predating the symbol. */
   appId?: string;
   /** Path to an image decoded as the window icon (_NET_WM_ICON on X11,
-   *  taskbar icon on Windows; Wayland resolves icons via appId instead). */
+   *  taskbar icon on Windows, xdg-toplevel-icon-v1 on supporting Wayland
+   *  compositors; other Wayland compositors resolve icons via appId). */
   iconPath?: string;
   /** Secondary window (overlay/splitscreen) — created through
    *  dd_window_secondary_create against a live primary window instead of the
@@ -547,6 +548,14 @@ export class NativeWindow extends MiniEventTarget {
     if (this.windowHandle === 0) {
       try { win.dd_window_set_title(title); } catch { /* older lib */ }
     }
+  }
+
+  /** Decode + apply a window icon after creation. Primarily for adopted
+   *  early-boot windows whose real entry config arrives after the native
+   *  window already exists. Returns false when the lib/decode rejects it. */
+  setIcon(path: string): boolean {
+    try { return winExt.dd_window_set_icon_file?.(path) === 0; }
+    catch { return false; }
   }
 
   /** Arm the activation-retry loop as if config.focused had been passed —

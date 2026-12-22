@@ -57,6 +57,8 @@ pub mod android;
 pub(crate) mod events;
 mod hotkey;
 mod keys;
+#[cfg(target_os = "linux")]
+mod wayland_icon;
 
 use events::{take, Ev};
 use raw_window_handle::{HasDisplayHandle, RawDisplayHandle};
@@ -335,7 +337,35 @@ static SURFACE_REQ: Mutex<Option<SurfaceReq>> = Mutex::new(None);
 /// materializes env only for spawned children). The pump-side
 /// DD_APP_ID / DD_APP_ICON env reads remain for launcher-exported env.
 static PENDING_APP_NAME: Mutex<Option<(String, String)>> = Mutex::new(None);
-static PENDING_ICON: Mutex<Option<winit::window::Icon>> = Mutex::new(None);
+
+#[derive(Clone)]
+struct DecodedWindowIcon {
+    rgba: Arc<Vec<u8>>,
+    width: u32,
+    height: u32,
+}
+
+impl DecodedWindowIcon {
+    fn winit_icon(&self) -> Option<winit::window::Icon> {
+        winit::window::Icon::from_rgba(self.rgba.as_ref().clone(), self.width, self.height).ok()
+    }
+}
+
+fn decode_window_icon(path: &str) -> Option<DecodedWindowIcon> {
+    let bytes = std::fs::read(path).ok()?;
+    let image = image::load_from_memory(&bytes).ok()?;
+    let rgba = image.to_rgba8();
+    let (width, height) = rgba.dimensions();
+    let raw = rgba.into_raw();
+    winit::window::Icon::from_rgba(raw.clone(), width, height).ok()?;
+    Some(DecodedWindowIcon {
+        rgba: Arc::new(raw),
+        width,
+        height,
+    })
+}
+
+static PENDING_ICON: Mutex<Option<DecodedWindowIcon>> = Mutex::new(None);
 
 /// Pending create-time options for the PRIMARY window — set via
 /// dd_window_set_create_options (the same PENDING_* pattern as app_name).
@@ -463,7 +493,7 @@ fn pump_thread_main() {
     let el = match builder.build() {
         Ok(el) => el,
         Err(err) => {
-            eprintln!("[downdraft_platform] EventLoop::build failed: {err}");
+            downdraft_native_log::dd_log!(error, "window", "EventLoop::build failed: {err}");
             *lock.lock().unwrap() = PumpState::Dead;
             cond.notify_all();
             return;
@@ -477,7 +507,7 @@ fn pump_thread_main() {
     *lock.lock().unwrap() = PumpState::Ready;
     cond.notify_all();
     if let Err(err) = el.run_app(&mut Pump) {
-        eprintln!("[downdraft_platform] run_app exited: {err}");
+        downdraft_native_log::dd_log!(error, "window", "run_app exited: {err}");
         *lock.lock().unwrap() = PumpState::Dead;
         cond.notify_all();
     }
@@ -542,8 +572,9 @@ fn pump_create_window(el: &winit::event_loop::ActiveEventLoop) {
     // (e.g. "dev.cruiser.app") — it becomes the Wayland app_id and the X11
     // WM_CLASS general+instance so the WM can match the running window to
     // <app-id>.desktop and show its icon. DD_APP_ICON is a path to an image
-    // decoded for the window icon (_NET_WM_ICON on X11; Wayland ignores it —
-    // icon resolution there is app_id → desktop file only).
+    // decoded for the window icon (_NET_WM_ICON on X11, the native taskbar
+    // icon on Windows, and xdg-toplevel-icon-v1 on Wayland compositors that
+    // advertise it; otherwise Wayland falls back to app_id → desktop file).
     #[cfg(target_os = "linux")]
     if let Ok(id) = std::env::var("DD_APP_ID") {
         if !id.is_empty() {
@@ -553,17 +584,11 @@ fn pump_create_window(el: &winit::event_loop::ActiveEventLoop) {
             attrs = WindowAttributesExtWayland::with_name(attrs, id.clone(), id);
         }
     }
+    let mut create_icon = None;
     if let Ok(path) = std::env::var("DD_APP_ICON") {
-        let icon = std::fs::read(&path)
-            .ok()
-            .and_then(|b| image::load_from_memory(&b).ok())
-            .and_then(|i| {
-                let rgba = i.to_rgba8();
-                let (w, h) = rgba.dimensions();
-                winit::window::Icon::from_rgba(rgba.into_raw(), w, h).ok()
-            });
-        if let Some(icon) = icon {
-            attrs = attrs.with_window_icon(Some(icon));
+        if let Some(decoded) = decode_window_icon(&path) {
+            attrs = attrs.with_window_icon(decoded.winit_icon());
+            create_icon = Some(decoded);
         }
     }
     // Explicit FFI-set identity wins over env — the JS side can only reach
@@ -575,12 +600,28 @@ fn pump_create_window(el: &winit::event_loop::ActiveEventLoop) {
         attrs = WindowAttributesExtX11::with_name(attrs, g.clone(), i.clone());
         attrs = WindowAttributesExtWayland::with_name(attrs, g, i);
     }
-    if let Some(icon) = PENDING_ICON.lock().unwrap().clone() {
-        attrs = attrs.with_window_icon(Some(icon));
+    if let Some(decoded) = PENDING_ICON.lock().unwrap().clone() {
+        attrs = attrs.with_window_icon(decoded.winit_icon());
+        create_icon = Some(decoded);
     }
     match el.create_window(attrs) {
         Ok(w) => {
             let window = Arc::new(w);
+            #[cfg(target_os = "linux")]
+            if let Some(decoded) = create_icon.as_ref() {
+                if let Err(err) = wayland_icon::set_toplevel_icon(
+                    &window,
+                    decoded.rgba.as_slice(),
+                    decoded.width,
+                    decoded.height,
+                ) {
+                    downdraft_native_log::dd_log!(
+                        warn,
+                        "window",
+                        "wayland window icon failed: {err}"
+                    );
+                }
+            }
             // We center new windows (winit leaves placement to the WM otherwise).
             // Center on the primary monitor for parity.
             if let Some(monitor) = window
@@ -605,7 +646,7 @@ fn pump_create_window(el: &winit::event_loop::ActiveEventLoop) {
             ));
         }
         Err(err) => {
-            eprintln!("[downdraft_platform] create_window failed: {err}");
+            downdraft_native_log::dd_log!(error, "window", "create_window failed: {err}");
             reply(2);
         }
     }
@@ -660,7 +701,7 @@ fn pump_create_extra_window(el: &winit::event_loop::ActiveEventLoop) {
             }
         }
         Err(err) => {
-            eprintln!("[downdraft_platform] create extra window failed: {err}");
+            downdraft_native_log::dd_log!(error, "window", "create extra window failed: {err}");
             reply(-3);
         }
     }
@@ -905,19 +946,24 @@ pub extern "C" fn dd_window_set_icon_file(path: *const c_char) -> c_int {
     let p = unsafe { CStr::from_ptr(path) }
         .to_string_lossy()
         .into_owned();
-    let icon = std::fs::read(&p)
-        .ok()
-        .and_then(|b| image::load_from_memory(&b).ok())
-        .and_then(|i| {
-            let rgba = i.to_rgba8();
-            let (w, h) = rgba.dimensions();
-            winit::window::Icon::from_rgba(rgba.into_raw(), w, h).ok()
-        });
-    match icon {
-        Some(icon) => {
-            *PENDING_ICON.lock().unwrap() = Some(icon.clone());
+    match decode_window_icon(&p) {
+        Some(decoded) => {
+            *PENDING_ICON.lock().unwrap() = Some(decoded.clone());
             if let Some(w) = win() {
-                w.set_window_icon(Some(icon));
+                w.set_window_icon(decoded.winit_icon());
+                #[cfg(target_os = "linux")]
+                if let Err(err) = wayland_icon::set_toplevel_icon(
+                    &w,
+                    decoded.rgba.as_slice(),
+                    decoded.width,
+                    decoded.height,
+                ) {
+                    downdraft_native_log::dd_log!(
+                        warn,
+                        "window",
+                        "wayland window icon failed: {err}"
+                    );
+                }
             }
             0
         }
@@ -993,7 +1039,11 @@ pub extern "C" fn dd_window_create(title: *const c_char, width: c_int, height: c
                 match EventLoop::new() {
                     Ok(l) => *slot = Some(std::mem::ManuallyDrop::new(l)),
                     Err(err) => {
-                        eprintln!("[downdraft_platform] EventLoop::new failed: {err}");
+                        downdraft_native_log::dd_log!(
+                            error,
+                            "window",
+                            "EventLoop::new failed: {err}"
+                        );
                         return Err(1);
                     }
                 }
@@ -1015,7 +1065,7 @@ pub extern "C" fn dd_window_create(title: *const c_char, width: c_int, height: c
             match slot.as_ref().unwrap().create_window(attrs) {
                 Ok(w) => Ok(Arc::new(w)),
                 Err(err) => {
-                    eprintln!("[downdraft_platform] create_window failed: {err}");
+                    downdraft_native_log::dd_log!(error, "window", "create_window failed: {err}");
                     Err(2)
                 }
             }
@@ -1142,7 +1192,11 @@ pub extern "C" fn dd_window_secondary_create(
             match el.create_window(attrs) {
                 Ok(w) => Ok(Arc::new(w)),
                 Err(err) => {
-                    eprintln!("[downdraft_platform] create extra window failed: {err}");
+                    downdraft_native_log::dd_log!(
+                        error,
+                        "window",
+                        "create extra window failed: {err}"
+                    );
                     Err(-3)
                 }
             }
@@ -2057,7 +2111,7 @@ pub extern "C" fn dd_window_show_message_box(
         // rfd's MessageDialog is modal on all desktop targets; Android has no
         // rfd backend — the message reaches logcat via the shell's fd redirect.
         #[cfg(target_os = "android")]
-        eprintln!("[downdraft_platform] message box: {title}: {message}");
+        downdraft_native_log::dd_log!(error, "window", "message box: {title}: {message}");
         #[cfg(not(target_os = "android"))]
         let _ = rfd::MessageDialog::new()
             .set_level(rfd::MessageLevel::Error)

@@ -789,6 +789,7 @@ async function main() {
           focused: n.focused,
         },
         appId: n.appId,
+        desktopAppId: n.desktopAppId,
         splash: n.splash,
         singleInstance: n.singleInstance === true,
       })).catch((e) => {

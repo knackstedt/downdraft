@@ -60,6 +60,12 @@ export interface RunNativeAppModuleOptions {
   /** Per-app application identifier — REQUIRED: scopes the userData dir
    *  (saves, import cache, localStorage) and enables the bridge. */
   appId: string;
+  /** Desktop-entry identity applied to the window (Linux Wayland app_id and
+   *  X11 WM_CLASS). Defaults to `appId` for compatibility. Set this to the
+   *  packaged desktop-file id (e.g. `com.example.app`) when the storage id
+   *  intentionally differs — desktop ids and storage roots have different
+   *  naming/migration constraints. */
+  desktopAppId?: string;
   /** Window size (default 1280x720). */
   width?: number;
   height?: number;
@@ -93,7 +99,8 @@ export interface RunNativeAppModuleOptions {
   /** Engine/app version stamped into saves + the feature log. */
   engineVersion?: string;
   /** Path to an image decoded as the window icon (_NET_WM_ICON on X11,
-   *  taskbar icon on Windows; Wayland resolves icons via appId instead). */
+   *  taskbar icon on Windows, xdg-toplevel-icon-v1 on supporting Wayland
+   *  compositors; other Wayland compositors resolve icons via appId). */
   iconPath?: string;
   /** MCP server options, or `false` to disable (default: ephemeral port). */
   mcp?: boolean | NativeMcpOptions;
@@ -147,7 +154,7 @@ export async function runNativeAppModule<Sim extends SimWorker, R extends AppRen
         focused: opts.focused ?? isPackaged(),
         // Desktop identity — without it every dev-run window maps with no
         // app_id/WM_CLASS and the WM groups all apps under one taskbar entry.
-        appId: opts.appId,
+        appId: opts.desktopAppId ?? opts.appId,
         iconPath: opts.iconPath,
       },
       appId: opts.appId,

@@ -122,6 +122,7 @@ export interface NativeHostConfig {
  */
 function reconcileWindowConfig(win: NativeWindow, w: NativeHostConfig["window"], splash?: boolean): void {
   if (w.title) win.setTitle(w.title);
+  if (w.iconPath) win.setIcon(w.iconPath);
   const sz = win.getWindowSize();
   if (w.width && w.height && (sz.width !== w.width || sz.height !== w.height)) {
     win.setWindowSize(w.width, w.height);
