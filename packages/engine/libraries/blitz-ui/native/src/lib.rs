@@ -10,6 +10,7 @@
 //! (physical) pixels — the engine's InputManager already converts DOM
 //! client coords to canvas space.
 
+#![deny(clippy::print_stdout, clippy::print_stderr)]
 mod bridge;
 mod fonts;
 mod input;

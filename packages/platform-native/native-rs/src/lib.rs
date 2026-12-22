@@ -20,6 +20,7 @@
 //!   - a null handle parameter is a no-op returning the error/zero value, same
 //!     as the C shims.
 
+#![deny(clippy::print_stdout, clippy::print_stderr)]
 /// ABI version — bump whenever the exported symbol surface changes in a
 /// breaking way (symbol renames, signature changes, event wire-format
 /// changes) or the JS layer begins requiring a newly added export. The JS side asserts this at dlopen time
@@ -30,13 +31,17 @@
 /// instance and silently fails when lvp isn't enumerated there.
 /// v3: the required JS FFI surface gained clipboard-file/image, precise
 /// monitor, and vello-encoding exports; v2 artifacts may lack them.
-pub const DD_ABI_VERSION: u32 = 3;
+/// v4: the queued native-log drain export dd_native_log_next is required so
+/// Rust diagnostics cannot bypass the standard logger on stderr.
+pub const DD_ABI_VERSION: u32 = 4;
 
-/// ABI handshake export — the only symbol whose name must never change.
+/// ABI handshake export — this symbol's name must never change.
 #[no_mangle]
 pub extern "C" fn dd_abi_version() -> u32 {
     DD_ABI_VERSION
 }
+
+downdraft_native_log::dd_native_log_export!();
 
 #[macro_use]
 mod ffi;

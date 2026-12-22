@@ -58,7 +58,11 @@ pub unsafe extern "C" fn ft_shim_init(font_path: *const c_char) -> i64 {
         let data = match std::fs::read(path.as_ref()) {
             Ok(d) => d,
             Err(e) => {
-                eprintln!("[downdraft_platform] ft_shim_init: cannot read {path}: {e}");
+                downdraft_native_log::dd_log!(
+                    error,
+                    "text",
+                    "ft_shim_init: cannot read {path}: {e}"
+                );
                 return 0;
             }
         };
@@ -75,7 +79,7 @@ pub unsafe extern "C" fn ft_shim_init(font_path: *const c_char) -> i64 {
             .map(|(name, _)| name.clone())
             .unwrap_or_else(|| "sans-serif".to_string());
         if ids.is_empty() {
-            eprintln!("[downdraft_platform] ft_shim_init: no usable face in {path}");
+            downdraft_native_log::dd_log!(error, "text", "ft_shim_init: no usable face in {path}");
             return 0;
         }
         let locale = std::env::var("LANG")

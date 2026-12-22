@@ -1,3 +1,4 @@
+#![deny(clippy::print_stdout, clippy::print_stderr)]
 mod body;
 mod character;
 mod collider;
@@ -7,6 +8,8 @@ mod realm;
 mod step;
 mod vehicle;
 mod world;
+
+downdraft_native_log::dd_native_log_export!();
 
 use realm::RealmManager;
 use std::os::raw::{c_int, c_uint};
@@ -819,7 +822,6 @@ mod tests {
         unsafe {
             body::get_linvel(&w, 7, o);
             let v = std::slice::from_raw_parts(o, 3);
-            println!("linvel {:?}", v);
             assert!(v[1] < -0.3, "expected vy < -0.3, got {}", v[1]);
         }
     }
@@ -880,7 +882,6 @@ mod raw_tests {
             &(),
             &(),
         );
-        println!("linvel {:?}", bodies.get(h).unwrap().linvel());
         assert!(bodies.get(h).unwrap().linvel().y < -0.3);
     }
 }
@@ -1000,9 +1001,9 @@ pub unsafe extern "C" fn dd_vehicle_wheel_state(
 /// layout changes in a way the JS FFI layer cannot safely consume. The JS side
 /// binds `dd_abi_version` before the full spec so stale fetched/dev artifacts
 /// fail loudly instead of missing symbols or corrupting calls.
-pub const DD_PHYSICS_ABI_VERSION: u32 = 1;
+pub const DD_PHYSICS_ABI_VERSION: u32 = 2;
 
-/// ABI handshake export — the only symbol whose name must never change.
+/// ABI handshake export — this symbol's name must never change.
 #[no_mangle]
 pub extern "C" fn dd_abi_version() -> u32 {
     DD_PHYSICS_ABI_VERSION

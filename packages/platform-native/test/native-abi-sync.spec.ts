@@ -41,14 +41,17 @@ describe("companion native ABI handshakes", () => {
     it(`${file} exports dd_abi_version at the expected version`, () => {
       const src = readFileSync(join(repoRoot, file), "utf8");
       expect(src).toContain("fn dd_abi_version");
+      expect(src).toContain("dd_native_log_export!()");
       expect(rustVersion(file, rustName)).toBe(tsVersion(tsName));
     });
   });
 
-  it("android shell retains the statically linked platform ABI export", () => {
+  it("android shell retains the statically linked platform ABI exports", () => {
     const src = readFileSync(join(repoRoot, "packages/android-shell/src/lib.rs"), "utf8");
     expect(src).toContain("RETAIN_PLATFORM_ABI_EXPORT");
     expect(src).toContain("downdraft_platform::dd_abi_version");
+    expect(src).toContain("RETAIN_PLATFORM_LOG_EXPORT");
+    expect(src).toContain("downdraft_platform::dd_native_log_next");
   });
 
   it("formats missing-symbol dlopen failures as stale-artifact diagnostics", async () => {

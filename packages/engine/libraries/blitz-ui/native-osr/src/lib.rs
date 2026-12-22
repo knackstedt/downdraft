@@ -11,6 +11,9 @@
 //! buffer) or `dd_osr_frame_into` (copy into a host-bound SharedArrayBuffer —
 //! the zero-copy path used by the html-ui worker channel).
 
+#![deny(clippy::print_stdout, clippy::print_stderr)]
+downdraft_native_log::dd_native_log_export!();
+
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::os::raw::{c_int, c_void};
@@ -621,12 +624,6 @@ pub unsafe extern "C" fn dd_osr_init(
     html_len: usize,
 ) -> *mut OsrDoc {
     ffi(std::ptr::null_mut(), || {
-        static LOG_INIT: std::sync::Once = std::sync::Once::new();
-        LOG_INIT.call_once(|| {
-            let _ =
-                env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("off"))
-                    .try_init();
-        });
         let Some(html) = (unsafe { read_str(html_ptr, html_len) }) else {
             return std::ptr::null_mut();
         };
@@ -2477,10 +2474,6 @@ mod anim_tests {
             let t = i as f64 * 0.1;
             doc.inner_mut().resolve(t);
             let v = doc.inner().resolved_style_value(id, "padding-left");
-            eprintln!(
-                "t={t:.2} animating={} padding-left={v}",
-                doc.inner().is_animating()
-            );
             if t > 0.0 && t < 0.5 && v != "16px" {
                 saw_mid = true;
             }
@@ -2520,10 +2513,6 @@ mod anim_tests {
             let t = i as f64 * 0.1;
             doc.inner_mut().resolve(t);
             let v = doc.inner().resolved_style_value(before_id, "width");
-            eprintln!(
-                "t={t:.2} animating={} ::before width={v}",
-                doc.inner().is_animating()
-            );
             if t > 0.0 && t < 0.5 && v != "20px" {
                 saw_mid = true;
             }
@@ -2752,9 +2741,9 @@ mod region_tests {
 /// layout changes in a way the JS FFI layer cannot safely consume. The JS side
 /// binds `dd_abi_version` before the full spec so stale fetched/dev artifacts
 /// fail loudly instead of missing symbols or corrupting calls.
-pub const DD_OSR_ABI_VERSION: u32 = 1;
+pub const DD_OSR_ABI_VERSION: u32 = 2;
 
-/// ABI handshake export — the only symbol whose name must never change.
+/// ABI handshake export — this symbol's name must never change.
 #[no_mangle]
 pub extern "C" fn dd_abi_version() -> u32 {
     DD_OSR_ABI_VERSION

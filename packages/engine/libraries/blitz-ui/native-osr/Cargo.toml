@@ -11,6 +11,7 @@ name = "downdraft_blitz_osr"
 crate-type = ["cdylib"]
 
 [dependencies]
+downdraft-native-log = { path = "../../../../../native-shared/logging" }
 blitz-html = { git = "https://github.com/DioxusLabs/blitz", rev = "efef6519fe6520caf66dc82df557580eecbf652b" }
 blitz-dom = { git = "https://github.com/DioxusLabs/blitz", rev = "efef6519fe6520caf66dc82df557580eecbf652b", default-features = false, features = ["woff"] }
 blitz-traits = { git = "https://github.com/DioxusLabs/blitz", rev = "efef6519fe6520caf66dc82df557580eecbf652b" }
@@ -40,7 +41,6 @@ vello_encoding = "=0.11.0"
 atomic_refcell = "0.1"
 keyboard-types = "0.7"
 linebender_resource_handle = "0.1"
-env_logger = "0.11.11"
 # System clipboard for blitz text editing (Ctrl+C/X/V) — same crate the
 # platform shim uses; no Android backend (clipboard ops no-op there).
 [target.'cfg(not(target_os = "android"))'.dependencies]

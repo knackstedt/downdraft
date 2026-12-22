@@ -116,12 +116,20 @@ mod x11 {
                             match ck {
                                 Ok(c) => {
                                     if let Err(e) = c.check() {
-                                        eprintln!("[hotkey] grab kc={kc} mods={m:#x}: {e}");
+                                        downdraft_native_log::dd_log!(
+                                            warn,
+                                            "hotkey",
+                                            "grab kc={kc} mods={m:#x}: {e}"
+                                        );
                                         ok = false;
                                     }
                                 }
                                 Err(e) => {
-                                    eprintln!("[hotkey] grab kc={kc} mods={m:#x}: {e}");
+                                    downdraft_native_log::dd_log!(
+                                        warn,
+                                        "hotkey",
+                                        "grab kc={kc} mods={m:#x}: {e}"
+                                    );
                                     ok = false;
                                 }
                             }

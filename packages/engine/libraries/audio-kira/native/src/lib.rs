@@ -1,7 +1,10 @@
+#![deny(clippy::print_stdout, clippy::print_stderr)]
 mod direct_backend;
 mod engine;
 mod mixer;
 mod source;
+
+downdraft_native_log::dd_native_log_export!();
 
 use engine::AudioEngine;
 use std::os::raw::{c_double, c_float, c_int};
@@ -250,9 +253,9 @@ pub extern "C" fn dd_audio_is_playing(sound_id: c_int) -> c_int {
 /// layout changes in a way the JS FFI layer cannot safely consume. The JS side
 /// binds `dd_abi_version` before the full spec so stale fetched/dev artifacts
 /// fail loudly instead of missing symbols or corrupting calls.
-pub const DD_AUDIO_ABI_VERSION: u32 = 1;
+pub const DD_AUDIO_ABI_VERSION: u32 = 2;
 
-/// ABI handshake export — the only symbol whose name must never change.
+/// ABI handshake export — this symbol's name must never change.
 #[no_mangle]
 pub extern "C" fn dd_abi_version() -> u32 {
     DD_AUDIO_ABI_VERSION

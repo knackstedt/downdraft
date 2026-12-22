@@ -4,6 +4,7 @@
 //! the RSX component tree + the snapshot applier. Input, rasterization
 //! (vello_cpu), and the JS bridge live in the shell.
 
+#![deny(clippy::print_stdout, clippy::print_stderr)]
 use dioxus::prelude::*;
 use dioxus_core::ScopeId;
 use dioxus_signals::{GlobalSignal, Signal};

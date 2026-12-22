@@ -10,25 +10,28 @@
 // Every native cdylib exports dd_abi_version(). Loaders bind that symbol
 // alone before their full FFI spec and compare it with the expected ABI for
 // that library. Mismatch (or a lib old enough to lack the export) fails
-// immediately with an actionable message.
+// immediately with an actionable message. A current-version library must
+// also export dd_native_log_next so Rust diagnostics can be drained into the
+// standard logger instead of bypassing it on stderr.
 // ============================================================================
 
 import { dlopen } from "./ffi-adapter";
+import { installNativeLogBridge } from "./native-log";
 
 /** Must equal DD_ABI_VERSION in native-rs/src/lib.rs. Bump together. */
-export const EXPECTED_PLATFORM_ABI = 3;
+export const EXPECTED_PLATFORM_ABI = 4;
 
 /** Companion cdylib ABI versions. Each must equal the matching
  * DD_*_ABI_VERSION constant in its Rust crate. Bump together whenever that
  * library's exported symbol surface or wire layout changes. These libraries
  * ship in lockstep with the platform package, so the registry lives beside
  * the handshake rather than being duplicated by every consumer. */
-export const EXPECTED_CONTROLLER_ABI = 1;
-export const EXPECTED_SECRETS_ABI = 1;
-export const EXPECTED_PHYSICS_ABI = 1;
-export const EXPECTED_OSR_ABI = 1;
-export const EXPECTED_AUDIO_ABI = 1;
-export const EXPECTED_WEBUI_ABI = 1;
+export const EXPECTED_CONTROLLER_ABI = 2;
+export const EXPECTED_SECRETS_ABI = 2;
+export const EXPECTED_PHYSICS_ABI = 2;
+export const EXPECTED_OSR_ABI = 2;
+export const EXPECTED_AUDIO_ABI = 2;
+export const EXPECTED_WEBUI_ABI = 2;
 
 export const NATIVE_ABI_ERROR_CODE = "DOWNDRAFT_NATIVE_ABI";
 
@@ -105,7 +108,21 @@ const DEFAULT_RECOVERY =
  */
 export function assertNativeAbi(libPath: string, libName: string, expectedAbi: number, recovery = DEFAULT_RECOVERY): void {
   const probe = probeNativeAbi(libPath, expectedAbi);
-  if (probe.status === "current") return;
+  if (probe.status === "current") {
+    // The queued-log drain export is part of the ABI contract. Rejecting a
+    // numerically-current artifact that lacks it keeps a partial/stale native
+    // build from silently reintroducing stderr diagnostics.
+    if (!installNativeLogBridge(libPath)) {
+      throw new NativeAbiError(
+        `${libPath} has ${libName} ABI version ${expectedAbi} but does not export ` +
+          `dd_native_log_next. The artifact is incomplete or was built from a partial native revision. ${recovery}`,
+        "mismatch",
+        libPath,
+        libName,
+      );
+    }
+    return;
+  }
 
   let message: string;
   if (probe.status === "mismatch") {

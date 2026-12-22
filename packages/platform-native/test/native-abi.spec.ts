@@ -24,8 +24,8 @@ const FONT_PATH = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf";
 // eagerly — a missing export throws at open time, which is exactly the
 // contract we want to enforce.
 const GROUPS: Record<string, string[]> = {
-  // ABI handshake — the one symbol whose name must never change.
-  meta: ["dd_abi_version"],
+  // ABI handshake + the native-log drain whose name must never change.
+  meta: ["dd_abi_version", "dd_native_log_next"],
   image: [
     "image_shim_decode",
     "image_shim_decode_file",
