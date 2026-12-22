@@ -65,7 +65,6 @@ pub extern "C" fn dd_android_activity_window() -> *mut c_void {
     }
 }
 
-
 /// Invoke com.downdraft.shell.NativeShell's static IME helpers. The class
 /// lives in the APK's small dex payload and is loaded through the activity
 /// class loader (JNI FindClass from an attached native thread does not use
@@ -74,12 +73,7 @@ fn call_native_shell_ime(app: &AndroidApp, method: &'static str) -> bool {
     use jni::sys::{jmethodID, jobject, JNIEnv};
     use std::ffi::CString;
 
-    unsafe fn mid(
-        env: *mut JNIEnv,
-        obj: jobject,
-        name: &str,
-        sig: &str,
-    ) -> Option<jmethodID> {
+    unsafe fn mid(env: *mut JNIEnv, obj: jobject, name: &str, sig: &str) -> Option<jmethodID> {
         if obj.is_null() {
             return None;
         }
@@ -91,7 +85,11 @@ fn call_native_shell_ime(app: &AndroidApp, method: &'static str) -> bool {
         let s = CString::new(sig).ok()?;
         let id = unsafe { ((**env).v1_1.GetMethodID)(env, class, n.as_ptr(), s.as_ptr()) };
         unsafe { ((**env).v1_1.DeleteLocalRef)(env, class) };
-        if id.is_null() { None } else { Some(id) }
+        if id.is_null() {
+            None
+        } else {
+            Some(id)
+        }
     }
 
     let jvm = unsafe { jni::JavaVM::from_raw(app.vm_as_ptr().cast()) };
@@ -110,7 +108,8 @@ fn call_native_shell_ime(app: &AndroidApp, method: &'static str) -> bool {
                 "(Ljava/lang/String;)Ljava/lang/Class;",
             );
             let class = load_mid.map_or(std::ptr::null_mut(), |m| {
-                let name = ((**raw).v1_1.NewStringUTF)(raw, c"com.downdraft.shell.NativeShell".as_ptr());
+                let name =
+                    ((**raw).v1_1.NewStringUTF)(raw, c"com.downdraft.shell.NativeShell".as_ptr());
                 ((**raw).v1_1.CallObjectMethod)(raw, loader, m, name)
             });
             if class.is_null() {
@@ -119,8 +118,7 @@ fn call_native_shell_ime(app: &AndroidApp, method: &'static str) -> bool {
                 let name = CString::new(method).unwrap();
                 let sig = c"(Landroid/app/Activity;)Z";
                 let m = ((**raw).v1_1.GetStaticMethodID)(raw, class, name.as_ptr(), sig.as_ptr());
-                !m.is_null()
-                    && ((**raw).v1_1.CallStaticBooleanMethod)(raw, class, m, activity)
+                !m.is_null() && ((**raw).v1_1.CallStaticBooleanMethod)(raw, class, m, activity)
             }
         };
         if env.exception_check() {
@@ -238,7 +236,13 @@ impl AndroidPump {
                 };
                 install_window(Arc::new(win));
                 if width > 0 && height > 0 {
-                    events::push(0, Ev::Resize { w: width, h: height });
+                    events::push(
+                        0,
+                        Ev::Resize {
+                            w: width,
+                            h: height,
+                        },
+                    );
                 }
                 // RESUMED means "a live window exists" — JS may have been
                 // blocked on it since boot, or rebinds its surface here on
@@ -320,7 +324,6 @@ impl winit::application::ApplicationHandler for AndroidPump {
     }
 }
 
-
 /// Push committed IME text into the same event queue native key input uses.
 /// Called by the android-shell JNI bridge; not part of the JS ABI.
 pub fn inject_ime_text(text: String) {
@@ -379,14 +382,21 @@ pub fn inject_ime_key(android_keycode: i32, logical: i32, down: bool) {
         }
         _ => return,
     };
-    let logical = if logical > 0 { logical } else { default_logical };
-    events::push(0, Ev::Key {
-        down,
-        keycode,
-        logical,
-        mods: 0,
-        repeat: 0,
-    });
+    let logical = if logical > 0 {
+        logical
+    } else {
+        default_logical
+    };
+    events::push(
+        0,
+        Ev::Key {
+            down,
+            keycode,
+            logical,
+            mods: 0,
+            repeat: 0,
+        },
+    );
 }
 
 /// Record the JS window request and wake the app loop. The Window
