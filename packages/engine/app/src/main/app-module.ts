@@ -134,7 +134,7 @@ export interface SaveSource {
  * Declarative event handler map. Each key is a sim→renderer message `kind`;
  * each value is a handler that receives the message data and the app context.
  *
- * This replaces the manual `switch (msg.kind)` block in main.tsx. Unknown
+ * This replaces the manual `switch (msg.kind)` block apps used to write in their bootstrap. Unknown
  * message kinds are logged as warnings in dev mode.
  */
 export type SimEventMap<C extends AppContext = AppContext> = Record<string, (data: any, ctx: C) => void>;
@@ -327,7 +327,7 @@ export interface PluginRuntimeConfig {
  */
 export interface AppModule<Sim extends SimWorker = SimWorker, R extends AppRendererLike = AppRendererLike> {
   // ── Required: renderer ──
-  /** Factory that creates the renderer from a canvas. */
+  /** Factory that creates the renderer from the host RenderSurface. */
   renderer: RendererFactory<R>;
 
   // ── Optional: sim worker (omit for renderer-only apps) ──

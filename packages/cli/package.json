@@ -35,5 +35,5 @@
     "!**/*.spec.ts",
     "!**/*.test.ts"
   ],
-  "description": "The `draft` command-line tool — project scaffolding (draft new), dev server, builds, release packaging, mobile targets, and plugin/module scaffolding."
+  "description": "The `draft` command-line tool \u2014 project scaffolding (draft new), dev server, builds, release packaging, mobile targets, and plugin/module scaffolding."
 }
