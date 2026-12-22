@@ -26,7 +26,7 @@
 import { createLogger } from "@downdraft/engine";
 import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
-import { basename, resolve } from "node:path";
+import { basename, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs, print, renderHelp } from "./args";
 import { formatAppsList, listApps } from "./list-apps";
@@ -34,6 +34,11 @@ import { findAppDirUpward, findMonorepoRoot, readAppConfig, resolveAppDir } from
 import { getCommand } from "./usage";
 
 const log = createLogger();
+
+function packagingCwd(appDir: string): string {
+  const root = findMonorepoRoot(appDir);
+  return root && resolve(appDir).startsWith(resolve(root) + sep) ? root : appDir;
+}
 
 // ---------------------------------------------------------------------------
 // Types
@@ -232,7 +237,7 @@ function packageNative(
   const scriptDesktop = fileURLToPath(new URL("../scripts/package-desktop.mjs", import.meta.url));
   // cwd is the relativization root for staged assets — the monorepo root
   // when present (engine sources relativize cleanly), else the app dir.
-  const cwd = findMonorepoRoot(appDir) ?? appDir;
+  const cwd = packagingCwd(appDir);
 
   // Runtime matrix: --runtime flag → build.runtime in package.json →
   // downdraft.config.json "runtime" → bun.
@@ -346,7 +351,7 @@ function packageAndroid(
     return false;
   }
   const script = fileURLToPath(new URL("../scripts/package-mobile.mjs", import.meta.url));
-  const cwd = findMonorepoRoot(appDir) ?? appDir;
+  const cwd = packagingCwd(appDir);
   const outfile = resolve(opts.out, `${app}-android.apk`);
   const argv = [
     script,

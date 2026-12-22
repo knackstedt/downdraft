@@ -13,7 +13,7 @@
 //!     3. downdraft_platform_run_android_app(app) — winit loop, never returns
 
 #![cfg(target_os = "android")]
-
+#![deny(clippy::print_stdout, clippy::print_stderr)]
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::io::Write;
 use std::os::unix::ffi::OsStrExt;
@@ -22,10 +22,13 @@ use std::path::{Path, PathBuf};
 use android_activity::AndroidApp;
 use ndk::asset::AssetManager;
 
-// Force the statically linked platform object's dd_abi_version export into
-// this cdylib — JS dlopens libdowndraft_android.so as the platform library.
+// Force the statically linked platform object's ABI exports into this
+// cdylib — JS dlopens libdowndraft_android.so as the platform library.
 #[used]
 static RETAIN_PLATFORM_ABI_EXPORT: extern "C" fn() -> u32 = downdraft_platform::dd_abi_version;
+#[used]
+static RETAIN_PLATFORM_LOG_EXPORT: unsafe extern "C" fn(*mut u8, usize) -> usize =
+    downdraft_platform::dd_native_log_next;
 
 // node::Start is C++ ABI — resolved by its Itanium-mangled symbol.
 // Signature: int node::Start(int argc, char** argv).
@@ -137,9 +140,45 @@ fn write_line(line: &[u8]) {
     unsafe { __android_log_write(LOG_INFO, TAG.as_ptr(), text.as_ptr()) };
 }
 
+fn log_native_stack_probe(phase: &str) {
+    unsafe {
+        let local = 0u8;
+        let mut attr: libc::pthread_attr_t = std::mem::zeroed();
+        if libc::pthread_getattr_np(libc::pthread_self(), &mut attr) != 0 {
+            log(
+                LOG_ERROR,
+                &format!("stack probe {phase}: pthread_getattr_np failed"),
+            );
+            return;
+        }
+        let mut base: *mut c_void = std::ptr::null_mut();
+        let mut size = 0usize;
+        let mut guard = 0usize;
+        libc::pthread_attr_getstack(&mut attr, &mut base, &mut size);
+        libc::pthread_attr_getguardsize(&mut attr, &mut guard);
+        libc::pthread_attr_destroy(&mut attr);
+        log(
+            LOG_INFO,
+            &format!(
+                "stack probe {phase}: local={:p} base={base:p} size={size:#x} end={:#x} guard={guard:#x}",
+                &local,
+                base as usize + size,
+            ),
+        );
+    }
+}
+
 /// JS thread: extract the bundled engine+app assets, then hand control to
 /// libnode for the process lifetime.
 fn js_thread(app: AndroidApp) {
+    log_native_stack_probe("pre-attach");
+    let vm = unsafe { jni::JavaVM::from_raw(app.vm_as_ptr().cast()) };
+    match vm.attach_current_thread(|_env| -> jni::errors::Result<()> { Ok(()) }) {
+        Ok(_) => log(LOG_INFO, "jni attach node thread: ok"),
+        Err(e) => log(LOG_ERROR, &format!("jni attach node thread failed: {e:?}")),
+    }
+    log_native_stack_probe("post-attach");
+
     let root = match prepare_bundle(&app) {
         Ok(p) => p,
         Err(e) => {
@@ -160,6 +199,18 @@ fn js_thread(app: AndroidApp) {
     set_env(c"TMPDIR", &data.join("tmp"));
     set_env(c"DOWNDRAFT_DATA_DIR", &data);
     set_env(c"DOWNDRAFT_BUNDLE_DIR", &root);
+
+    // Full-flavor node-mobile builds are small-icu and intentionally exclude
+    // break-iterator resources. Without external ICU data, constructing or
+    // using Intl.Segmenter can dereference V8's null BreakIterator and kill
+    // the process. package-mobile stages the matching icudt*l.dat under
+    // bundle/icu/; point NODE_ICU_DATA at it before node::Start. This is only
+    // a default — dd-env.txt can still override it below.
+    let icu_dir = root.join("icu");
+    if std::env::var_os("NODE_ICU_DATA").is_none() && has_icu_data(&icu_dir) {
+        set_env(c"NODE_ICU_DATA", &icu_dir);
+        log(LOG_INFO, &format!("NODE_ICU_DATA → {}", icu_dir.display()));
+    }
 
     // Packager-injected env (dd-env.txt — "KEY=VALUE" lines, e.g. the
     // bench's DD_BENCH_TEST/DD_BENCH_SCREENSHOT probes). The external
@@ -285,6 +336,17 @@ fn set_env(key: &'static CStr, value: &Path) {
     unsafe { libc::setenv(key.as_ptr(), val.as_ptr(), 1) };
 }
 
+fn has_icu_data(dir: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        name.starts_with("icudt") && name.ends_with("l.dat")
+    })
+}
+
 /// Mirror assets/<BUNDLE_ASSET_DIR>/ into internalDataPath/<BUNDLE_ASSET_DIR>/.
 /// Always copies — bundles are small and this doubles as the
 /// "fresh install on every deploy" semantic APK updates need anyway.
@@ -341,4 +403,53 @@ fn read_asset(mgr: &AssetManager, rel: &str) -> std::io::Result<Vec<u8>> {
         .open(&c)
         .ok_or_else(|| std::io::Error::other(format!("asset {rel} missing")))?;
     Ok(asset.buffer()?.to_vec())
+}
+
+// ── NativeInputConnection JNI bridge ─────────────────────────────────────
+// These symbols are resolved by android.view.inputmethod through the class
+// loader that loaded libdowndraft_android.so. They live in the shell crate
+// (not merely in a dlopen'd dependency) precisely so Android's JNI native
+// method lookup can find them. Events are pushed into the platform queue and
+// therefore surface to JS exactly like hardware keyboard input.
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_com_downdraft_shell_NativeInputConnection_nativeCommitText(
+    env: *mut jni::sys::JNIEnv,
+    _obj: jni::sys::jobject,
+    text: jni::sys::jstring,
+) {
+    if env.is_null() || text.is_null() {
+        return;
+    }
+    unsafe {
+        let len = ((**env).v1_1.GetStringLength)(env, text);
+        let chars = ((**env).v1_1.GetStringChars)(env, text, std::ptr::null_mut());
+        if chars.is_null() || len <= 0 {
+            return;
+        }
+        let units = std::slice::from_raw_parts(chars as *const u16, len as usize);
+        let value = String::from_utf16_lossy(units);
+        ((**env).v1_1.ReleaseStringChars)(env, text, chars);
+        downdraft_platform::inject_ime_text(value);
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_com_downdraft_shell_NativeInputConnection_nativeKeyEvent(
+    _env: *mut jni::sys::JNIEnv,
+    _obj: jni::sys::jobject,
+    keycode: jni::sys::jint,
+    unicode: jni::sys::jint,
+    down: jni::sys::jboolean,
+) {
+    let is_down = down;
+    downdraft_platform::inject_ime_key(keycode, unicode, is_down);
+    // Hardware keyboards receive keydown + textinput as separate wire events.
+    // Mirror that shape for IME-injected printable key events; editor code
+    // treats keydown as command/navigation and textinput as insertion.
+    if is_down && unicode >= 32 && unicode != 127 {
+        if let Some(ch) = char::from_u32(unicode as u32) {
+            downdraft_platform::inject_ime_text(ch.to_string());
+        }
+    }
 }

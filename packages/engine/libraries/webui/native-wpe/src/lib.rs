@@ -22,6 +22,8 @@
 
 #![allow(non_snake_case)]
 #![allow(non_camel_case_types)]
+#![deny(clippy::print_stdout, clippy::print_stderr)]
+downdraft_native_log::dd_native_log_export!();
 
 use common::{ev_console, ev_eval, ev_message, Rect, Registry, ViewCore};
 use downdraft_webui_common as common;
@@ -574,28 +576,25 @@ mod wpe_thread {
                         .and_then(|v| usize::from_str_radix(v.trim_start_matches("0x"), 16).ok())
                     {
                         Some(vm_ptr) => {
-                            match unsafe { jni::JavaVM::from_raw(vm_ptr as *mut jni::sys::JavaVM) }
-                            {
-                                Ok(vm) => match vm.attach_current_thread() {
-                                    Ok(mut env) => {
-                                        match env.call_static_method(
-                                            "android/os/Looper",
-                                            "prepare",
-                                            "()V",
-                                            &[],
-                                        ) {
-                                            Ok(_) => crate::alog(c"wpe-dd: looper prepared"),
-                                            Err(e) => crate::alogf!(
-                                                "wpe-dd: Looper.prepare failed: {e:?}"
-                                            ),
-                                        }
-                                        // Stay attached — the worker IS this looper's
-                                        // thread for its whole lifetime.
-                                        std::mem::forget(env);
-                                    }
-                                    Err(e) => crate::alogf!("wpe-dd: attach failed: {e:?}"),
-                                },
-                                Err(e) => crate::alogf!("wpe-dd: JavaVM::from_raw failed: {e:?}"),
+                            let vm =
+                                unsafe { jni::JavaVM::from_raw(vm_ptr as *mut jni::sys::JavaVM) };
+                            // jni 0.22 scopes each Env to a callback. A permanent
+                            // attachment survives the callback even though the Env
+                            // itself does not; Looper.prepare is thread-local state,
+                            // so preparing inside the callback is enough.
+                            match vm.attach_current_thread(|env| -> jni::errors::Result<()> {
+                                env.call_static_method(
+                                    jni::jni_str!("android/os/Looper"),
+                                    jni::jni_str!("prepare"),
+                                    jni::jni_sig!("()V"),
+                                    &[],
+                                )?;
+                                Ok(())
+                            }) {
+                                Ok(_) => crate::alog(c"wpe-dd: looper prepared"),
+                                Err(e) => {
+                                    crate::alogf!("wpe-dd: attach/Looper.prepare failed: {e:?}")
+                                }
                             }
                         }
                         None => crate::alog(c"wpe-dd: DD_ANDROID_JVM_PTR unset"),
@@ -1178,40 +1177,48 @@ fn init_android_runtime() -> bool {
     let res = wpe_thread::call(
         move || -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             use jni::objects::{JClass, JObject, JValue};
-            let vm = unsafe { jni::JavaVM::from_raw(vm_addr as *mut jni::sys::JavaVM) }?;
-            let mut env = vm.attach_current_thread()?;
-            let ctx_obj = std::mem::ManuallyDrop::new(unsafe {
-                JObject::from_raw(ctx_addr as jni::sys::jobject)
-            });
-            // context.getClassLoader().loadClass("org.wpewebkit.wpe.WKRuntime")
-            let loader = env
-                .call_method(
-                    &*ctx_obj,
-                    "getClassLoader",
-                    "()Ljava/lang/ClassLoader;",
-                    &[],
-                )?
-                .l()?;
-            let name = env.new_string("org.wpewebkit.wpe.WKRuntime")?;
-            let cls: JClass = env
-                .call_method(
-                    loader,
-                    "loadClass",
-                    "(Ljava/lang/String;)Ljava/lang/Class;",
-                    &[JValue::Object(&name)],
-                )?
-                .l()?
-                .into();
-            let rt = env
-                .call_static_method(cls, "getInstance", "()Lorg/wpewebkit/wpe/WKRuntime;", &[])?
-                .l()?;
-            env.call_method(
-                rt,
-                "initialize",
-                "(Landroid/content/Context;)V",
-                &[JValue::Object(&*ctx_obj)],
-            )?;
-            Ok(())
+            let vm = unsafe { jni::JavaVM::from_raw(vm_addr as *mut jni::sys::JavaVM) };
+            vm.attach_current_thread(
+                |env| -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+                    let ctx_obj = std::mem::ManuallyDrop::new(unsafe {
+                        JObject::from_raw(env, ctx_addr as jni::sys::jobject)
+                    });
+                    // context.getClassLoader().loadClass("org.wpewebkit.wpe.WKRuntime")
+                    let loader = env
+                        .call_method(
+                            &*ctx_obj,
+                            jni::jni_str!("getClassLoader"),
+                            jni::jni_sig!("()Ljava/lang/ClassLoader;"),
+                            &[],
+                        )?
+                        .l()?;
+                    let name = env.new_string("org.wpewebkit.wpe.WKRuntime")?;
+                    let cls_obj = env
+                        .call_method(
+                            loader,
+                            jni::jni_str!("loadClass"),
+                            jni::jni_sig!("(Ljava/lang/String;)Ljava/lang/Class;"),
+                            &[JValue::Object(&name)],
+                        )?
+                        .l()?;
+                    let cls: JClass = env.cast_local::<JClass>(cls_obj)?;
+                    let rt = env
+                        .call_static_method(
+                            cls,
+                            jni::jni_str!("getInstance"),
+                            jni::jni_sig!("()Lorg/wpewebkit/wpe/WKRuntime;"),
+                            &[],
+                        )?
+                        .l()?;
+                    env.call_method(
+                        rt,
+                        jni::jni_str!("initialize"),
+                        jni::jni_sig!("(Landroid/content/Context;)V"),
+                        &[JValue::Object(&*ctx_obj)],
+                    )?;
+                    Ok(())
+                },
+            )
         },
     );
     res.map(|r| r.is_ok()).unwrap_or(false)
@@ -2780,9 +2787,9 @@ fn pump_ms_impl(_t_ms: u64) {
 /// layout changes in a way the JS FFI layer cannot safely consume. The JS side
 /// binds `dd_abi_version` before the full spec so stale fetched/dev artifacts
 /// fail loudly instead of missing symbols or corrupting calls.
-pub const DD_WEBUI_ABI_VERSION: u32 = 1;
+pub const DD_WEBUI_ABI_VERSION: u32 = 2;
 
-/// ABI handshake export — the only symbol whose name must never change.
+/// ABI handshake export — this symbol's name must never change.
 #[no_mangle]
 pub extern "C" fn dd_abi_version() -> u32 {
     DD_WEBUI_ABI_VERSION

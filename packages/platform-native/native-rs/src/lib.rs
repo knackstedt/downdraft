@@ -60,3 +60,5 @@ mod window;
 /// returns. See window/android.rs.
 #[cfg(target_os = "android")]
 pub use window::android::run_app as downdraft_platform_run_android_app;
+#[cfg(target_os = "android")]
+pub use window::android::{inject_ime_key, inject_ime_text};

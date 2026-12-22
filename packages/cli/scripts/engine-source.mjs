@@ -10,12 +10,9 @@
 // --engine-source / --engine-dist override.
 import { existsSync } from "node:fs";
 import { createRequire } from "node:module";
-import { dirname, join, resolve, sep } from "node:path";
-import { fileURLToPath } from "node:url";
+import { dirname, join, resolve } from "node:path";
 
 export const SOURCE_CONDITION = "downdraft-source";
-
-const monorepoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "../../..");
 
 function enginePkgRoot(fromFile) {
   try {
@@ -37,8 +34,16 @@ export function engineConditions(argv, fromFile) {
   if (argv.includes("--engine-source")) return [SOURCE_CONDITION];
   const pkg = enginePkgRoot(fromFile);
   // Workspace-linked engine → always source (a stale dist/ would silently
-  // package old code). Standalone consumer → dist when it exists.
-  if (!pkg || pkg.startsWith(monorepoRoot + sep) || !existsSync(join(pkg, "dist"))) {
+  // package old code). Detect the engine's own checkout rather than the
+  // CLI script's location: in a standalone app the CLI lives under
+  // node_modules while a bun-link'ed engine resolves to the real monorepo.
+  // npm-installed engine packages sit under node_modules too and never have
+  // the repo-level build script two directories up.
+  const engineRepoRoot = pkg ? resolve(pkg, "../..") : null;
+  const linkedMonorepo = !!(engineRepoRoot &&
+    existsSync(join(engineRepoRoot, "scripts/build-native.mjs")) &&
+    existsSync(join(engineRepoRoot, "packages/engine/package.json")));
+  if (!pkg || linkedMonorepo || !existsSync(join(pkg, "dist"))) {
     return [SOURCE_CONDITION];
   }
   return undefined;

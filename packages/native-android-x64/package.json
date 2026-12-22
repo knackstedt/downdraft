@@ -1,0 +1,23 @@
+{
+  "name": "@downdraft/native-android-x64",
+  "version": "0.15.3",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/knackstedt/downdraft.git",
+    "directory": "packages/native-android-x64"
+  },
+  "description": "Prebuilt Downdraft native binaries for Android x64 (NativeActivity shell + engine cdylibs)",
+  "license": "MIT",
+  "os": [
+    "android"
+  ],
+  "cpu": [
+    "x64"
+  ],
+  "files": [
+    "lib/"
+  ],
+  "publishConfig": {
+    "access": "public"
+  }
+}

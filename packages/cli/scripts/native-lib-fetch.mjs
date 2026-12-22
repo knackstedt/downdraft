@@ -15,23 +15,23 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 
 /**
- * Return a dir containing the target platform's cdylibs — the first existing
- * candidate, else the @downdraft/native-<platKey> npm tarball fetched into
- * the cache. Returns null when nothing is available.
+ * Return a lib/ dir from an npm binary artifact package — the first existing
+ * candidate, else the package tarball fetched into the cache. Returns null
+ * when nothing is available.
  *
- * @param {string} platKey e.g. "win32-x64", "darwin-arm64"
+ * @param {string} pkgName exact npm package name
+ * @param {string} cacheKey filesystem-safe cache key (usually the platform)
  * @param {string[]} candidates existing dirs to try before fetching
  * @param {string} cacheRoot parent dir for the fetch cache
- * @param {string|null} version preferred package version (platform-native's,
- *   lockstep) — falls back to the registry's latest tag
+ * @param {string|null} version preferred package version (lockstep) — falls
+ *   back to the registry's latest tag
  */
-export async function resolvePlatLibDir(platKey, candidates, cacheRoot, version) {
+export async function resolveNpmLibDir(pkgName, cacheKey, candidates, cacheRoot, version) {
   const hit = candidates.find((d) => d && existsSync(d));
   if (hit) return hit;
 
-  const pkgName = `@downdraft/native-${platKey}`;
-  const cacheDir = join(cacheRoot, "downdraft-native", platKey, "lib");
-  const marker = join(cacheRoot, "downdraft-native", platKey, ".version");
+  const cacheDir = join(cacheRoot, "downdraft-native", cacheKey, "lib");
+  const marker = join(cacheRoot, "downdraft-native", cacheKey, ".version");
   // Cache hit is only valid if it holds the lockstep version — a versionless
   // cache would silently ship stale cdylibs after an engine bump. No marker
   // (pre-versioning cache) → refetch.
@@ -68,4 +68,19 @@ export async function resolvePlatLibDir(platKey, candidates, cacheRoot, version)
     console.warn(`[package] ${pkgName} fetch failed: ${e?.message ?? e}`);
     return null;
   }
+}
+
+/**
+ * Return a dir containing the target platform's cdylibs — the first existing
+ * candidate, else the @downdraft/native-<platKey> npm tarball fetched into
+ * the cache. Returns null when nothing is available.
+ *
+ * @param {string} platKey e.g. "win32-x64", "darwin-arm64"
+ * @param {string[]} candidates existing dirs to try before fetching
+ * @param {string} cacheRoot parent dir for the fetch cache
+ * @param {string|null} version preferred package version (platform-native's,
+ *   lockstep) — falls back to the registry's latest tag
+ */
+export async function resolvePlatLibDir(platKey, candidates, cacheRoot, version) {
+  return resolveNpmLibDir(`@downdraft/native-${platKey}`, platKey, candidates, cacheRoot, version);
 }

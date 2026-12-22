@@ -21,6 +21,7 @@ android-activity = { version = "0.6", features = ["native-activity"] }
 ndk = "0.9"
 ndk-context = "0.1"
 libc = "0.2"
+jni = "0.22"
 
 [build-dependencies]
 # build.rs uses std::env only — no build deps.

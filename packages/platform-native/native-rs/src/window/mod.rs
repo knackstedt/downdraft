@@ -1777,7 +1777,12 @@ pub extern "C" fn dd_window_grab_input(grab: c_int) {
 pub extern "C" fn dd_window_start_text_input() {
     ffi!((), {
         if let Some(w) = win() {
+            #[cfg(target_os = "android")]
+            android::show_soft_input();
+            #[cfg(not(target_os = "android"))]
             w.set_ime_allowed(true);
+            #[cfg(target_os = "android")]
+            let _ = w;
             with_ctx(|ctx| {
                 if let Some(st) = primary_input(ctx) {
                     st.text_input = true;
@@ -1791,7 +1796,12 @@ pub extern "C" fn dd_window_start_text_input() {
 pub extern "C" fn dd_window_stop_text_input() {
     ffi!((), {
         if let Some(w) = win() {
+            #[cfg(target_os = "android")]
+            android::hide_soft_input();
+            #[cfg(not(target_os = "android"))]
             w.set_ime_allowed(false);
+            #[cfg(target_os = "android")]
+            let _ = w;
             with_ctx(|ctx| {
                 if let Some(st) = primary_input(ctx) {
                     st.text_input = false;

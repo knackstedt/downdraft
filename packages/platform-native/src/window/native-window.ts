@@ -223,7 +223,7 @@ export class NativeWindow extends MiniEventTarget {
   private idleLoopStreak = 0;
   // Pump-loop observability — always-on counters (a few int bumps per
   // iteration, noise next to the FFI call); the 5s stats line is gated on
-  // DOWNDRAFT_PUMP_STATS and lands on stdout (logcat on Android). The
+  // DOWNDRAFT_PUMP_STATS and is emitted through the standard logger. The
   // native side reports its own queue-residency counters via pumpStatsBuf.
   private pumpStats = { iters: 0, waits: 0, emptyWaits: 0, events: 0, dispatches: 0 };
   private pumpStatsBuf = new BigInt64Array(4);
@@ -338,6 +338,21 @@ export class NativeWindow extends MiniEventTarget {
   // pointer/mouse events (deltas feed pointer-locked camera look; absent
   // values are read as undefined → NaN by app handlers).
   private lastTouchPos = new Map<number, [number, number]>();
+  // Long-press context-click synthesis for the primary touch. Mobile UIs do
+  // not have a right button; without this translation NativeActivity apps can
+  // never reach either DOM contextmenu handlers or the right-button paths of
+  // custom GPU surfaces.
+  private touchLongPress: {
+    id: number;
+    x: number;
+    y: number;
+    fired: boolean;
+  } | null = null;
+  private touchLongPressTimer: ReturnType<typeof setTimeout> | null = null;
+  private static readonly TOUCH_LONG_PRESS_MS = 550;
+  // clientX/Y are buffer px here. 28px is ~14dp at density 2 — close to
+  // Android's long-press touch slop without canceling on ordinary finger noise.
+  private static readonly TOUCH_LONG_PRESS_SLOP_PX = 28;
   // Set on DD_EVENT_SUSPENDED, cleared on RESUMED — gates the resume path's
   // surface recreation.
   private surfaceSuspended = false;
@@ -635,6 +650,14 @@ export class NativeWindow extends MiniEventTarget {
   stopTextInput(): void {
     if (this.textInputArms === 0) return;
     if (--this.textInputArms === 0) win.dd_window_stop_text_input();
+  }
+
+  /** Re-request the soft keyboard without taking another refcounted arm.
+   *  Android lets the user dismiss the IME independently of the logical
+   *  text-input arm; editable surfaces call this on a repeat tap inside an
+   *  active edit session so the keyboard can be raised again. */
+  requestTextInput(): void {
+    win.dd_window_start_text_input();
   }
 
   /** Set the text input rect (for IME candidate window positioning). */
@@ -1098,6 +1121,67 @@ export class NativeWindow extends MiniEventTarget {
    * bus key/up handlers). MiniEventTarget has no real bubbling, so we
    * dispatch the same event object to both, target first.
    */
+  private cancelTouchLongPress(): void {
+    if (this.touchLongPressTimer !== null) {
+      clearTimeout(this.touchLongPressTimer);
+      this.touchLongPressTimer = null;
+    }
+    this.touchLongPress = null;
+  }
+
+  private armTouchLongPress(id: number, x: number, y: number): void {
+    this.cancelTouchLongPress();
+    this.touchLongPress = { id, x, y, fired: false };
+    this.touchLongPressTimer = setTimeout(() => {
+      const lp = this.touchLongPress;
+      if (!lp || lp.id !== id) return;
+      lp.fired = true;
+      this.touchLongPressTimer = null;
+      const common = {
+        clientX: lp.x,
+        clientY: lp.y,
+        movementX: 0,
+        movementY: 0,
+        ...this.modifiers(0),
+        preventDefault: () => {},
+        stopPropagation: () => {},
+        stopImmediatePropagation: () => {},
+      };
+      const pointer = {
+        ...common,
+        pointerId: TOUCH_POINTER_BASE + lp.id,
+        pointerType: "touch",
+        isPrimary: true,
+        width: 1,
+        height: 1,
+      };
+      // Custom GPU surfaces key context menus off the right-button pointer
+      // transition. DOM parity additionally wants the contextmenu event;
+      // dispatching both here keeps Blitz chrome and canvas-style surfaces on
+      // one mobile gesture without requiring every app to implement a timer.
+      this.dispatchInputEvent({
+        ...pointer,
+        type: "pointerdown",
+        button: 2,
+        buttons: 2,
+        pressure: 0.5,
+      });
+      this.dispatchInputEvent({
+        ...pointer,
+        type: "pointerup",
+        button: 2,
+        buttons: 0,
+        pressure: 0,
+      });
+      this.dispatchInputEvent({
+        ...common,
+        type: "contextmenu",
+        button: 2,
+        buttons: 2,
+      });
+    }, NativeWindow.TOUCH_LONG_PRESS_MS);
+  }
+
   private dispatchInputEvent(event: any): void {
     this.surface?.dispatchEvent(event);
     // MiniEventTarget sets __miniStop when a surface listener calls
@@ -1323,6 +1407,20 @@ export class NativeWindow extends MiniEventTarget {
           stopPropagation: () => {},
           stopImmediatePropagation: () => {},
         });
+        // Android IME key events arrive through NativeInputConnection's
+        // sendKeyEvent path with no winit WindowEvent::KeyboardInput.text
+        // companion. Emit the same keydown → textinput ordering real desktop
+        // input uses; IMEs that instead call commitText never emit this key
+        // event, so the paths do not double-insert.
+        if (IS_ANDROID) {
+          const logicalCp = eventView[3]!;
+          const chorded = (mod & KMOD_GUI) !== 0
+            || (mod & KMOD_CTRL) !== 0 && (mod & KMOD_ALT) === 0;
+          if (!chorded && logicalCp >= 0x20 && logicalCp <= 0x10ffff
+            && !(logicalCp >= 0xd800 && logicalCp <= 0xdfff) && logicalCp !== 0x7f) {
+            this.dispatchEvent({ type: "textinput", text: String.fromCodePoint(logicalCp) });
+          }
+        }
         break;
       }
 
@@ -1544,10 +1642,21 @@ export class NativeWindow extends MiniEventTarget {
         const movementY = lastTouch ? rawY - lastTouch[1] : 0;
         if (phase === 2 || phase === 3) this.lastTouchPos.delete(id);
         else this.lastTouchPos.set(id, [rawX, rawY]);
-        if (phase === 0 && this.primaryTouchId === null) this.primaryTouchId = id;
+        const hadPrimaryTouch = this.primaryTouchId !== null;
+        if (phase === 0 && !hadPrimaryTouch) this.primaryTouchId = id;
         // Touch contact is engagement too (see MOUSE_DOWN).
         if (phase === 0) { this.gestureSeen = true; this.applyPendingGrab(); }
         const isPrimary = this.primaryTouchId === id;
+        if (phase === 0 && isPrimary) this.armTouchLongPress(id, x, y);
+        // A second contact is a scroll/pinch gesture, not a long press.
+        if (phase === 0 && hadPrimaryTouch && !isPrimary) this.cancelTouchLongPress();
+        const activeLongPress = isPrimary && this.touchLongPress?.id === id ? this.touchLongPress : null;
+        if (phase === 1 && activeLongPress && !activeLongPress.fired) {
+          const dx = x - activeLongPress.x;
+          const dy = y - activeLongPress.y;
+          if (Math.hypot(dx, dy) > NativeWindow.TOUCH_LONG_PRESS_SLOP_PX) this.cancelTouchLongPress();
+        }
+        const longPressFired = phase === 2 && activeLongPress?.fired === true;
         const down = phase === 0 || phase === 1;
         const base = {
           clientX: x,
@@ -1579,11 +1688,16 @@ export class NativeWindow extends MiniEventTarget {
           this.dispatchInputEvent({ ...base, type: mouseType });
           if (phase === 0) this.lastMouseDown = { button: 0 };
           if (phase === 2 && this.lastMouseDown) {
-            this.dispatchInputEvent({ ...base, type: "click", detail: 1 });
+            // A completed long press is the context gesture; its trailing
+            // release must not also activate whatever sits under the finger.
+            if (!longPressFired) this.dispatchInputEvent({ ...base, type: "click", detail: 1 });
             this.lastMouseDown = null;
           }
         }
-        if ((phase === 2 || phase === 3) && isPrimary) this.primaryTouchId = null;
+        if ((phase === 2 || phase === 3) && isPrimary) {
+          this.cancelTouchLongPress();
+          this.primaryTouchId = null;
+        }
         break;
       }
 

@@ -104,6 +104,23 @@ describe("input and clipboard automation tools", () => {
         expect(names.has("clipboard_write")).toBe(false);
     });
 
+    it("dispatches synthetic textinput with the native-window `text` alias", async () => {
+        const tools = createStandardAutomationTools({ surface: () => null });
+        const dispatched: Event[] = [];
+        const mockWindow = {
+            dispatchEvent(ev: Event) { dispatched.push(ev); return true; },
+        };
+        Object.defineProperty(globalThis, "window", { value: mockWindow, configurable: true, writable: true });
+        try {
+            await tools.find((t) => t.def.name === "dispatch_textinput")!.handler({ text: "hé" });
+        } finally {
+            delete (globalThis as { window?: unknown }).window;
+        }
+        expect(dispatched).toHaveLength(1);
+        expect((dispatched[0] as unknown as { text?: string }).text).toBe("hé");
+        expect((dispatched[0] as unknown as { data?: string }).data).toBe("hé");
+    });
+
     it("exposes modifier and click-count schema on dispatch_click", () => {
         const tools = createStandardAutomationTools({ surface: () => null });
         const click = tools.find((t) => t.def.name === "dispatch_click")!;

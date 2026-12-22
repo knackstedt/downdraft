@@ -13,7 +13,7 @@
 // headers in build/dist/android[-<flavor>]/include/node/.
 
 import { execFileSync, execSync } from "node:child_process";
-import { cpSync, existsSync, mkdirSync, readdirSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { buildDir, nodeVersion } from "./fetch.mjs";
 import { prepare } from "./prepare.mjs";
@@ -101,6 +101,26 @@ for (const arch of arches.values()) {
     "sysroot/usr/lib", NDK_TRIPLES[arch], "libc++_shared.so");
   if (existsSync(cxxShared)) cpSync(cxxShared, join(dest, "libc++_shared.so"));
   else console.warn(`[node-mobile] libc++_shared.so not found — expected at ${cxxShared}`);
+
+  // Full-flavor libnode is small-icu: collation/punctuation data is embedded,
+  // but icu_trim.json drops break-iterator resources, so V8's Intl.Segmenter
+  // dereferences a missing BreakIterator and crashes unless full ICU data is
+  // supplied at runtime (nodejs/node#51752). Ship the exact-version upstream
+  // data beside libnode; package-mobile stages it into the extracted bundle
+  // and the Android shell points NODE_ICU_DATA at it before node::Start.
+  if (flavor === "full") {
+    const icuInDir = join(treeDir, "deps/icu-small/source/data/in");
+    const icuName = existsSync(icuInDir)
+      ? readdirSync(icuInDir).find((f) => /^icudt\d+l\.dat\.bz2$/.test(f))
+      : undefined;
+    if (!icuName) {
+      console.warn(`[node-mobile] full-icu data archive not found in ${icuInDir} — Intl.Segmenter will be unsafe`);
+    } else {
+      const datName = icuName.replace(/\.bz2$/, "");
+      const data = execFileSync("bzip2", ["-dc", join(icuInDir, icuName)], { maxBuffer: 64 * 1024 * 1024 });
+      writeFileSync(join(dest, datName), data);
+    }
+  }
 
   console.log(`[node-mobile] ${abi} → ${join(distDir, abi, "libnode.so")}`);
 }

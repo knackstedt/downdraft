@@ -15,7 +15,7 @@
 //   createMcpHarness({
 //     serverName: "downdraft-myapp-automation",
 //     tools: createStandardAutomationTools({
-//       canvas: () => renderer.getCanvas(),
+//       surface: () => renderer.getSurface(),
 //       renderOnce: () => renderer.renderOnce(),
 //       input: () => renderer.getInputHandler(),   // { injectInput, clearInjectedInput }
 //       getPlayerState: (i) => readPlayer(i),
@@ -432,6 +432,10 @@ export function createStandardAutomationTools(ctx: StandardAutomationContext): M
           Object.defineProperty(ev, "data", { value: text });
           Object.defineProperty(ev, "inputType", { value: inputType });
         }
+        // Native-window textinput events carry `text` (native-window.ts);
+        // mirror that shape as well as the DOM InputEvent `data` spelling so
+        // synthetic input reaches native app surfaces on every runtime.
+        Object.defineProperty(ev, "text", { value: text });
         window.dispatchEvent(ev);
         return jsonResult({ dispatched: true, text, inputType });
       },
@@ -463,6 +467,7 @@ export function createStandardAutomationTools(ctx: StandardAutomationContext): M
           const ev = new Event("textinput", { bubbles: true, cancelable: true });
           Object.defineProperty(ev, "data", { value: key });
           Object.defineProperty(ev, "inputType", { value: "insertText" });
+          Object.defineProperty(ev, "text", { value: key });
           window.dispatchEvent(ev);
           const up = new KeyboardEvent("keyup", { key, code: key, bubbles: true, cancelable: true } as KeyboardEventInit);
           try { Object.defineProperty(up, "keyCode", { value: domKeyCodeFor(key) }); } catch { /* optional */ }
