@@ -7,6 +7,8 @@
 [workspace]
 resolver = "2"
 members = [
+    # Shared diagnostic queue statically linked into every runtime cdylib.
+    "native-shared/logging",
     # Unified platform library — windowing (winit), GPU (wgpu), image decode,
     # text rasterization, WGSL validation. Replaces native/*.c.
     "packages/platform-native/native-rs",
@@ -89,6 +91,14 @@ vello_cpu = { path = "vendor/vello_cpu" }
 # must be the bare repo URL. Only the crates we patch are vendored; every
 # other blitz-* package keeps resolving from upstream.
 [patch.'https://github.com/DioxusLabs/blitz']
+
+# Vendored blitz-dom 0.3.0-beta.2 — backports upstream blitz#943: measure
+# (ComputeSize) passes must not clobber the persistent Parley inline layout or
+# inline child geometry. Without this, flex/grid measurement can rebreak text
+# at a probe width and a later PerformLayout cache hit leaves paint using the
+# stale measure-time line layout (visible as centered button text rendering
+# left-aligned until a hover forces a restyle).
+blitz-dom = { path = "vendor/blitz-dom" }
 
 # Vendored blitz-paint 0.3.0-beta.2 — two related fixes in the svg paint path:
 # 1. draw_svg hardcodes ObjectFit::Contain with the clone_object_fit() read

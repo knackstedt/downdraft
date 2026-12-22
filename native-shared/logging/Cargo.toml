@@ -1,0 +1,12 @@
+[package]
+name = "downdraft-native-log"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "Process-local diagnostic queue shared by Downdraft native cdylibs — Rust code queues log entries and the JS runtime drains them through createLogger"
+
+[lib]
+crate-type = ["rlib"]
+
+[dependencies]

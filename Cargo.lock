@@ -673,7 +673,6 @@ dependencies = [
 [[package]]
 name = "blitz-dom"
 version = "0.3.0-beta.2"
-source = "git+https://github.com/DioxusLabs/blitz?rev=efef6519fe6520caf66dc82df557580eecbf652b#efef6519fe6520caf66dc82df557580eecbf652b"
 dependencies = [
  "accesskit",
  "anyrender",
@@ -1727,37 +1726,6 @@ version = "0.1.3"
 source = "git+https://github.com/DioxusLabs/blitz?rev=efef6519fe6520caf66dc82df557580eecbf652b#efef6519fe6520caf66dc82df557580eecbf652b"
 
 [[package]]
-name = "defmt"
-version = "1.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e2953bfe4f93bbd20cc71198842756f77d161884c99ebbabc41d80231ded88d1"
-dependencies = [
- "bitflags 1.3.2",
- "defmt-macros",
-]
-
-[[package]]
-name = "defmt-macros"
-version = "1.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bad9c72e7ca2137e0dc3813245a0d282fd6daad32fd800af018306a9169b5fe8"
-dependencies = [
- "defmt-parser",
- "proc-macro2",
- "quote",
- "syn 2.0.119",
-]
-
-[[package]]
-name = "defmt-parser"
-version = "1.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "10d60334b3b2e7c9d91ef8150abfb6fa4c1c39ebbcf4a81c2e346aad939fee3e"
-dependencies = [
- "thiserror 2.0.21",
-]
-
-[[package]]
 name = "deranged"
 version = "0.5.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2255,6 +2223,7 @@ version = "0.1.0"
 dependencies = [
  "android-activity",
  "downdraft-platform",
+ "jni 0.22.4",
  "libc",
  "ndk",
  "ndk-context",
@@ -2265,6 +2234,7 @@ name = "downdraft-audio"
 version = "0.1.0"
 dependencies = [
  "cpal",
+ "downdraft-native-log",
  "kira",
  "rtrb",
 ]
@@ -2281,7 +2251,7 @@ dependencies = [
  "blitz-html",
  "blitz-paint",
  "blitz-traits",
- "env_logger",
+ "downdraft-native-log",
  "glifo",
  "idna_adapter",
  "keyboard-types 0.7.0",
@@ -2323,13 +2293,19 @@ dependencies = [
 name = "downdraft-controller"
 version = "0.1.0"
 dependencies = [
+ "downdraft-native-log",
  "gilrs",
 ]
+
+[[package]]
+name = "downdraft-native-log"
+version = "0.1.0"
 
 [[package]]
 name = "downdraft-physics"
 version = "0.1.0"
 dependencies = [
+ "downdraft-native-log",
  "rapier3d",
 ]
 
@@ -2340,17 +2316,23 @@ dependencies = [
  "android-activity",
  "arboard",
  "cosmic-text",
+ "downdraft-native-log",
  "image",
+ "jni 0.22.4",
  "libc",
  "muda",
  "notify-rust",
  "portable-pty",
  "raw-window-handle",
  "rfd",
+ "rustix 0.38.44",
  "serde_json",
  "tray-icon",
  "vello",
  "vello_encoding",
+ "wayland-backend",
+ "wayland-client",
+ "wayland-protocols",
  "wgpu 30.0.1",
  "winit 0.30.13",
  "x11rb 0.14.0",
@@ -2360,6 +2342,7 @@ dependencies = [
 name = "downdraft-secrets"
 version = "0.1.0"
 dependencies = [
+ "downdraft-native-log",
  "keyring",
 ]
 
@@ -2368,8 +2351,10 @@ name = "downdraft-webui-cef"
 version = "0.1.0"
 dependencies = [
  "cef",
+ "downdraft-native-log",
  "downdraft-webui-common",
  "libc",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2380,6 +2365,7 @@ version = "0.1.0"
 name = "downdraft-webui-wpe"
 version = "0.1.0"
 dependencies = [
+ "downdraft-native-log",
  "downdraft-webui-common",
  "jni 0.22.4",
  "ndk-context",
@@ -2559,29 +2545,6 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.119",
-]
-
-[[package]]
-name = "env_filter"
-version = "2.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "900d271a03799a1ee8d1ca9b19893b48ca674a9284fefcfb85f05e74ed314217"
-dependencies = [
- "log",
- "regex",
-]
-
-[[package]]
-name = "env_logger"
-version = "0.11.11"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "de671bd27a75a797dc9ae289ba1e77276e75e2026408aab65185384e2d5cd3f6"
-dependencies = [
- "anstream",
- "anstyle",
- "env_filter",
- "jiff",
- "log",
 ]
 
 [[package]]
@@ -3919,43 +3882,6 @@ name = "itoa"
 version = "1.0.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8f42a60cbdf9a97f5d2305f08a87dc4e09308d1276d28c869c684d7777685682"
-
-[[package]]
-name = "jiff"
-version = "0.2.38"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b2b005715dcbeb0089a3c0dab99f2ff1cc3b2525323552703d648585d342a383"
-dependencies = [
- "defmt",
- "jiff-core",
- "jiff-static",
- "log",
- "portable-atomic",
- "portable-atomic-util",
- "serde_core",
-]
-
-[[package]]
-name = "jiff-core"
-version = "0.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5e52fe76043ccecc9005d2305ebaadf7d7fc0cc89ca6baa10a94d6bc68c7128c"
-dependencies = [
- "defmt",
- "log",
-]
-
-[[package]]
-name = "jiff-static"
-version = "0.2.38"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2cc9817253cf7c7ee4684451bd327e88d6f3658014e54a29198625590650695c"
-dependencies = [
- "jiff-core",
- "proc-macro2",
- "quote",
- "syn 2.0.119",
-]
 
 [[package]]
 name = "jni"
