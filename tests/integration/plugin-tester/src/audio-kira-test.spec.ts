@@ -30,26 +30,13 @@ function makeBufferDesc(format: AudioBufferDesc["format"] = "wav", numSamples: n
 
 /**
  * Load a buffer into the backend and return the stored descriptor.
- * The backend assigns its own internal ID (string, starting from "1"),
- * so we use getBuffer() to retrieve the stored descriptor after loading.
- * We find the highest-numbered ID (the most recently loaded buffer).
  */
 function loadTestBuffer(audio: KiraAudioBackend, format: AudioBufferDesc["format"] = "wav", numSamples: number = 100): AudioBufferDesc {
   const desc = makeBufferDesc(format, numSamples);
   audio.loadBuffer(desc);
-  // The backend uses its own internal ID (String(this.nextBufferId++)),
-  // not the desc.id we passed. Find the highest-numbered ID (most recent).
-  let lastStored: AudioBufferDesc | undefined;
-  for (let i = 1; i <= 100; i++) {
-    const stored = audio.getBuffer(String(i));
-    if (stored) {
-      lastStored = stored;
-    } else {
-      break; // IDs are sequential, stop at first gap
-    }
-  }
-  if (!lastStored) throw new Error("Buffer not found after loadBuffer");
-  return lastStored;
+  const stored = audio.getBuffer(desc.id);
+  if (!stored) throw new Error("Buffer not found after loadBuffer");
+  return stored;
 }
 
 function makeConfig(): AudioBackendConfig {

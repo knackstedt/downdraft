@@ -189,7 +189,6 @@ export class KiraAudioBackend implements AudioBackend {
     velocity: [0, 0, 0],
     gain: 1.0,
   };
-  private nextBufferId = 1;
   private nextSourceId = 1;
   private initialized = false;
   private destroyed = false;
@@ -214,7 +213,7 @@ export class KiraAudioBackend implements AudioBackend {
   }
 
   loadBuffer(desc: AudioBufferDesc): void {
-    const id = String(this.nextBufferId++);
+    const id = desc.id;
     const format = typeof desc.format === "string" ? desc.format : "wav";
     const samples = desc.samples;
 
