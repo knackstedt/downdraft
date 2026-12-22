@@ -82,7 +82,7 @@ function copyCratePayload(crate, nodePlat, destDir, includeRuntime) {
   // Optional runtime trees staged next to the cdylib (CEF resources,
   // libcef.so, WPE libexec, ...). Copy the staged dist output rather than the
   // vendor source so transformations such as stripping libcef.so survive.
-  const runtimeEntries = resolveRuntimeStageEntries(root, crate);
+  const runtimeEntries = resolveRuntimeStageEntries(root, crate, nodePlat);
   if (!runtimeEntries.length) {
     console.warn(`[bundle] no vendored runtime entries for ${crate.pkg} — run the backend fetch script first`);
     return false;

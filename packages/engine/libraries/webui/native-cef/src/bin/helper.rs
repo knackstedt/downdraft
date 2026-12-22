@@ -15,7 +15,7 @@
 //!   __ddSend(json)        → "dd:msg" [json] to the browser process.
 
 #![allow(non_snake_case)]
-
+#![deny(clippy::print_stdout, clippy::print_stderr)]
 #[path = "../bridge.rs"]
 mod bridge;
 
@@ -158,6 +158,19 @@ fn send_res(frame: &mut Frame, req: &str, ok: bool, payload: &str) {
     frame.send_process_message(ProcessId::BROWSER, Some(&mut msg));
 }
 
+fn send_log(frame: &mut Frame, level: &str, message: &str) {
+    let mut msg = match process_message_create(Some(&cef_str(bridge::MSG_LOG))) {
+        Some(m) => m,
+        None => return,
+    };
+    if let Some(args) = msg.argument_list() {
+        args.set_size(2);
+        args.set_string(0, Some(&cef_str(level)));
+        args.set_string(1, Some(&cef_str(message)));
+    }
+    frame.send_process_message(ProcessId::BROWSER, Some(&mut msg));
+}
+
 // ---------------------------------------------------------------------------
 // RenderProcessHandler — context setup + browser→render message dispatch
 // ---------------------------------------------------------------------------
@@ -170,7 +183,7 @@ wrap_render_process_handler! {
         fn on_context_created(
             &self,
             _browser: Option<&mut Browser>,
-            _frame: Option<&mut Frame>,
+            frame: Option<&mut Frame>,
             context: Option<&mut V8Context>,
         ) {
             let Some(ctx) = context else { return };
@@ -196,12 +209,12 @@ wrap_render_process_handler! {
                     Some(&mut exception),
                 );
                 if ok == 0 {
-                    eprintln!(
-                        "[dd-helper] shim eval failed: {}",
-                        exception
-                            .map(|e| uf(e.message()))
-                            .unwrap_or_else(|| "?".into())
-                    );
+                    let detail = exception
+                        .map(|e| uf(e.message()))
+                        .unwrap_or_else(|| "?".into());
+                    if let Some(frame) = frame {
+                        send_log(frame, "error", &format!("shim eval failed: {detail}"));
+                    }
                 }
             }
             ctx.exit();

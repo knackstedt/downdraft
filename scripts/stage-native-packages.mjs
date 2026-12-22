@@ -48,7 +48,7 @@ function specForPackageDir(dirName) {
 // fail here rather than silently ship a platform package with no lib/.
 // (native-mobile-android-* are populated by node-mobile bundles instead.)
 const specs = readdirSync(join(root, "packages"))
-  .filter((d) => /^native-/.test(d) && !/^native-mobile-/.test(d) && existsSync(join(root, "packages", d, "package.json")))
+  .filter((d) => d.startsWith("native-") && !d.startsWith("native-mobile-") && existsSync(join(root, "packages", d, "package.json")))
   .map(specForPackageDir);
 const missing = specs.filter((s) => !existsSync(join(srcDir, s.tarball)));
 if (missing.length) {
@@ -84,7 +84,17 @@ for (let _i = 0, _it = specs, _n = _it.length; _i < _n; _i++) {
   rmSync(extractDir, { recursive: true, force: true });
 
   if (spec.kind === "webui-cef") {
-    const required = ["libdowndraft_webui_cef.so", "downdraft_cef_helper", "libcef.so", "icudtl.dat", "resources.pak", "locales"];
+    const required = spec.plat.startsWith("win32")
+      ? [
+        "downdraft_webui_cef.dll", "downdraft_cef_helper.exe", "libcef.dll", "chrome_elf.dll",
+        "icudtl.dat", "resources.pak", "v8_context_snapshot.bin", "locales",
+        "vulkan-1.dll", "vk_swiftshader.dll", "vk_swiftshader_icd.json",
+      ]
+      : [
+        "libdowndraft_webui_cef.so", "downdraft_cef_helper", "libcef.so", "chrome-sandbox",
+        "icudtl.dat", "resources.pak", "v8_context_snapshot.bin", "locales",
+        "libvulkan.so.1", "libvk_swiftshader.so", "vk_swiftshader_icd.json",
+      ];
     const absent = required.filter((f) => !existsSync(join(libDir, f)));
     if (absent.length) {
       console.error(`[stage] ${spec.tarball} is missing CEF runtime payload: ${absent.join(", ")}`);

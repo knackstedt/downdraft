@@ -19,6 +19,7 @@ name = "downdraft_cef_helper"
 path = "src/bin/helper.rs"
 
 [dependencies]
+downdraft-native-log = { path = "../../../../../native-shared/logging" }
 downdraft-webui-common = { path = "../native-common" }
 
 # cef-rs (tauri-apps) — generated bindings over the CEF C API plus the
@@ -31,3 +32,6 @@ cef = { version = "154.5", default-features = false }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_LibraryLoader"] }

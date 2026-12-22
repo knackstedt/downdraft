@@ -210,7 +210,7 @@ for (let _i = 0, _it = targets, _n = _it.length; _i < _n; _i++) {
     // wildcard (`*` per segment); `exclude` drops build-only entries. Each
     // entry lands beside the lib — libcef.so resolves via $ORIGIN rpath.
     if (crate.runtimeStage && !isAndroid) {
-      const staged = resolveRuntimeStageEntries(root, crate);
+      const staged = resolveRuntimeStageEntries(root, crate, nodePlat);
       staged.forEach((entry) => {
         const dest = join(platDir, entry.name);
         rmSync(dest, { recursive: true, force: true });

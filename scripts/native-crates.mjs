@@ -66,12 +66,12 @@ export const CRATES = [
     dest: "packages/engine/libraries/webui/native-cef/dist",
     flatCopy: true,
     noAndroid: true,
-    // Only linux has a vendored CEF runtime and has been validated — the
-    // backend landed linux-first. darwin/win32 need a staged cef_<os>_<arch>
-    // tree (and a verified cef-dll-sys cmake wrapper build on the runner)
-    // before they can join this list; without the vendor dir the sys crate
-    // falls back to downloading + building CEF in CI, which fails.
-    targets: ["linux"],
+    // Linux and Windows have vendored CEF runtime layouts validated through
+    // the release pipeline. darwin still needs its framework/helper app
+    // bundle layout verified before it can join this list; without the
+    // vendor dir the sys crate falls back to downloading + building CEF in
+    // CI, which fails.
+    targets: ["linux", "win32"],
     bins: ["downdraft_cef_helper"],
     // Chromium is opt-in because of its size: assemble a separate
     // downdraft-webui-cef-<plat> artifact instead of putting the runtime in
@@ -88,7 +88,21 @@ export const CRATES = [
     // drops build-only entries (headers, cmake, wrapper sources).
     runtimeStage: {
       glob: "../vendor/cef/*/cef_*",
-      exclude: ["include", "cmake", "libcef_dll", "CMakeLists.txt", "CREDITS.html", "archive.json", "Debug", "obj"],
+      // fetch-cef.mjs can cache several platforms below the same versioned
+      // vendor root on a dev host. Pick the cef_<os>_<arch> tree matching
+      // the target instead of whichever readdir returns first.
+      platformDirs: {
+        "linux-x64": "cef_linux_x86_64",
+        "linux-arm64": "cef_linux_aarch64",
+        "win32-x64": "cef_windows_x86_64",
+        "win32-arm64": "cef_windows_aarch64",
+      },
+      exclude: [
+        "include", "cmake", "libcef_dll", "CMakeLists.txt", "CREDITS.html", "archive.json", "Debug", "obj",
+        // Windows build-time/sample payload — the runtime needs libcef.dll
+        // plus resources, not the import library or bootstrap executables.
+        "libcef.lib", "bootstrap.exe", "bootstrapc.exe",
+      ],
     },
     // CEF's minimal linux distribution ships libcef.so with a full debug
     // section (~1.4 GiB). Strip only the staged copy; the vendored tree stays
@@ -133,7 +147,7 @@ export const CRATES = [
  * dereference transformations are preserved. Mirrors build-native's
  * one-versioned-dir behavior.
  */
-export function resolveRuntimeStageEntries(root, crate) {
+export function resolveRuntimeStageEntries(root, crate, nodePlat) {
   if (!crate.runtimeStage) return [];
   const segs = crate.runtimeStage.glob.split("/");
   const excluded = new Set(crate.runtimeStage.exclude ?? []);
@@ -149,6 +163,8 @@ export function resolveRuntimeStageEntries(root, crate) {
       return existsSync(p) ? [p] : [];
     });
   });
+  const wantedDir = nodePlat ? crate.runtimeStage.platformDirs?.[nodePlat] : undefined;
+  if (wantedDir) dirs = dirs.filter((d) => d.endsWith(wantedDir));
   const runtimeDir = dirs[0];
   if (!runtimeDir) return [];
   return readdirSync(runtimeDir, { withFileTypes: true })

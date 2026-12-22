@@ -187,7 +187,7 @@ export function createNativeBridge(opts: NativeBridgeOptions): HostAPI & { dispo
   }
 
   // ── WebUI: heavyweight real-browser tier (CEF desktop / WPE android).
-  //  Backend resolves createWebUi opts > DD_WEBUI_BACKEND > config > CLI >
+  //  Backend resolves createWebUi opts > CLI-forwarded/env DD_WEBUI_BACKEND >
   //  platform default; "none" or a missing cdylib leaves webui undefined.
   //  The host is a lazy facade — the cdylib's ~200MB of libcef + helper
   //  processes only load when a view is actually created, so the tier is

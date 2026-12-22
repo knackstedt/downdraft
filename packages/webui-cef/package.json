@@ -20,7 +20,8 @@
   ],
   "optionalDependencies": {
     "@downdraft/native-webui-cef-linux-arm64": "^0.15.3",
-    "@downdraft/native-webui-cef-linux-x64": "^0.15.3"
+    "@downdraft/native-webui-cef-linux-x64": "^0.15.3",
+    "@downdraft/native-webui-cef-win32-x64": "^0.15.3"
   },
   "publishConfig": {
     "access": "public"
