@@ -11,7 +11,7 @@
 
 // Rebuild revision of the same upstream Node version. Bump when the patch
 // series or overlay changes without an upstream version bump.
-#define NODE_MOBILE_REVISION 0
+#define NODE_MOBILE_REVISION 1
 
 #define NODE_MOBILE_VERSION_IS_RELEASE NODE_VERSION_IS_RELEASE
 
