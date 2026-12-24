@@ -40,30 +40,61 @@ export async function resolveNpmLibDir(pkgName, cacheKey, candidates, cacheRoot,
     if (!version || cached === version) return cacheDir;
   }
 
+  const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
   try {
-    const meta = await (await fetch(
-      `https://registry.npmjs.org/${pkgName.replace("/", "%2F")}`)).json();
-    const ver = meta?.versions?.[version] ? version : meta?.["dist-tags"]?.latest;
-    const tarball = ver && meta.versions[ver]?.dist?.tarball;
-    if (!tarball) return null;
-
-    const tmp = mkdtempSync(join(tmpdir(), "dd-native-"));
-    try {
-      const tgz = join(tmp, "pkg.tgz");
-      writeFileSync(tgz, Buffer.from(await (await fetch(tarball)).arrayBuffer()));
-      execFileSync("tar", ["-xzf", tgz, "-C", tmp], { stdio: "pipe" });
-      const libDir = join(tmp, "package", "lib");
-      if (!existsSync(libDir) || readdirSync(libDir).length === 0) return null;
-      rmSync(dirname(cacheDir), { recursive: true, force: true });
-      mkdirSync(dirname(cacheDir), { recursive: true });
-      // cpSync not renameSync: TMPDIR may be a different filesystem.
-      cpSync(libDir, cacheDir, { recursive: true });
-      writeFileSync(marker, ver);
-      console.log(`[package] fetched ${pkgName}@${ver} from npm → ${cacheDir}`);
-      return cacheDir;
-    } finally {
-      rmSync(tmp, { recursive: true, force: true });
+    const metaUrl = `https://registry.npmjs.org/${pkgName.replace("/", "%2F")}`;
+    let meta = null;
+    let ver = null;
+    let tarball = null;
+    // npm's replica/metadata endpoints can briefly lag trusted publishing,
+    // especially for the multi-hundred-MB CEF artifact packages. Retry both
+    // the metadata lookup and the download/extract so one transient miss
+    // does not silently strip an optional runtime from a packaged app.
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const res = await fetch(metaUrl);
+      if (!res.ok) throw new Error(`metadata fetch failed (${res.status})`);
+      meta = await res.json();
+      ver = meta?.versions?.[version] ? version : meta?.["dist-tags"]?.latest;
+      tarball = ver && meta.versions[ver]?.dist?.tarball;
+      if (tarball) break;
+      if (attempt < 2) await delay(750 * (attempt + 1));
     }
+    if (!tarball) {
+      console.warn(`[package] ${pkgName} metadata exposed no downloadable tarball`);
+      return null;
+    }
+
+    let lastError = null;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const tmp = mkdtempSync(join(tmpdir(), "dd-native-"));
+      try {
+        const tgz = join(tmp, "pkg.tgz");
+        const res = await fetch(tarball);
+        if (!res.ok) throw new Error(`tarball fetch failed (${res.status})`);
+        writeFileSync(tgz, Buffer.from(await res.arrayBuffer()));
+        execFileSync("tar", ["-xzf", tgz, "-C", tmp], { stdio: "pipe" });
+        const libDir = join(tmp, "package", "lib");
+        if (!existsSync(libDir) || readdirSync(libDir).length === 0) {
+          throw new Error("tarball contains no populated package/lib directory");
+        }
+        rmSync(dirname(cacheDir), { recursive: true, force: true });
+        mkdirSync(dirname(cacheDir), { recursive: true });
+        // cpSync not renameSync: TMPDIR may be a different filesystem.
+        cpSync(libDir, cacheDir, { recursive: true });
+        writeFileSync(marker, ver);
+        console.log(`[package] fetched ${pkgName}@${ver} from npm → ${cacheDir}`);
+        return cacheDir;
+      } catch (e) {
+        lastError = e;
+        if (attempt < 2) {
+          console.warn(`[package] ${pkgName} download/extract failed, retrying: ${e?.message ?? e}`);
+          await delay(750 * (attempt + 1));
+        }
+      } finally {
+        rmSync(tmp, { recursive: true, force: true });
+      }
+    }
+    throw lastError;
   } catch (e) {
     console.warn(`[package] ${pkgName} fetch failed: ${e?.message ?? e}`);
     return null;
