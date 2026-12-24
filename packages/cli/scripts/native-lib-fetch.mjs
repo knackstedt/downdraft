@@ -46,21 +46,32 @@ export async function resolveNpmLibDir(pkgName, cacheKey, candidates, cacheRoot,
     let meta = null;
     let ver = null;
     let tarball = null;
-    // npm's replica/metadata endpoints can briefly lag trusted publishing,
-    // especially for the multi-hundred-MB CEF artifact packages. Retry both
-    // the metadata lookup and the download/extract so one transient miss
-    // does not silently strip an optional runtime from a packaged app.
-    for (let attempt = 0; attempt < 3; attempt++) {
-      const res = await fetch(metaUrl);
-      if (!res.ok) throw new Error(`metadata fetch failed (${res.status})`);
-      meta = await res.json();
-      ver = meta?.versions?.[version] ? version : meta?.["dist-tags"]?.latest;
-      tarball = ver && meta.versions[ver]?.dist?.tarball;
-      if (tarball) break;
-      if (attempt < 2) await delay(750 * (attempt + 1));
+    let tarballVisible = false;
+    // npm's replica/metadata endpoints can lag trusted publishing by several
+    // minutes, especially for the multi-hundred-MB CEF artifact packages: the
+    // packument often appears first while the exact /-/ tarball still 404s.
+    // Poll both endpoints long enough to cover that replication window; a
+    // premature miss otherwise strips an optional runtime from packaged apps.
+    for (let attempt = 0; attempt < 24 && !tarballVisible; attempt++) {
+      try {
+        const res = await fetch(metaUrl);
+        if (!res.ok) throw new Error(`metadata fetch failed (${res.status})`);
+        meta = await res.json();
+        ver = meta?.versions?.[version] ? version : meta?.["dist-tags"]?.latest;
+        tarball = ver && meta.versions[ver]?.dist?.tarball;
+        if (tarball) {
+          try { tarballVisible = (await fetch(tarball, { method: "HEAD" })).ok; }
+          catch { tarballVisible = false; }
+        }
+      } catch { /* retry through the full replication window below */ }
+      if (!tarballVisible && attempt < 23) await delay(Math.min(20_000, 1000 * (2 ** attempt)));
     }
     if (!tarball) {
       console.warn(`[package] ${pkgName} metadata exposed no downloadable tarball`);
+      return null;
+    }
+    if (!tarballVisible) {
+      console.warn(`[package] ${pkgName} tarball did not become visible during the npm replication window`);
       return null;
     }
 
