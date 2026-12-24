@@ -468,11 +468,30 @@ export async function createNativeHost(config: NativeHostConfig): Promise<Native
   partial.gpuShare = gpuShare;
   const passMailbox = new GpuPassMailbox();
 
+  // Windows + Vulkan software rasterization: the window surface created at
+  //  dd_window_create time can present only its initial blank frame even
+  //  though rendering and readback continue to work. Recreating the VkSurface
+  //  after the window has been pumping events produces a healthy swapchain.
+  //  Do it before the first configure so the bad surface is never presented.
+  //  (DX12 WARP does not need this; hardware Vulkan drivers are left on the
+  //  normal path.)
+  const adapterInfo = acquired.info ?? adapter.nativeInfo;
+  let windowsSurfaceRecreated = false;
+  if (process.platform === "win32" && adapterInfo?.backend === "vulkan" && adapterInfo.deviceType === "cpu") {
+    try {
+      window.recreateGpuSurface(activeGpu.getInstancePtr());
+      windowsSurfaceRecreated = true;
+      log.debug("platform-native", `recreated Windows Vulkan software surface before first configure (${adapterInfo.name})`);
+    } catch (e) {
+      log.warn("platform-native", `Windows Vulkan surface recreation failed: ${(e as Error).message ?? e}`);
+    }
+  }
+
   // 4. Configure the surface context — the early boot already configured
   //    it (splash presenting) when its parts were adopted.
   const ctx = surface.getContext("webgpu")!;
   const format = activeGpu.getPreferredCanvasFormat();
-  if (!(earlyDeviceOk && early?.surfaceConfigured)) {
+  if (!(earlyDeviceOk && early?.surfaceConfigured) || windowsSurfaceRecreated) {
     ctx.configure({ device: gpuDevice, format, usage: 0x0010 | 0x0002 | 0x0001 }); // RENDER_ATTACHMENT | COPY_DST | COPY_SRC
   }
   mark("surface-configure");

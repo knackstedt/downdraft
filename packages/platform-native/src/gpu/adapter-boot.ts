@@ -26,7 +26,7 @@ import type { ptr } from "../ffi/ffi-adapter";
 import { denyReasonForAdapter, planGpuBoot, recordHardwareAttempt, type GpuBootPlan, type GpuPolicyInput } from "./adapter-policy";
 import { computeDeviceDescriptor } from "./device-request";
 import { clearIcdAllowlist, icdFilterNarrowed } from "./icd-sticky";
-import { WgpuGPU, type NativeAdapterInfo, type WgpuAdapter, type WgpuDevice } from "./wgpu-device";
+import { bundledVulkanSwiftShaderManifest, WgpuGPU, type NativeAdapterInfo, type WgpuAdapter, type WgpuDevice } from "./wgpu-device";
 
 const log = createLogger("info");
 
@@ -93,6 +93,14 @@ export async function acquireAdapterAndDevice(
   // chose it deliberately).
   const mayGlFallback =
     policy.glFallback && policy.adapter === "auto" && policy.backend === "auto";
+
+  // Windows' GPU-less fallback is normally D3D12 WARP. It renders, but the
+  // warp.dll rasterizer has been observed segfaulting under sustained load in
+  // virtio VMs. When packaging staged the CEF runtime's SwiftShader Vulkan
+  // ICD, prefer that stable software adapter whenever the primary chain would
+  // otherwise accept a CPU adapter. A pinned backend remains authoritative.
+  const preferBundledSwiftShader = policy.backend === "auto" &&
+    !!bundledVulkanSwiftShaderManifest();
 
   // Crash-latched boot — the software adapter came from gpu-state.json,
   // not a user choice. Probe the environment before committing: a
@@ -166,6 +174,19 @@ export async function acquireAdapterAndDevice(
     }
   }
 
+  // A CPU adapter produced by the ordinary request is not hardware. On
+  // Windows this is typically D3D12 WARP; when SwiftShader is bundled, reject
+  // the CPU adapter here so the dedicated software tier below can retry it on
+  // Vulkan instead of taking the crash-prone WARP device.
+  if (adapter && preferBundledSwiftShader) {
+    const info = adapter.nativeInfo;
+    if (info?.deviceType === "cpu" && info.backend !== "vulkan") {
+      log.warn("gpu", `CPU adapter ${info.name ?? "?"} on ${info.backend ?? "?"} — preferring bundled SwiftShader Vulkan`);
+      adapter.release();
+      adapter = null;
+    }
+  }
+
   // Device request on the hardware adapter — a clean failure (returned
   // error, not a process abort) retries on the lower tiers.
   if (adapter && !adapter.__ddSoftwareAdapter) {
@@ -224,7 +245,7 @@ export async function acquireAdapterAndDevice(
     // one first: the primary instance intentionally filters llvmpipe out
     // when hardware exists, so that probe is almost always a noisy null
     // adapter request before the dedicated instance succeeds.
-    const swGpu = new WgpuGPU(undefined, { software: true });
+    const swGpu = new WgpuGPU(preferBundledSwiftShader ? "vulkan" : undefined, { software: true });
     adapter = await swGpu.requestAdapter({ powerPreference, forceFallbackAdapter: true });
     usedSoftware = !!adapter;
     if (adapter) adoptGpuInstance(swGpu, gpu, opts.window);

@@ -60,7 +60,7 @@ import { tmpdir } from "node:os";
 import { basename, dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { engineConditions } from "./engine-source.mjs";
-import { resolvePlatLibDir } from "./native-lib-fetch.mjs";
+import { resolveNpmLibDir, resolvePlatLibDir } from "./native-lib-fetch.mjs";
 
 // CRATES is shared with the repo's scripts/native-crates.mjs when this file
 // runs inside the monorepo. In a published @downdraft/cli install the repo
@@ -574,7 +574,16 @@ if (workerEntries.size) {
 
 const result = await Bun.build({
   entrypoints,
-  compile: { outfile: resolve(outfile), ...(target.bun ? { target: target.bun } : {}), ...(useAot ? { aot: true } : {}) },
+  compile: {
+    outfile: resolve(outfile),
+    ...(target.bun ? { target: target.bun } : {}),
+    ...(useAot ? { aot: true } : {}),
+    // Native apps own a real winit window; a console-subsystem executable
+    // would otherwise open a blank conhost window beside/above it when the
+    // user double-clicks the exe. hideConsole is the one Windows compile
+    // option Bun supports while cross-compiling.
+    ...(target.plat.startsWith("win32-") ? { windows: { hideConsole: true } } : {}),
+  },
   target: "bun",
   conditions: engineConds,
   plugins: [makePlugin(false)],
@@ -721,17 +730,30 @@ function pkgRoot(name) {
   catch { return null; }
 }
 
-function stageOptionalCefRuntime() {
+async function stageOptionalCefRuntime() {
   if (!platKey.startsWith("linux-") && !platKey.startsWith("win32-")) return false;
   const implName = `@downdraft/native-webui-cef-${platKey}`;
   const implRoot = pkgRoot(implName);
-  if (!implRoot) {
-    if (pkgRoot("@downdraft/webui-cef")) {
-      console.warn(`warning: @downdraft/webui-cef is installed but ${implName} did not resolve — packaged CEF webviews will be unavailable`);
-    }
+  const webuiRoot = pkgRoot("@downdraft/webui-cef");
+  if (!implRoot && !webuiRoot) return false;
+
+  // Foreign-platform optional deps aren't installed on this host — a Linux
+  // packaging machine has native-webui-cef-linux-x64 but not the win32 impl,
+  // for example. Fetch the target package tarball by lockstep version just
+  // like the core native cdylib bundle.
+  const webuiVersion = webuiRoot &&
+    JSON.parse(readFileSync(join(webuiRoot, "package.json"), "utf8")).version;
+  const runtimeDir = await resolveNpmLibDir(
+    implName,
+    `webui-cef-${platKey}`,
+    implRoot ? [join(implRoot, "lib")] : [],
+    join(appDir, "node_modules", ".cache"),
+    webuiVersion ?? platPkgVersion ?? null,
+  );
+  if (!runtimeDir) {
+    console.warn(`warning: @downdraft/webui-cef is installed but ${implName} did not resolve — packaged CEF webviews will be unavailable`);
     return false;
   }
-  const runtimeDir = join(implRoot, "lib");
   const cefLib = join(runtimeDir, libFileName("downdraft_webui_cef", platKey));
   const chromiumLib = join(runtimeDir, platKey.startsWith("win32-") ? "libcef.dll" : "libcef.so");
   const helper = join(runtimeDir, platKey.startsWith("win32-") ? "downdraft_cef_helper.exe" : "downdraft_cef_helper");
@@ -740,6 +762,13 @@ function stageOptionalCefRuntime() {
     return false;
   }
   cpSync(runtimeDir, nativeDir, { recursive: true });
+  // wgpu dynamically loads vulkan-1.dll by name. Put the loader beside the
+  // executable (the first Windows DLL search dir) so the bundled SwiftShader
+  // software-Vulkan path is available even on systems with no Vulkan driver.
+  if (platKey.startsWith("win32-")) {
+    const vulkanLoader = join(nativeDir, "vulkan-1.dll");
+    if (existsSync(vulkanLoader)) copyFileSync(vulkanLoader, join(outdir, "vulkan-1.dll"));
+  }
   console.log(`staged optional CEF runtime (${implName})`);
   return true;
 }
@@ -805,7 +834,7 @@ engineCrates.forEach((crate) => {
   }
 });
 
-stageOptionalCefRuntime();
+await stageOptionalCefRuntime();
 
 // App-native libs — convention: <app>/native/dist/<platform>-<arch>/ holds
 // artifacts the app built itself (cdylib .so/.dll/.dylib loaded via the FFI

@@ -196,7 +196,10 @@ export function installWindowStatePersistence(appId: string, window: NativeWindo
   if (saved) {
     // Stale local shim builds may predate dd_window_set_size.
     try {
-      window.setWindowSize(saved.width, saved.height);
+      const current = window.getWindowSize();
+      if (current.width !== saved.width || current.height !== saved.height) {
+        window.setWindowSize(saved.width, saved.height);
+      }
     } catch { /* best-effort */ }
 
     // Position restore must wait until the WM has framed the window: an
