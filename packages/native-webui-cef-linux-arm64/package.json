@@ -1,6 +1,6 @@
 {
   "name": "@downdraft/native-webui-cef-linux-arm64",
-  "version": "0.15.5",
+  "version": "0.15.6",
   "repository": {
     "type": "git",
     "url": "https://github.com/knackstedt/downdraft.git",
