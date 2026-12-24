@@ -345,6 +345,13 @@ export async function runNativeAppModule<Sim extends SimWorker, R extends AppRen
       for (let i = queue.length - 1; i >= 0; i--) {
         try { await queue[i](); } catch { /* best-effort */ }
       }
+      // Renderer modules own worker-backed resources (html-ui's GPU-direct
+      // worker is the important one). Destroying the renderer sends their
+      // graceful gpuDetach messages while retireAllSharedDevices above is
+      // still waiting; without this the worker stays attached, device
+      // teardown intentionally leaks handles, and the packaged process
+      // remains alive after its window closes.
+      try { (appCtx?.renderer as { destroy?: () => void } | undefined)?.destroy?.(); } catch { /* teardown is best-effort */ }
       // Outside the dev shell nothing stops the sim — an unstopped worker's
       // tick loop pins the runtime after the window closes and the process
       // never exits. No-op when the session teardown already stopped it.
