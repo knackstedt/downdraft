@@ -31,7 +31,9 @@
 //!   Mouse btn:  [0]=x, [1]=y, [2]=button(1=l,2=m,3=r), [3]=button mask, [4]=mod
 //!   Wheel:      f32[0]=dx, f32[1]=dy (line detents), [2]=mod, [3]=mx, [4]=my
 //!   Resize/Moved: [0],[1]
-//!   Text input / drop file: char buffer (31 / 255 bytes + NUL)
+//!   Text input: char buffer (31 bytes + NUL)
+//!   Drop file: slot14 payload id; bytes 0..55 legacy preview (full path via
+//!              dd_window_drop_path)
 //!
 //! Threading: on Android winit's event loop runs on the app thread (created
 //! by android_main); on Linux/Windows it runs on a dedicated pump thread

@@ -6,7 +6,7 @@
 
 use super::{window_by_id, Ctx, KMOD_ALT, KMOD_CTRL, KMOD_GUI, KMOD_SHIFT};
 use std::collections::VecDeque;
-use std::ffi::c_void;
+use std::ffi::{c_char, c_int, c_void};
 use std::ptr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex};
@@ -176,7 +176,10 @@ pub enum Ev {
     Vsync {
         nanos: i64,
     },
-    Drop(String),
+    /// One dropped file. Raw host path bytes (exact on Unix; UTF-8 elsewhere)
+    /// are parked in DROP_PAYLOADS and pulled by payload id (slot14) with
+    /// dd_window_drop_path; bytes 0..55 only carry a bounded lossy preview.
+    Drop(Vec<u8>),
     Text(String),
 }
 
@@ -192,6 +195,102 @@ fn queue_guard() -> std::sync::MutexGuard<'static, VecDeque<Queued>> {
     QUEUE.lock().unwrap_or_else(|e| e.into_inner())
 }
 static NOTIFY: Condvar = Condvar::new();
+
+/// Drop paths do not fit the fixed 64-byte event buffer. The event carries a
+/// small id in its integer slots; JS pulls the full raw path bytes out-of-band
+/// with dd_window_drop_path. Entries are consumed on pull and capped so an
+/// app that never handles a drop cannot grow the queue without bound.
+static DROP_PAYLOADS: Mutex<VecDeque<(u32, Vec<u8>)>> = Mutex::new(VecDeque::new());
+static NEXT_DROP_ID: AtomicU64 = AtomicU64::new(0);
+const DROP_PAYLOAD_CAP: usize = 128;
+/// Legacy inline preview budget. Slot 15 (bytes 60..64) is the window handle —
+/// keeping the preview under byte 56 preserves multi-window routing even for
+/// consumers that still read the old inline representation.
+const DROP_INLINE_MAX: usize = 55;
+
+fn drop_payload_insert(path: Vec<u8>) -> u32 {
+    let mut q = DROP_PAYLOADS.lock().unwrap_or_else(|e| e.into_inner());
+    // Keep ids in the positive i32 range: slot14 is a signed wire integer.
+    // The cap makes collision avoidance effectively constant-time even across
+    // counter wraparound.
+    let id = loop {
+        let raw = NEXT_DROP_ID.fetch_add(1, Ordering::Relaxed);
+        let id = (raw % 0x7fff_ffff) as u32 + 1;
+        if !q.iter().any(|(pid, _)| *pid == id) {
+            break id;
+        }
+    };
+    while q.len() >= DROP_PAYLOAD_CAP {
+        q.pop_front();
+    }
+    q.push_back((id, path));
+    id
+}
+
+fn drop_payload_len(id: u32) -> Option<usize> {
+    DROP_PAYLOADS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .find(|(pid, _)| *pid == id)
+        .map(|(_, path)| path.len())
+}
+
+fn drop_payload_take(id: u32) -> Option<Vec<u8>> {
+    let mut q = DROP_PAYLOADS.lock().unwrap_or_else(|e| e.into_inner());
+    let idx = q.iter().position(|(pid, _)| *pid == id)?;
+    q.remove(idx).map(|(_, path)| path)
+}
+
+fn drop_payloads_clear() {
+    DROP_PAYLOADS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+}
+
+/// Copy at most max_bytes of a UTF-8 string without splitting a codepoint.
+fn copy_utf8_prefix(out: *mut u8, s: &str, max_bytes: usize) {
+    let bytes = s.as_bytes();
+    let mut n = bytes.len().min(max_bytes);
+    while n > 0 && !s.is_char_boundary(n) {
+        n -= 1;
+    }
+    unsafe {
+        ptr::copy_nonoverlapping(bytes.as_ptr(), out, n);
+        *out.add(n) = 0;
+    }
+}
+
+/// Pull the full path for a DROP_FILE event. snprintf semantics: out=null or
+/// max_len=0 sizes without consuming; a copying pull consumes the payload so
+/// repeat pulls return 0. Returns the required byte count including the NUL.
+#[no_mangle]
+pub extern "C" fn dd_window_drop_path(id: c_int, out: *mut c_char, max_len: u32) -> c_int {
+    if id <= 0 {
+        if !out.is_null() && max_len > 0 {
+            unsafe { *out = 0 };
+        }
+        return 0;
+    }
+    let id = id as u32;
+    if out.is_null() || max_len == 0 {
+        return drop_payload_len(id).map(|n| n as c_int + 1).unwrap_or(0);
+    }
+    let Some(path) = drop_payload_take(id) else {
+        unsafe { *out = 0 };
+        return 0;
+    };
+    let bytes = &path[..];
+    let needed = bytes.len() + 1;
+    let cap = max_len as usize;
+    let n = bytes.len().min(cap.saturating_sub(1));
+    unsafe {
+        ptr::copy_nonoverlapping(bytes.as_ptr(), out as *mut u8, n);
+        *out.add(n) = 0;
+    }
+    needed as c_int
+}
 
 struct Queued {
     /// Window handle the event belongs to — 0 for the primary window, else
@@ -276,6 +375,7 @@ pub fn take_timeout(timeout: Duration) -> Option<(u32, Ev)> {
 
 pub fn clear() {
     queue_guard().clear();
+    drop_payloads_clear();
 }
 
 /// Write one queued event into the caller's out_data buffer. Returns the
@@ -430,7 +530,13 @@ pub fn write(wid: u32, ev: Ev, out_data: *mut c_void) -> i32 {
                 VSYNC
             }
             Ev::Drop(path) => {
-                write_cstr(out_data as *mut u8, &path, 255);
+                let id = drop_payload_insert(path.clone());
+                *iout.add(14) = id as i32;
+                // Legacy consumers read inline UTF-8 text. Lossy conversion is
+                // fine for this preview — current consumers pull the exact
+                // bytes through slot14 + dd_window_drop_path.
+                let preview = String::from_utf8_lossy(&path);
+                copy_utf8_prefix(out_data as *mut u8, &preview, DROP_INLINE_MAX);
                 DROP_FILE
             }
             Ev::Text(s) => {
@@ -709,7 +815,7 @@ pub fn translate_window_event(
         }
 
         WindowEvent::DroppedFile(path) => {
-            push(wid, Ev::Drop(path.to_string_lossy().into_owned()));
+            push(wid, Ev::Drop(os_path_wire_bytes(&path)));
         }
 
         // Primary input on Android; also reachable on desktop touchscreens.
@@ -734,6 +840,20 @@ pub fn translate_window_event(
 
         _ => {}
     }
+}
+
+/// Host path bytes for the drop side-channel. Unix filenames are arbitrary
+/// non-NUL bytes and must round-trip exactly; other platforms expose paths as
+/// Unicode, so UTF-8 is already the exact interchange representation there.
+#[cfg(unix)]
+fn os_path_wire_bytes(path: &std::path::Path) -> Vec<u8> {
+    use std::os::unix::ffi::OsStrExt;
+    path.as_os_str().as_bytes().to_vec()
+}
+
+#[cfg(not(unix))]
+fn os_path_wire_bytes(path: &std::path::Path) -> Vec<u8> {
+    path.to_string_lossy().into_owned().into_bytes()
 }
 
 /// Raw device motion — only surfaced while the cursor is grabbed, matching
@@ -775,5 +895,100 @@ fn wire_button(b: MouseButton) -> i32 {
         MouseButton::Back => 4,
         MouseButton::Forward => 5,
         MouseButton::Other(v) => 5 + v as i32 + 1, // keep distinct from 1..5
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    // The payload store is process-global; serialize these tests so one
+    // cannot consume another's fixture if the harness chooses threads.
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    fn write_drop(wid: u32, path: &str) -> (i32, [u8; 64]) {
+        let mut buf = [0xaa_u8; 64];
+        let ty = write(wid, Ev::Drop(path.as_bytes().to_vec()), buf.as_mut_ptr() as *mut c_void);
+        assert_eq!(ty, DROP_FILE);
+        (ty, buf)
+    }
+
+    fn slot(buf: &[u8; 64], idx: usize) -> i32 {
+        i32::from_ne_bytes(buf[idx * 4..idx * 4 + 4].try_into().unwrap())
+    }
+
+    #[test]
+    fn drop_write_preserves_window_slot_and_writes_bounded_preview() {
+        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        clear();
+        let long_ascii = format!("/tmp/{}", "a".repeat(240));
+        let (_ty, buf) = write_drop(7, &long_ascii);
+        assert_eq!(slot(&buf, 15), 7, "wid routing slot must survive long paths");
+        assert!(slot(&buf, 14) > 0, "slot14 carries the payload id");
+        assert_eq!(buf[55], 0, "legacy preview terminates before the wid bytes");
+    }
+
+    #[test]
+    fn drop_payload_pull_roundtrips_long_unicode_path_once() {
+        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        clear();
+        let path = format!("/tmp/{}/héllo--🙂.txt", "very-long-directory-".repeat(12));
+        let (_ty, buf) = write_drop(0, &path);
+        let id = slot(&buf, 14);
+
+        let needed = dd_window_drop_path(id, ptr::null_mut(), 0);
+        assert_eq!(needed as usize, path.len() + 1);
+
+        let mut out = vec![0xff_u8; needed as usize];
+        let copied = dd_window_drop_path(id, out.as_mut_ptr() as *mut c_char, out.len() as u32);
+        assert_eq!(copied, needed);
+        assert_eq!(&out[..path.len()], path.as_bytes());
+        assert_eq!(out[path.len()], 0);
+        assert_eq!(dd_window_drop_path(id, ptr::null_mut(), 0), 0, "copying pull consumes");
+    }
+
+    #[test]
+    fn legacy_preview_truncates_on_utf8_boundary() {
+        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        clear();
+        // Put a multi-byte codepoint across the 55-byte preview boundary.
+        let mut path = "a".repeat(54);
+        path.push('🙂'); // bytes 54..58 — must not be split at byte 55
+        path.push_str(&"tail".repeat(30));
+        let (_ty, buf) = write_drop(0, &path);
+        let end = buf.iter().position(|b| *b == 0).unwrap();
+        let preview = std::str::from_utf8(&buf[..end]).expect("preview remains valid utf8");
+        assert_eq!(preview, "a".repeat(54));
+        assert!(end <= DROP_INLINE_MAX);
+    }
+
+    #[test]
+    fn non_utf8_unix_path_bytes_roundtrip_exactly() {
+        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        clear();
+        let bytes = b"/tmp/\xff-report.bin".to_vec();
+        let mut buf = [0xaa_u8; 64];
+        assert_eq!(write(0, Ev::Drop(bytes.clone()), buf.as_mut_ptr() as *mut c_void), DROP_FILE);
+        let id = slot(&buf, 14);
+        let needed = dd_window_drop_path(id, ptr::null_mut(), 0);
+        assert_eq!(needed as usize, bytes.len() + 1);
+        let mut out = vec![0_u8; needed as usize];
+        dd_window_drop_path(id, out.as_mut_ptr() as *mut c_char, out.len() as u32);
+        assert_eq!(&out[..bytes.len()], &bytes[..]);
+    }
+
+    #[test]
+    fn small_copy_is_nul_terminated_and_reports_full_need() {
+        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        clear();
+        let path = "/tmp/abcdefghi";
+        let (_ty, buf) = write_drop(0, path);
+        let id = slot(&buf, 14);
+        let mut out = [0_u8; 4];
+        let needed = dd_window_drop_path(id, out.as_mut_ptr() as *mut c_char, out.len() as u32);
+        assert_eq!(needed as usize, path.len() + 1);
+        assert_eq!(&out, b"/tm\0");
+        assert_eq!(dd_window_drop_path(id, ptr::null_mut(), 0), 0);
     }
 }

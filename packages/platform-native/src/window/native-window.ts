@@ -14,6 +14,7 @@ import { MiniEventTarget } from "../dom/mini-event-target";
 import type { ptr } from "../ffi/ffi-adapter";
 import { wgpu } from "../gpu/wgpu-ffi";
 import { fireGlobalHotkey } from "./global-hotkeys";
+import { pullDropPayload, type DropPathPull } from "./drop-payload";
 import { NativeSurface } from "./native-surface";
 import {
     DD_EVENT_CLOSE_REQUEST,
@@ -59,6 +60,7 @@ import {
     winCursor,
     winClipboardExt,
     winDisplayExt,
+    winDrop,
     winExt,
     winMulti,
     wireButtonsToDom
@@ -169,8 +171,8 @@ const RAF_DISPATCH_EPSILON_MS = 0.5;
 // Window-event read buffer — shared across NativeWindow instances: events are
 // consumed synchronously on this thread, and an event popped by one
 // window's loop is forwarded to the owning window's handler with these
-// views still hot (a routed Drop/Text payload lives in the buffer, not in
-// the per-event int slots). i32 slot 15 carries the owning window handle.
+// views still hot (a routed Text payload lives in the buffer, not in the
+// per-event int slots). i32 slot 15 carries the owning window handle.
 const sharedEventData = new ArrayBuffer(64);
 const sharedEventView = new Int32Array(sharedEventData);
 const sharedEventFloatView = new Float32Array(sharedEventData);
@@ -1221,9 +1223,8 @@ export class NativeWindow extends MiniEventTarget {
 
   /** Route a popped event to its owning window by the handle in slot 15 —
    *  one shared queue feeds every window's loop, and whichever instance pops
-   *  an event forwards it. Handles are 0/1/2… so a garbage wid (Drop paths
-   *  ≥60 bytes overwrite slot 15) can never alias a live window — it falls
-   *  back to the primary, then to the popper. */
+   *  an event forwards it. Handles are 0/1/2…; an unknown wid falls back to
+   *  the primary, then to the popper. */
   private routeEvent(eventType: number): void {
     const wid = sharedEventView[15] ?? 0;
     const target = NativeWindow.byHandle.get(wid)
@@ -1378,8 +1379,17 @@ export class NativeWindow extends MiniEventTarget {
       }
 
       case DD_EVENT_DROP_FILE: {
-        const path = new TextDecoder().decode(new Uint8Array(sharedEventData)).replace(/\0.*$/, "");
-        if (path) this.dispatchEvent({ type: "dropfile", path });
+        // slot14 is the out-of-band payload id on current native libs; bytes
+        // 0..55 remain a legacy inline preview for older libs/consumers.
+        const bytes = new Uint8Array(eventView.buffer, eventView.byteOffset, eventView.byteLength);
+        const payload = pullDropPayload(eventView[14] ?? 0, bytes, winDrop.dd_window_drop_path as DropPathPull | undefined);
+        if (payload.path) this.dispatchEvent({
+          type: "dropfile",
+          path: payload.path,
+          paths: [payload.path],
+          pathBytes: payload.pathBytes,
+          pathsBytes: payload.pathBytes ? [payload.pathBytes] : undefined,
+        });
         break;
       }
 

@@ -119,6 +119,40 @@ export interface WindowClipboardExtSymbols {
   dd_window_set_clipboard_file: (path: string) => number;
 }
 
+// Drop-file payload pulls (0.15.8+): DD_EVENT_DROP_FILE carries a payload id
+// in slot 14; the full path is pulled out-of-band. Kept optional so a slightly
+// older lib still delivers the legacy short inline preview.
+const WINDOW_DROP_SPEC: Record<string, CFunction> = {
+  dd_window_drop_path: { args: ["i32", "ptr", "u32"], returns: "i32" },
+};
+
+let _dropExt: Partial<WindowDropSymbols> | null = null;
+
+function loadWindowDropExt(): Partial<WindowDropSymbols> {
+  if (_dropExt) return _dropExt;
+  try {
+    const libPath = windowLibPath();
+    const { symbols } = dlopen(libPath, WINDOW_DROP_SPEC);
+    _dropExt = symbols as unknown as Partial<WindowDropSymbols>;
+  } catch {
+    _dropExt = {};
+  }
+  return _dropExt;
+}
+
+/** Optional drop-payload symbols — absent on libs predating them. */
+export const winDrop: Partial<WindowDropSymbols> = new Proxy({} as Partial<WindowDropSymbols>, {
+  get(_target, prop: string) {
+    return (loadWindowDropExt() as any)[prop];
+  },
+});
+
+export interface WindowDropSymbols {
+  /** snprintf semantics — out=null/0 sizes without consuming; a copying pull
+   *  consumes the payload and returns the required byte count including NUL. */
+  dd_window_drop_path: (id: number, out: ptr, maxLen: number) => number;
+}
+
 // Precision display/monitor-introspection symbols. Kept as their own probe
 // group: missing monitor APIs must not disable clipboard or multi-window
 // support on older native libraries.
