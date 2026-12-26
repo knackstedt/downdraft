@@ -66,7 +66,7 @@ use events::{take, Ev};
 use raw_window_handle::{HasDisplayHandle, RawDisplayHandle};
 #[cfg(target_os = "macos")]
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::{c_char, c_int, c_void, CStr};
 use std::ptr;
 #[cfg(all(not(target_os = "android"), not(target_os = "macos")))]
@@ -77,20 +77,22 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 #[cfg(not(target_os = "android"))]
 use winit::application::ApplicationHandler;
+use winit::cursor::CursorIcon;
 #[cfg(not(target_os = "android"))]
 use winit::dpi::LogicalSize;
 use winit::dpi::{PhysicalPosition, PhysicalSize, Position, Size};
 #[cfg(not(target_os = "android"))]
 use winit::event::{DeviceEvent, WindowEvent};
+#[cfg(target_os = "macos")]
+use winit::event_loop::pump_events::EventLoopExtPumpEvents;
 #[cfg(not(target_os = "android"))]
 use winit::event_loop::EventLoop;
 #[cfg(all(not(target_os = "android"), not(target_os = "macos")))]
 use winit::event_loop::EventLoopProxy;
-#[cfg(target_os = "macos")]
-use winit::platform::pump_events::EventLoopExtPumpEvents;
+use winit::monitor::Fullscreen;
 #[cfg(not(target_os = "android"))]
 use winit::window::WindowAttributes;
-use winit::window::{CursorGrabMode, CursorIcon, Fullscreen, Window, WindowId, WindowLevel};
+use winit::window::{CursorGrabMode, Window, WindowId, WindowLevel};
 
 /// Subsystem tags — dd_window_get_subsystem wire value.
 mod syswm {
@@ -119,6 +121,10 @@ pub(crate) struct WinInput {
     buttons: u32,
     grabbed: bool,
     text_input: bool,
+    /// Active touch contacts by raw FingerId — winit 0.31 unifies touch into
+    /// pointer enter/button/move/left events; the legacy wire format wants
+    /// Started/Moved/Ended/Cancelled without duplicates.
+    touches: std::collections::HashSet<usize>,
     /// Armed via dd_window_secondary_set_close_intercept: CloseRequested
     /// pushes a vetoable CLOSE_REQUEST event (window stays mapped) instead
     /// of the immediate-hide Quit/WindowClose path.
@@ -128,9 +134,9 @@ pub(crate) struct WinInput {
 pub(crate) struct Ctx {
     /// Primary window (handle 0). Arc so Phase 5's create_surface can own a
     /// 'static reference.
-    window: Option<Arc<Window>>,
+    window: Option<Arc<dyn Window>>,
     /// Secondary windows by handle (1+), created via dd_window_secondary_create.
-    extras: HashMap<u32, Arc<Window>>,
+    extras: HashMap<u32, Arc<dyn Window>>,
     /// winit WindowId → shim handle (primary registers as 0).
     ids: HashMap<WindowId, u32>,
     /// Per-window input state keyed by winit WindowId.
@@ -142,7 +148,7 @@ pub(crate) struct Ctx {
 /// Resolve a winit WindowId to its Arc — primary and secondaries alike.
 /// Returns None for ids that were never installed (e.g. events arriving
 /// after a window's Arc dropped).
-pub(crate) fn window_by_id(ctx: &Ctx, id: WindowId) -> Option<Arc<Window>> {
+pub(crate) fn window_by_id(ctx: &Ctx, id: WindowId) -> Option<Arc<dyn Window>> {
     match ctx.ids.get(&id) {
         Some(0) => ctx.window.clone(),
         Some(&h) => ctx.extras.get(&h).cloned(),
@@ -151,7 +157,7 @@ pub(crate) fn window_by_id(ctx: &Ctx, id: WindowId) -> Option<Arc<Window>> {
 }
 
 /// Resolve a shim handle (0 = primary) to its Arc.
-pub(crate) fn window_by_handle(h: u32) -> Option<Arc<Window>> {
+pub(crate) fn window_by_handle(h: u32) -> Option<Arc<dyn Window>> {
     let guard = ctx_guard();
     let ctx = guard.as_ref()?;
     if h == 0 {
@@ -178,7 +184,7 @@ fn ctx_guard() -> std::sync::MutexGuard<'static, Option<Ctx>> {
 /// cross-thread window call can marshal to the loop thread, and the loop
 /// thread's translate handlers lock CTX — holding CTX across a marshaling
 /// call deadlocks.
-fn win() -> Option<Arc<Window>> {
+fn win() -> Option<Arc<dyn Window>> {
     ctx_guard().as_ref().and_then(|c| c.window.clone())
 }
 
@@ -189,22 +195,122 @@ thread_local! {
     /// ManuallyDrop: the event loop outlives all windows (winit allows one
     /// per process) and must not run its AppKit teardown during thread-local
     /// destruction at process exit.
-    static EVENT_LOOP: RefCell<Option<std::mem::ManuallyDrop<EventLoop<()>>>> =
+    static EVENT_LOOP: RefCell<Option<std::mem::ManuallyDrop<EventLoop>>> =
         const { RefCell::new(None) };
 }
 
+/// macOS windows can only be created through ActiveEventLoop in winit 0.31.
+/// dd_window_* remains synchronous, so the FFI records one request, pumps the
+/// main-thread loop once, and reads the callback's result. This is same-thread
+/// handoff, not the cross-thread proxy used on Linux/Windows.
+#[cfg(target_os = "macos")]
+enum MacCreateReq {
+    Primary {
+        title: String,
+        w: u32,
+        h: u32,
+    },
+    Extra {
+        title: String,
+        x: i32,
+        y: i32,
+        w: u32,
+        h: u32,
+        flags: u32,
+    },
+}
+
+#[cfg(target_os = "macos")]
+static MAC_CREATE_REQ: Mutex<Option<MacCreateReq>> = Mutex::new(None);
+#[cfg(target_os = "macos")]
+static MAC_CREATE_RESULT: Mutex<Option<c_int>> = Mutex::new(None);
+
+#[cfg(target_os = "macos")]
+fn handle_mac_create(el: &dyn winit::event_loop::ActiveEventLoop) {
+    let Some(req) = MAC_CREATE_REQ.lock().unwrap().take() else {
+        return;
+    };
+    let result = match req {
+        MacCreateReq::Primary { title, w, h } => {
+            let attrs = WindowAttributes::default()
+                .with_title(title)
+                .with_surface_size(LogicalSize::new(w.max(1) as f64, h.max(1) as f64))
+                .with_resizable(true)
+                .with_visible(true)
+                .with_active(false);
+            let (attrs, _) = apply_pending_create_opts(attrs);
+            match el.create_window(attrs) {
+                Ok(w) => {
+                    let window: Arc<dyn Window> = Arc::from(w);
+                    center_window(window.as_ref());
+                    install_window(window);
+                    0
+                }
+                Err(err) => {
+                    downdraft_native_log::dd_log!(error, "window", "create_window failed: {err}");
+                    2
+                }
+            }
+        }
+        MacCreateReq::Extra {
+            title,
+            x,
+            y,
+            w,
+            h,
+            flags,
+        } => {
+            let attrs = extra_window_attrs(title, x, y, w, h, flags);
+            match el.create_window(attrs) {
+                Ok(w) => {
+                    let window: Arc<dyn Window> = Arc::from(w);
+                    if flags & WF_CLICK_THROUGH != 0 {
+                        let _ = window.set_cursor_hittest(false);
+                    }
+                    match install_extra(window) {
+                        Some(h) => h as c_int,
+                        None => -2,
+                    }
+                }
+                Err(err) => {
+                    downdraft_native_log::dd_log!(
+                        error,
+                        "window",
+                        "create extra window failed: {err}"
+                    );
+                    -3
+                }
+            }
+        }
+    };
+    *MAC_CREATE_RESULT.lock().unwrap() = Some(result);
+}
+
+#[cfg(target_os = "macos")]
+fn take_mac_create_result(fallback: c_int) -> c_int {
+    MAC_CREATE_RESULT.lock().unwrap().take().unwrap_or(fallback)
+}
+
 /// ApplicationHandler that translates winit events into queued shim events.
-/// `resumed`/`window_event` are the trait's required methods.
+/// `can_create_surfaces`/`window_event` are the trait's required methods.
 #[cfg(not(target_os = "android"))]
 struct Pump;
 
 #[cfg(target_os = "macos")]
 impl ApplicationHandler for Pump {
-    fn resumed(&mut self, _el: &winit::event_loop::ActiveEventLoop) {}
+    fn resumed(&mut self, _el: &dyn winit::event_loop::ActiveEventLoop) {}
+
+    fn can_create_surfaces(&mut self, el: &dyn winit::event_loop::ActiveEventLoop) {
+        handle_mac_create(el);
+    }
+
+    fn about_to_wait(&mut self, el: &dyn winit::event_loop::ActiveEventLoop) {
+        handle_mac_create(el);
+    }
 
     fn window_event(
         &mut self,
-        el: &winit::event_loop::ActiveEventLoop,
+        el: &dyn winit::event_loop::ActiveEventLoop,
         id: winit::window::WindowId,
         ev: WindowEvent,
     ) {
@@ -218,8 +324,8 @@ impl ApplicationHandler for Pump {
 
     fn device_event(
         &mut self,
-        _el: &winit::event_loop::ActiveEventLoop,
-        _id: winit::event::DeviceId,
+        _el: &dyn winit::event_loop::ActiveEventLoop,
+        _id: Option<winit::event::DeviceId>,
         ev: DeviceEvent,
     ) {
         let mut guard = ctx_guard();
@@ -348,8 +454,10 @@ struct DecodedWindowIcon {
 }
 
 impl DecodedWindowIcon {
-    fn winit_icon(&self) -> Option<winit::window::Icon> {
-        winit::window::Icon::from_rgba(self.rgba.as_ref().clone(), self.width, self.height).ok()
+    fn winit_icon(&self) -> Option<winit::icon::Icon> {
+        winit::icon::RgbaIcon::new(self.rgba.as_ref().clone(), self.width, self.height)
+            .ok()
+            .map(Into::into)
     }
 }
 
@@ -359,7 +467,7 @@ fn decode_window_icon(path: &str) -> Option<DecodedWindowIcon> {
     let rgba = image.to_rgba8();
     let (width, height) = rgba.dimensions();
     let raw = rgba.into_raw();
-    winit::window::Icon::from_rgba(raw.clone(), width, height).ok()?;
+    winit::icon::RgbaIcon::new(raw.clone(), width, height).ok()?;
     Some(DecodedWindowIcon {
         rgba: Arc::new(raw),
         width,
@@ -391,9 +499,9 @@ static PENDING_CREATE_OPTS: Mutex<Option<CreateOpts>> = Mutex::new(None);
 /// Fold PENDING_CREATE_OPTS into the primary window's attributes. Shared by
 /// the pump-thread create (Linux/Windows) and the inline create (macOS).
 #[cfg(not(target_os = "android"))]
-fn apply_pending_create_opts(mut attrs: WindowAttributes) -> WindowAttributes {
+fn apply_pending_create_opts(mut attrs: WindowAttributes) -> (WindowAttributes, u32) {
     let Some(o) = PENDING_CREATE_OPTS.lock().unwrap().take() else {
-        return attrs;
+        return (attrs, 0);
     };
     attrs = attrs
         .with_resizable(o.flags & WF_RESIZABLE != 0)
@@ -404,13 +512,13 @@ fn apply_pending_create_opts(mut attrs: WindowAttributes) -> WindowAttributes {
         attrs = attrs.with_position(PhysicalPosition::new(o.x, o.y));
     }
     if o.min_w > 0 || o.min_h > 0 {
-        attrs = attrs.with_min_inner_size(LogicalSize::new(
+        attrs = attrs.with_min_surface_size(LogicalSize::new(
             o.min_w.max(1) as f64,
             o.min_h.max(1) as f64,
         ));
     }
     if o.max_w > 0 || o.max_h > 0 {
-        attrs = attrs.with_max_inner_size(LogicalSize::new(
+        attrs = attrs.with_max_surface_size(LogicalSize::new(
             o.max_w.max(1) as f64,
             o.max_h.max(1) as f64,
         ));
@@ -418,21 +526,71 @@ fn apply_pending_create_opts(mut attrs: WindowAttributes) -> WindowAttributes {
     if o.flags & WF_ALWAYS_ON_TOP != 0 {
         attrs = attrs.with_window_level(WindowLevel::AlwaysOnTop);
     }
-    // Taskbar exclusion — same platform split as extra_window_attrs.
-    #[cfg(target_os = "linux")]
-    if o.flags & WF_SKIP_TASKBAR != 0 {
-        use winit::platform::x11::{WindowAttributesExtX11, WindowType};
-        attrs = WindowAttributesExtX11::with_x11_window_type(attrs, vec![WindowType::Utility]);
-    }
+    // Windows taskbar exclusion remains platform-specific. Linux is applied
+    // at create time instead: winit 0.31 stores one backend attribute object,
+    // so the X11 window type must be composed with WM_CLASS identity rather
+    // than overwritten by it.
     #[cfg(target_os = "windows")]
     if o.flags & WF_SKIP_TASKBAR != 0 {
-        use winit::platform::windows::WindowAttributesExtWindows;
-        attrs = WindowAttributesExtWindows::with_skip_taskbar(attrs, true);
+        attrs = attrs.with_platform_attributes(Box::new(
+            winit::platform::windows::WindowAttributesWindows::default().with_skip_taskbar(true),
+        ));
+    }
+    (attrs, o.flags)
+}
+
+/// Attach the single backend-specific attributes object winit 0.31 accepts.
+/// X11 and Wayland identity cannot both be pre-seeded anymore — the loop
+/// chooses exactly one backend — so inspect the active loop and build the
+/// matching object. On X11, utility-window type and WM_CLASS share that one
+/// object; Wayland has no skip-taskbar/window-type concept.
+#[cfg(target_os = "linux")]
+fn apply_linux_platform_attrs(
+    attrs: WindowAttributes,
+    el: &dyn winit::event_loop::ActiveEventLoop,
+    identity: Option<(String, String)>,
+    utility: bool,
+) -> WindowAttributes {
+    if el
+        .cast_ref::<winit::platform::wayland::ActiveEventLoop>()
+        .is_some()
+    {
+        let mut platform = winit::platform::wayland::WindowAttributesWayland::default();
+        if let Some((general, instance)) = identity {
+            platform = platform.with_name(general, instance);
+        }
+        return attrs.with_platform_attributes(Box::new(platform));
+    }
+    if el
+        .cast_ref::<winit::platform::x11::ActiveEventLoop>()
+        .is_some()
+    {
+        let mut platform = winit::platform::x11::WindowAttributesX11::default();
+        if let Some((general, instance)) = identity {
+            platform = platform.with_name(general, instance);
+        }
+        if utility {
+            platform =
+                platform.with_x11_window_type(vec![winit::platform::x11::WindowType::Utility]);
+        }
+        return attrs.with_platform_attributes(Box::new(platform));
     }
     attrs
 }
 #[cfg(all(not(target_os = "android"), not(target_os = "macos")))]
-static LOOP_PROXY: Mutex<Option<EventLoopProxy<LoopCmd>>> = Mutex::new(None);
+static LOOP_PROXY: Mutex<Option<EventLoopProxy>> = Mutex::new(None);
+#[cfg(all(not(target_os = "android"), not(target_os = "macos")))]
+static LOOP_CMDS: Mutex<VecDeque<LoopCmd>> = Mutex::new(VecDeque::new());
+
+/// Queue a pump-thread command and then wake the loop. Ordering matters: the
+/// wake is coalesced and carries no payload, so the command must already be
+/// visible when proxy_wake_up drains the queue.
+#[cfg(all(not(target_os = "android"), not(target_os = "macos")))]
+fn send_loop_cmd(cmd: LoopCmd, proxy: &EventLoopProxy) -> bool {
+    LOOP_CMDS.lock().unwrap().push_back(cmd);
+    proxy.wake_up();
+    true
+}
 
 #[cfg(all(not(target_os = "android"), not(target_os = "macos")))]
 #[derive(PartialEq)]
@@ -475,7 +633,7 @@ pub(crate) fn ensure_display() -> Option<winit::event_loop::OwnedDisplayHandle> 
 #[cfg(all(not(target_os = "android"), not(target_os = "macos")))]
 fn pump_thread_main() {
     let (lock, cond) = &PUMP_STATE;
-    let mut builder = EventLoop::<LoopCmd>::with_user_event();
+    let mut builder = EventLoop::builder();
     // The loop deliberately lives on this spawned thread, not the process
     // main thread — winit requires opting into that on Linux (the hazard it
     // guards against is backend-specific main-thread assumptions; our JS
@@ -508,7 +666,7 @@ fn pump_thread_main() {
     el.set_control_flow(winit::event_loop::ControlFlow::Wait);
     *lock.lock().unwrap() = PumpState::Ready;
     cond.notify_all();
-    if let Err(err) = el.run_app(&mut Pump) {
+    if let Err(err) = el.run_app(Pump) {
         downdraft_native_log::dd_log!(error, "window", "run_app exited: {err}");
         *lock.lock().unwrap() = PumpState::Dead;
         cond.notify_all();
@@ -540,7 +698,7 @@ fn ensure_pump() -> bool {
 /// resumed() (request preceded loop startup) and user_event() (request
 /// landed while running).
 #[cfg(all(not(target_os = "android"), not(target_os = "macos")))]
-fn pump_create_window(el: &winit::event_loop::ActiveEventLoop) {
+fn pump_create_window(el: &dyn winit::event_loop::ActiveEventLoop) {
     let req = CREATE_REQ.lock().unwrap().take();
     let Some(req) = req else { return };
     let reply = |code: c_int| {
@@ -554,9 +712,9 @@ fn pump_create_window(el: &winit::event_loop::ActiveEventLoop) {
     {
         return reply(0);
     }
-    let attrs = Window::default_attributes()
+    let attrs = WindowAttributes::default()
         .with_title(req.title)
-        .with_inner_size(LogicalSize::new(req.w.max(1) as f64, req.h.max(1) as f64))
+        .with_surface_size(LogicalSize::new(req.w.max(1) as f64, req.h.max(1) as f64))
         .with_resizable(true)
         .with_visible(true)
         // Never request focus at map time — a freshly spawned app window
@@ -569,7 +727,7 @@ fn pump_create_window(el: &winit::event_loop::ActiveEventLoop) {
     // linux: the identity block below reassigns attrs there (Windows has
     // no post-apply mutation).
     #[allow(unused_mut)]
-    let mut attrs = apply_pending_create_opts(attrs);
+    let (mut attrs, create_flags) = apply_pending_create_opts(attrs);
     // Desktop-entry identity. DD_APP_ID is the packaged app's desktop id
     // (e.g. "dev.cruiser.app") — it becomes the Wayland app_id and the X11
     // WM_CLASS general+instance so the WM can match the running window to
@@ -578,14 +736,10 @@ fn pump_create_window(el: &winit::event_loop::ActiveEventLoop) {
     // icon on Windows, and xdg-toplevel-icon-v1 on Wayland compositors that
     // advertise it; otherwise Wayland falls back to app_id → desktop file).
     #[cfg(target_os = "linux")]
-    if let Ok(id) = std::env::var("DD_APP_ID") {
-        if !id.is_empty() {
-            use winit::platform::wayland::WindowAttributesExtWayland;
-            use winit::platform::x11::WindowAttributesExtX11;
-            attrs = WindowAttributesExtX11::with_name(attrs, id.clone(), id.clone());
-            attrs = WindowAttributesExtWayland::with_name(attrs, id.clone(), id);
-        }
-    }
+    let mut linux_identity = std::env::var("DD_APP_ID")
+        .ok()
+        .filter(|id| !id.is_empty())
+        .map(|id| (id.clone(), id));
     let mut create_icon = None;
     if let Ok(path) = std::env::var("DD_APP_ICON") {
         if let Some(decoded) = decode_window_icon(&path) {
@@ -597,22 +751,26 @@ fn pump_create_window(el: &winit::event_loop::ActiveEventLoop) {
     // us this way under runtimes whose process.env writes aren't setenv.
     #[cfg(target_os = "linux")]
     if let Some((g, i)) = PENDING_APP_NAME.lock().unwrap().clone() {
-        use winit::platform::wayland::WindowAttributesExtWayland;
-        use winit::platform::x11::WindowAttributesExtX11;
-        attrs = WindowAttributesExtX11::with_name(attrs, g.clone(), i.clone());
-        attrs = WindowAttributesExtWayland::with_name(attrs, g, i);
+        linux_identity = Some((g, i));
     }
+    #[cfg(target_os = "linux")]
+    let mut attrs = apply_linux_platform_attrs(
+        attrs,
+        el,
+        linux_identity,
+        create_flags & WF_SKIP_TASKBAR != 0,
+    );
     if let Some(decoded) = PENDING_ICON.lock().unwrap().clone() {
         attrs = attrs.with_window_icon(decoded.winit_icon());
         create_icon = Some(decoded);
     }
     match el.create_window(attrs) {
         Ok(w) => {
-            let window = Arc::new(w);
+            let window: Arc<dyn Window> = Arc::from(w);
             #[cfg(target_os = "linux")]
             if let Some(decoded) = create_icon.as_ref() {
                 if let Err(err) = wayland_icon::set_toplevel_icon(
-                    &window,
+                    window.as_ref(),
                     decoded.rgba.as_slice(),
                     decoded.width,
                     decoded.height,
@@ -626,18 +784,7 @@ fn pump_create_window(el: &winit::event_loop::ActiveEventLoop) {
             }
             // We center new windows (winit leaves placement to the WM otherwise).
             // Center on the primary monitor for parity.
-            if let Some(monitor) = window
-                .primary_monitor()
-                .or_else(|| window.current_monitor())
-            {
-                let msize = monitor.size();
-                let mpos = monitor.position();
-                let wsize = window.outer_size();
-                window.set_outer_position(PhysicalPosition::new(
-                    mpos.x + (msize.width as i32 - wsize.width as i32) / 2,
-                    mpos.y + (msize.height as i32 - wsize.height as i32) / 2,
-                ));
-            }
+            center_window(window.as_ref());
             install_window(window);
             // Hold the ack until the first window event (initial size /
             // scale-factor report) or CREATE_SETTLE, whichever comes first.
@@ -659,7 +806,7 @@ fn pump_create_window(el: &winit::event_loop::ActiveEventLoop) {
 /// can go immediately; without it, only the deadline releases the ack.
 /// Restores Wait control flow once the ack is consumed.
 #[cfg(all(not(target_os = "android"), not(target_os = "macos")))]
-fn flush_create_ack(el: &winit::event_loop::ActiveEventLoop, settle: bool) {
+fn flush_create_ack(el: &dyn winit::event_loop::ActiveEventLoop, settle: bool) {
     let ack = {
         let mut slot = CREATE_ACK.lock().unwrap();
         match slot.as_ref() {
@@ -676,7 +823,7 @@ fn flush_create_ack(el: &winit::event_loop::ActiveEventLoop, settle: bool) {
 /// Consume a pending secondary-window request on the pump thread. Replies
 /// with the new handle (>=1) or a negative error.
 #[cfg(all(not(target_os = "android"), not(target_os = "macos")))]
-fn pump_create_extra_window(el: &winit::event_loop::ActiveEventLoop) {
+fn pump_create_extra_window(el: &dyn winit::event_loop::ActiveEventLoop) {
     let req = EXTRA_REQ.lock().unwrap().take();
     let Some(req) = req else { return };
     let reply = |code: c_int| {
@@ -691,9 +838,11 @@ fn pump_create_extra_window(el: &winit::event_loop::ActiveEventLoop) {
         return reply(-1); // secondaries require a live primary
     }
     let attrs = extra_window_attrs(req.title, req.x, req.y, req.w, req.h, req.flags);
+    #[cfg(target_os = "linux")]
+    let attrs = apply_linux_platform_attrs(attrs, el, None, req.flags & WF_SKIP_TASKBAR != 0);
     match el.create_window(attrs) {
         Ok(w) => {
-            let window = Arc::new(w);
+            let window: Arc<dyn Window> = Arc::from(w);
             if req.flags & WF_CLICK_THROUGH != 0 {
                 let _ = window.set_cursor_hittest(false);
             }
@@ -710,45 +859,53 @@ fn pump_create_extra_window(el: &winit::event_loop::ActiveEventLoop) {
 }
 
 #[cfg(all(not(target_os = "android"), not(target_os = "macos")))]
-impl ApplicationHandler<LoopCmd> for Pump {
-    fn resumed(&mut self, el: &winit::event_loop::ActiveEventLoop) {
+impl ApplicationHandler for Pump {
+    fn resumed(&mut self, el: &dyn winit::event_loop::ActiveEventLoop) {
         pump_create_window(el);
     }
 
-    fn user_event(&mut self, el: &winit::event_loop::ActiveEventLoop, ev: LoopCmd) {
-        match ev {
-            LoopCmd::CreateWindow => pump_create_window(el),
-            LoopCmd::CreateExtraWindow => pump_create_extra_window(el),
-            LoopCmd::DropWindow(h) => {
-                // Arc drops here on the loop thread — Window teardown is
-                // loop-thread-affine on Windows.
-                let w = CTX
-                    .lock()
-                    .unwrap()
-                    .as_mut()
-                    .and_then(|ctx| remove_extra(ctx, h));
-                drop(w);
-            }
-            LoopCmd::CreateSurface => {
-                let req = SURFACE_REQ.lock().unwrap().take();
-                if let Some(req) = req {
-                    let window = {
-                        let guard = ctx_guard();
-                        guard.as_ref().and_then(|ctx| {
-                            if req.window == 0 {
-                                ctx.window.clone()
-                            } else {
-                                ctx.extras.get(&req.window).cloned()
-                            }
-                        })
-                    };
-                    let h = match window {
-                        Some(w) => {
-                            crate::gpu::create_surface_for_window(req.instance as *mut c_void, w)
-                        }
-                        None => ptr::null_mut(),
-                    };
-                    let _ = req.reply.send(h as usize);
+    fn can_create_surfaces(&mut self, el: &dyn winit::event_loop::ActiveEventLoop) {
+        pump_create_window(el);
+    }
+
+    fn proxy_wake_up(&mut self, el: &dyn winit::event_loop::ActiveEventLoop) {
+        let cmds: Vec<LoopCmd> = LOOP_CMDS.lock().unwrap().drain(..).collect();
+        for ev in cmds {
+            match ev {
+                LoopCmd::CreateWindow => pump_create_window(el),
+                LoopCmd::CreateExtraWindow => pump_create_extra_window(el),
+                LoopCmd::DropWindow(h) => {
+                    // Arc drops here on the loop thread — Window teardown is
+                    // loop-thread-affine on Windows.
+                    let w = CTX
+                        .lock()
+                        .unwrap()
+                        .as_mut()
+                        .and_then(|ctx| remove_extra(ctx, h));
+                    drop(w);
+                }
+                LoopCmd::CreateSurface => {
+                    let req = SURFACE_REQ.lock().unwrap().take();
+                    if let Some(req) = req {
+                        let window = {
+                            let guard = ctx_guard();
+                            guard.as_ref().and_then(|ctx| {
+                                if req.window == 0 {
+                                    ctx.window.clone()
+                                } else {
+                                    ctx.extras.get(&req.window).cloned()
+                                }
+                            })
+                        };
+                        let h = match window {
+                            Some(w) => crate::gpu::create_surface_for_window(
+                                req.instance as *mut c_void,
+                                w,
+                            ),
+                            None => ptr::null_mut(),
+                        };
+                        let _ = req.reply.send(h as usize);
+                    }
                 }
             }
         }
@@ -756,7 +913,7 @@ impl ApplicationHandler<LoopCmd> for Pump {
 
     fn window_event(
         &mut self,
-        el: &winit::event_loop::ActiveEventLoop,
+        el: &dyn winit::event_loop::ActiveEventLoop,
         id: winit::window::WindowId,
         ev: WindowEvent,
     ) {
@@ -766,7 +923,7 @@ impl ApplicationHandler<LoopCmd> for Pump {
         // silently dropping every later OS event.
         let initial_configure = matches!(
             &ev,
-            WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. }
+            WindowEvent::SurfaceResized(_) | WindowEvent::ScaleFactorChanged { .. }
         );
         let mut guard = ctx_guard();
         if let Some(ctx) = guard.as_mut() {
@@ -782,7 +939,7 @@ impl ApplicationHandler<LoopCmd> for Pump {
         flush_create_ack(el, initial_configure);
     }
 
-    fn about_to_wait(&mut self, el: &winit::event_loop::ActiveEventLoop) {
+    fn about_to_wait(&mut self, el: &dyn winit::event_loop::ActiveEventLoop) {
         // Deadline path — a WM that sends no initial events must not hold
         // dd_window_create hostage.
         flush_create_ack(el, false);
@@ -790,8 +947,8 @@ impl ApplicationHandler<LoopCmd> for Pump {
 
     fn device_event(
         &mut self,
-        _el: &winit::event_loop::ActiveEventLoop,
-        _id: winit::event::DeviceId,
+        _el: &dyn winit::event_loop::ActiveEventLoop,
+        _id: Option<winit::event::DeviceId>,
         ev: DeviceEvent,
     ) {
         let mut guard = ctx_guard();
@@ -817,10 +974,32 @@ fn primary_input(ctx: &mut Ctx) -> Option<&mut WinInput> {
 
 // ── Window creation ──
 
+/// Center a newly created window when the backend exposes monitor geometry.
+/// Wayland cannot report absolute window positions, but it can still expose
+/// output positions; missing data simply leaves placement to the compositor.
+#[cfg(not(target_os = "android"))]
+fn center_window(window: &dyn Window) {
+    let Some(monitor) = window
+        .primary_monitor()
+        .or_else(|| window.current_monitor())
+    else {
+        return;
+    };
+    let (Some(mpos), Some(mode)) = (monitor.position(), monitor.current_video_mode()) else {
+        return;
+    };
+    let msize = mode.size();
+    let wsize = window.outer_size();
+    window.set_outer_position(Position::Physical(PhysicalPosition::new(
+        mpos.x + (msize.width as i32 - wsize.width as i32) / 2,
+        mpos.y + (msize.height as i32 - wsize.height as i32) / 2,
+    )));
+}
+
 /// Install `window` into shared state, creating Ctx on first use. Shared by
 /// the desktop create_window path and Android's deferred resumed() creation.
 /// The first installed window is the primary (handle 0).
-pub(crate) fn install_window(window: Arc<Window>) {
+pub(crate) fn install_window(window: Arc<dyn Window>) {
     let id = window.id();
     let mut guard = ctx_guard();
     let ctx = guard.get_or_insert_with(|| Ctx {
@@ -839,7 +1018,7 @@ pub(crate) fn install_window(window: Arc<Window>) {
 /// Install a secondary window; returns its handle (1+). None when no Ctx
 /// exists (secondary before primary — callers treat as create failure).
 #[cfg_attr(target_os = "android", allow(dead_code))]
-fn install_extra(window: Arc<Window>) -> Option<u32> {
+fn install_extra(window: Arc<dyn Window>) -> Option<u32> {
     let id = window.id();
     let mut guard = ctx_guard();
     let ctx = guard.as_mut()?;
@@ -853,7 +1032,7 @@ fn install_extra(window: Arc<Window>) -> Option<u32> {
 
 /// Detach a secondary window from the registry; the caller drops the Arc
 /// (pump-side on Linux/Windows — Window teardown is loop-thread-affine).
-fn remove_extra(ctx: &mut Ctx, h: u32) -> Option<Arc<Window>> {
+fn remove_extra(ctx: &mut Ctx, h: u32) -> Option<Arc<dyn Window>> {
     let w = ctx.extras.remove(&h)?;
     if let Some(id) = ctx.ids.iter().find_map(|(id, &v)| (v == h).then_some(*id)) {
         ctx.ids.remove(&id);
@@ -875,9 +1054,9 @@ fn extra_window_attrs(
     h: u32,
     flags: u32,
 ) -> WindowAttributes {
-    let mut attrs = Window::default_attributes()
+    let mut attrs = WindowAttributes::default()
         .with_title(title)
-        .with_inner_size(LogicalSize::new(w.max(1) as f64, h.max(1) as f64))
+        .with_surface_size(LogicalSize::new(w.max(1) as f64, h.max(1) as f64))
         .with_resizable(flags & WF_RESIZABLE != 0)
         .with_decorations(flags & WF_DECORATIONS != 0)
         .with_transparent(flags & WF_TRANSPARENT != 0)
@@ -892,15 +1071,11 @@ fn extra_window_attrs(
     // Taskbar exclusion is a platform extension — X11 has no direct
     // skip-taskbar attr, but _NET_WM_WINDOW_TYPE_UTILITY gets it from every
     // common WM; Windows has a real attr. Wayland has no taskbar concept.
-    #[cfg(target_os = "linux")]
-    if flags & WF_SKIP_TASKBAR != 0 {
-        use winit::platform::x11::{WindowAttributesExtX11, WindowType};
-        attrs = WindowAttributesExtX11::with_x11_window_type(attrs, vec![WindowType::Utility]);
-    }
     #[cfg(target_os = "windows")]
     if flags & WF_SKIP_TASKBAR != 0 {
-        use winit::platform::windows::WindowAttributesExtWindows;
-        attrs = WindowAttributesExtWindows::with_skip_taskbar(attrs, true);
+        attrs = attrs.with_platform_attributes(Box::new(
+            winit::platform::windows::WindowAttributesWindows::default().with_skip_taskbar(true),
+        ));
     }
     attrs
 }
@@ -955,7 +1130,7 @@ pub extern "C" fn dd_window_set_icon_file(path: *const c_char) -> c_int {
                 w.set_window_icon(decoded.winit_icon());
                 #[cfg(target_os = "linux")]
                 if let Err(err) = wayland_icon::set_toplevel_icon(
-                    &w,
+                    w.as_ref(),
                     decoded.rgba.as_slice(),
                     decoded.width,
                     decoded.height,
@@ -1002,7 +1177,7 @@ pub extern "C" fn dd_window_create(title: *const c_char, width: c_int, height: c
             .lock()
             .unwrap()
             .as_ref()
-            .is_some_and(|p| p.send_event(LoopCmd::CreateWindow).is_ok());
+            .is_some_and(|p| send_loop_cmd(LoopCmd::CreateWindow, p));
         if !sent {
             CREATE_REQ.lock().unwrap().take();
             return 2;
@@ -1035,7 +1210,7 @@ pub extern "C" fn dd_window_create(title: *const c_char, width: c_int, height: c
         }
         let title = cstr_title(title);
 
-        let created = EVENT_LOOP.with(|e| -> Result<Arc<Window>, c_int> {
+        let loop_ready = EVENT_LOOP.with(|e| -> bool {
             let mut slot = e.borrow_mut();
             if slot.is_none() {
                 match EventLoop::new() {
@@ -1046,55 +1221,25 @@ pub extern "C" fn dd_window_create(title: *const c_char, width: c_int, height: c
                             "window",
                             "EventLoop::new failed: {err}"
                         );
-                        return Err(1);
+                        return false;
                     }
                 }
             }
-            let attrs = Window::default_attributes()
-                .with_title(title)
-                .with_inner_size(LogicalSize::new(width.max(1) as f64, height.max(1) as f64))
-                .with_resizable(true)
-                .with_visible(true)
-                // Never request focus at map time — a freshly spawned app
-                // window must not steal activation (e.g. dev-shell restarts
-                // while the user is typing elsewhere). Apps that want
-                // launch focus call dd_window_focus (focused: true in
-                // NativeWindowConfig); the WM may still focus the window per
-                // its own policy — that's not stealing, it's the WM's call.
-                .with_active(false);
-            let attrs = apply_pending_create_opts(attrs);
-            #[allow(deprecated)]
-            match slot.as_ref().unwrap().create_window(attrs) {
-                Ok(w) => Ok(Arc::new(w)),
-                Err(err) => {
-                    downdraft_native_log::dd_log!(error, "window", "create_window failed: {err}");
-                    Err(2)
-                }
-            }
+            true
         });
-        let window = match created {
-            Ok(w) => w,
-            Err(code) => return code,
-        };
-        // We center new windows (winit leaves placement to the WM otherwise). Center on
-        // the primary monitor for parity.
-        if let Some(monitor) = window
-            .primary_monitor()
-            .or_else(|| window.current_monitor())
-        {
-            let msize = monitor.size();
-            let mpos = monitor.position();
-            let wsize = window.outer_size();
-            window.set_outer_position(PhysicalPosition::new(
-                mpos.x + (msize.width as i32 - wsize.width as i32) / 2,
-                mpos.y + (msize.height as i32 - wsize.height as i32) / 2,
-            ));
+        if !loop_ready {
+            return 1;
         }
-
-        install_window(window);
-        // First pump surfaces Resized/focus so the initial state settles.
+        *MAC_CREATE_REQ.lock().unwrap() = Some(MacCreateReq::Primary {
+            title,
+            w: width.max(1) as u32,
+            h: height.max(1) as u32,
+        });
+        *MAC_CREATE_RESULT.lock().unwrap() = None;
+        // The first pump both finishes AppKit launch and enters
+        // can_create_surfaces, where the request above is materialized.
         pump(Some(Duration::ZERO));
-        0
+        take_mac_create_result(2)
     })
 }
 
@@ -1141,7 +1286,7 @@ pub extern "C" fn dd_window_secondary_create(
             .lock()
             .unwrap()
             .as_ref()
-            .is_some_and(|p| p.send_event(LoopCmd::CreateExtraWindow).is_ok());
+            .is_some_and(|p| send_loop_cmd(LoopCmd::CreateExtraWindow, p));
         if !sent {
             EXTRA_REQ.lock().unwrap().take();
             return -3;
@@ -1177,46 +1322,21 @@ pub extern "C" fn dd_window_secondary_create(
         {
             return -1;
         }
-        let attrs = extra_window_attrs(
-            cstr_title(title),
+        let has_loop = EVENT_LOOP.with(|e| e.borrow().is_some());
+        if !has_loop {
+            return -2;
+        }
+        *MAC_CREATE_REQ.lock().unwrap() = Some(MacCreateReq::Extra {
+            title: cstr_title(title),
             x,
             y,
-            width.max(1) as u32,
-            height.max(1) as u32,
-            flags.max(0) as u32,
-        );
-        let created = EVENT_LOOP.with(|e| -> Result<Arc<Window>, c_int> {
-            let slot = e.borrow();
-            let Some(el) = slot.as_ref() else {
-                return Err(-2);
-            };
-            #[allow(deprecated)]
-            match el.create_window(attrs) {
-                Ok(w) => Ok(Arc::new(w)),
-                Err(err) => {
-                    downdraft_native_log::dd_log!(
-                        error,
-                        "window",
-                        "create extra window failed: {err}"
-                    );
-                    Err(-3)
-                }
-            }
+            w: width.max(1) as u32,
+            h: height.max(1) as u32,
+            flags: flags.max(0) as u32,
         });
-        let window = match created {
-            Ok(w) => w,
-            Err(code) => return code,
-        };
-        if flags & WF_CLICK_THROUGH as i32 != 0 {
-            let _ = window.set_cursor_hittest(false);
-        }
-        match install_extra(window) {
-            Some(h) => {
-                pump(Some(Duration::ZERO));
-                h as c_int
-            }
-            None => -2,
-        }
+        *MAC_CREATE_RESULT.lock().unwrap() = None;
+        pump(Some(Duration::ZERO));
+        take_mac_create_result(-3)
     })
 }
 
@@ -1250,7 +1370,7 @@ pub extern "C" fn dd_window_secondary_destroy(handle: c_int) {
                 .lock()
                 .unwrap()
                 .as_ref()
-                .map(|p| p.send_event(LoopCmd::DropWindow(h)));
+                .map(|p| send_loop_cmd(LoopCmd::DropWindow(h), p));
         }
         #[cfg(any(target_os = "macos", target_os = "android"))]
         {
@@ -1361,7 +1481,7 @@ pub extern "C" fn dd_window_secondary_get_size(
     ffi!((), {
         let (mut w, mut h) = (0, 0);
         if let Some(win) = window_by_handle(handle.max(0) as u32) {
-            let s = win.inner_size();
+            let s = win.surface_size();
             w = s.width as c_int;
             h = s.height as c_int;
         }
@@ -1380,8 +1500,10 @@ pub extern "C" fn dd_window_secondary_get_size(
 pub extern "C" fn dd_window_secondary_set_size(handle: c_int, width: c_int, height: c_int) {
     ffi!((), {
         if let Some(w) = window_by_handle(handle.max(0) as u32) {
-            let _ =
-                w.request_inner_size(PhysicalSize::new(width.max(1) as u32, height.max(1) as u32));
+            let _ = w.request_surface_size(Size::Physical(PhysicalSize::new(
+                width.max(1) as u32,
+                height.max(1) as u32,
+            )));
         }
     });
 }
@@ -1411,7 +1533,7 @@ pub extern "C" fn dd_window_secondary_get_pos(handle: c_int, x_out: *mut c_int, 
 pub extern "C" fn dd_window_secondary_set_pos(handle: c_int, x: c_int, y: c_int) {
     ffi!((), {
         if let Some(w) = window_by_handle(handle.max(0) as u32) {
-            w.set_outer_position(PhysicalPosition::new(x, y));
+            w.set_outer_position(Position::Physical(PhysicalPosition::new(x, y)));
         }
     });
 }
@@ -1520,7 +1642,7 @@ pub extern "C" fn dd_window_secondary_set_min_size(handle: c_int, w: c_int, h: c
     ffi!((), {
         if let Some(win) = window_by_handle(handle.max(0) as u32) {
             // Physical px — the same unit dd_window_get/set_size speaks.
-            win.set_min_inner_size(
+            win.set_min_surface_size(
                 (w > 0 || h > 0)
                     .then(|| Size::Physical(PhysicalSize::new(w.max(1) as u32, h.max(1) as u32))),
             );
@@ -1532,7 +1654,7 @@ pub extern "C" fn dd_window_secondary_set_min_size(handle: c_int, w: c_int, h: c
 pub extern "C" fn dd_window_secondary_set_max_size(handle: c_int, w: c_int, h: c_int) {
     ffi!((), {
         if let Some(win) = window_by_handle(handle.max(0) as u32) {
-            win.set_max_inner_size(
+            win.set_max_surface_size(
                 (w > 0 || h > 0)
                     .then(|| Size::Physical(PhysicalSize::new(w.max(1) as u32, h.max(1) as u32))),
             );
@@ -1615,7 +1737,7 @@ pub extern "C" fn dd_window_secondary_set_cursor(handle: c_int, name: *const c_c
         let Ok(icon) = name.parse::<CursorIcon>() else {
             return 0;
         };
-        w.set_cursor(icon);
+        w.set_cursor(icon.into());
         let id = w.id();
         let grabbed =
             with_ctx(|ctx| ctx.input.get(&id).map(|i| i.grabbed).unwrap_or(false)).unwrap_or(false);
@@ -1849,7 +1971,7 @@ pub extern "C" fn dd_window_get_size(w_out: *mut c_int, h_out: *mut c_int) {
     ffi!((), {
         let (mut w, mut h) = (0, 0);
         if let Some(win) = win() {
-            let s = win.inner_size();
+            let s = win.surface_size();
             w = s.width as c_int;
             h = s.height as c_int;
         }
@@ -1917,7 +2039,7 @@ pub extern "C" fn dd_window_get_pos(x_out: *mut c_int, y_out: *mut c_int) {
 pub extern "C" fn dd_window_set_pos(x: c_int, y: c_int) {
     ffi!((), {
         if let Some(w) = win() {
-            w.set_outer_position(PhysicalPosition::new(x, y));
+            w.set_outer_position(Position::Physical(PhysicalPosition::new(x, y)));
         }
     });
 }
@@ -1936,7 +2058,7 @@ pub extern "C" fn dd_window_get_borders(
     ffi!(-1, {
         let rc = (|| {
             let Some(w) = win() else { return -1 };
-            let inner = w.inner_size();
+            let inner = w.surface_size();
             let outer = w.outer_size();
             let dw = outer.width.saturating_sub(inner.width) as c_int;
             let dh = outer.height.saturating_sub(inner.height) as c_int;
@@ -1985,8 +2107,10 @@ pub extern "C" fn dd_window_get_borders(
 pub extern "C" fn dd_window_set_size(width: c_int, height: c_int) {
     ffi!((), {
         if let Some(w) = win() {
-            let _ =
-                w.request_inner_size(PhysicalSize::new(width.max(1) as u32, height.max(1) as u32));
+            let _ = w.request_surface_size(Size::Physical(PhysicalSize::new(
+                width.max(1) as u32,
+                height.max(1) as u32,
+            )));
         }
     });
 }
@@ -1998,8 +2122,11 @@ pub extern "C" fn dd_window_get_display_info(refresh_out: *mut c_int, scale_out:
         let mut scale = 1.0f32;
         if let Some(w) = win() {
             if let Some(m) = w.current_monitor() {
-                if let Some(mhz) = m.refresh_rate_millihertz() {
-                    refresh = (mhz / 1000) as c_int;
+                if let Some(mhz) = m
+                    .current_video_mode()
+                    .and_then(|mode| mode.refresh_rate_millihertz())
+                {
+                    refresh = (mhz.get() / 1000) as c_int;
                 }
                 scale = m.scale_factor() as f32;
             }
@@ -2025,8 +2152,11 @@ pub extern "C" fn dd_window_get_display_info_precise(
         let mut scale = 1.0f32;
         if let Some(w) = win() {
             if let Some(m) = w.current_monitor() {
-                if let Some(mhz) = m.refresh_rate_millihertz() {
-                    refresh_millihertz = mhz as c_int;
+                if let Some(mhz) = m
+                    .current_video_mode()
+                    .and_then(|mode| mode.refresh_rate_millihertz())
+                {
+                    refresh_millihertz = mhz.get() as c_int;
                 }
                 scale = m.scale_factor() as f32;
             }
@@ -2064,8 +2194,10 @@ pub extern "C" fn dd_window_get_monitor_bounds(
         let Some(m) = w.available_monitors().nth(index.max(0) as usize) else {
             return 0;
         };
-        let pos = m.position();
-        let size = m.size();
+        let (Some(pos), Some(mode)) = (m.position(), m.current_video_mode()) else {
+            return 0;
+        };
+        let size = mode.size();
         unsafe {
             if !x_out.is_null() {
                 *x_out = pos.x;
@@ -2318,7 +2450,7 @@ pub extern "C" fn dd_window_destroy() {
         for (_, w) in extras {
             w.set_visible(false);
         }
-        // A live wgpu surface holds its own Arc<Window> — if it wasn't
+        // A live wgpu surface holds its own Arc<dyn Window> — if it wasn't
         // released first, the drop below leaves the window mapped.
         // Hiding guarantees the window is gone from the screen either
         // way; the OS window itself dies with the last Arc.
@@ -2339,7 +2471,7 @@ pub extern "C" fn dd_window_delay(ms: u32) {
 }
 
 // ── wgpu surface ──
-// winit's Arc<Window> satisfies wgpu's WindowHandle bound, so the surface is
+// winit's Arc<dyn Window> satisfies wgpu's WindowHandle bound, so the surface is
 // created directly — the per-platform X11/Wayland/HWND plumbing the C shim
 // needed is inside wgpu.
 
@@ -2380,7 +2512,7 @@ pub extern "C" fn dd_window_create_wgpu_surface(
             .lock()
             .unwrap()
             .as_ref()
-            .is_some_and(|p| p.send_event(LoopCmd::CreateSurface).is_ok());
+            .is_some_and(|p| send_loop_cmd(LoopCmd::CreateSurface, p));
         if !sent {
             SURFACE_REQ.lock().unwrap().take();
             return ptr::null_mut();

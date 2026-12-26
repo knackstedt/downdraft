@@ -19,6 +19,7 @@
 //!   smallest dependency footprint.
 
 use alloc::sync::Arc;
+use alloc::vec::Vec;
 use std::sync::OnceLock;
 
 use skrifa::raw::TableProvider;
@@ -26,6 +27,21 @@ use skrifa::raw::TableProvider;
 use crate::Pixmap;
 use crate::atlas::RasterMetrics;
 use crate::peniko::FontData;
+use crate::peniko::color::PremulRgba8;
+use vello_common::pixmap::PixelMetadata;
+
+/// Build a pixmap from already-premultiplied RGBA pixels produced by a mask
+/// backend. vello_common 0.3 stores bytes externally plus alpha metadata;
+/// mask coverage uses r/g/b <= a (gray masks use r=g=b=a), so the data is
+/// already valid premultiplied input.
+pub(crate) fn pixmap_from_premul(px: Vec<PremulRgba8>, width: u16, height: u16) -> Pixmap {
+    Pixmap::from_parts(
+        bytemuck::cast_vec(px),
+        width,
+        height,
+        PixelMetadata::default(),
+    )
+}
 
 /// A glyph coverage mask produced by a mask backend.
 pub(crate) enum FtMask {

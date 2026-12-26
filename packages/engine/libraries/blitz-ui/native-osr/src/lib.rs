@@ -19,7 +19,9 @@ use std::collections::HashSet;
 use std::os::raw::{c_int, c_void};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::str::FromStr;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+#[cfg(target_os = "linux")]
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
@@ -35,7 +37,7 @@ use blitz_traits::events::{
     PointerCoords, PointerDetails, UiEvent,
 };
 use blitz_traits::shell::{ColorScheme, ShellProvider, Viewport};
-use keyboard_types::{Code, Key, Location, Modifiers};
+use keyboard_types::{Code, Key, Location, Modifiers, NamedKey};
 use linebender_resource_handle::Blob;
 
 mod damage;
@@ -66,7 +68,7 @@ fn kbt_modifiers(bits: u32) -> Modifiers {
         m.insert(Modifiers::ALT);
     }
     if bits & 8 != 0 {
-        m.insert(Modifiers::SUPER);
+        m.insert(Modifiers::META);
     }
     m
 }
@@ -493,6 +495,7 @@ fn trim_malloc_arena() -> c_int {
     unsafe { malloc_trim(0) }
 }
 
+#[cfg(target_os = "linux")]
 fn now_millis() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -500,6 +503,7 @@ fn now_millis() -> u64 {
         .unwrap_or(0)
 }
 
+#[cfg(target_os = "linux")]
 static LAST_TRIM_MS: AtomicU64 = AtomicU64::new(0);
 
 /// malloc_trim after big drops (doc rebuild/destroy, subtree clears), max
@@ -2211,7 +2215,7 @@ pub unsafe extern "C" fn dd_osr_key(
         let d = g.get();
         let key_s = unsafe { read_str(key_ptr, key_len) }.unwrap_or("Unidentified");
         let code_s = unsafe { read_str(code_ptr, code_len) }.unwrap_or("");
-        let key = Key::from_str(key_s).unwrap_or(Key::Unidentified);
+        let key = Key::from_str(key_s).unwrap_or(Key::Named(NamedKey::Unidentified));
         let code = Code::from_str(code_s).unwrap_or(Code::Unidentified);
         let text = unsafe { read_str(text_ptr, text_len) }.map(|t| t.into());
         let event = BlitzKeyEvent {
@@ -2235,7 +2239,7 @@ pub unsafe extern "C" fn dd_osr_key(
         // unless it's a text input (keys belong to the editor there).
         let activate = kind == 0
             && match &event.key {
-                Key::Enter => true,
+                Key::Named(NamedKey::Enter) => true,
                 Key::Character(c) => c.as_str() == " ",
                 _ => false,
             };

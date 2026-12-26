@@ -196,11 +196,11 @@ fn code_keycode(code: KeyCode) -> i32 {
         ControlLeft => sc(224),
         ShiftLeft => sc(225),
         AltLeft => sc(226),
-        SuperLeft => sc(227),
+        MetaLeft => sc(227),
         ControlRight => sc(228),
         ShiftRight => sc(229),
         AltRight => sc(230),
-        SuperRight => sc(231),
+        MetaRight => sc(231),
         // Application / system keys.
         ContextMenu => sc(101),
         Power => sc(102),
@@ -247,7 +247,6 @@ fn named_keycode(named: NamedKey) -> i32 {
     match named {
         Enter => 13,
         Tab => 9,
-        Space => ' ' as i32,
         ArrowDown => sc(81),
         ArrowLeft => sc(80),
         ArrowRight => sc(79),

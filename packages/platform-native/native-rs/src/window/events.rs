@@ -5,13 +5,19 @@
 //! one and writes its int/float/char slots.
 
 use super::{window_by_id, Ctx, KMOD_ALT, KMOD_CTRL, KMOD_GUI, KMOD_SHIFT};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::{c_char, c_int, c_void};
 use std::ptr;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Condvar, Mutex};
+use std::sync::{Condvar, LazyLock, Mutex};
 use std::time::{Duration, Instant};
-use winit::event::{DeviceEvent, ElementState, Ime, MouseButton, MouseScrollDelta, WindowEvent};
+use winit::data_transfer::{DataTransferId, TypeHint};
+use winit::dpi::PhysicalPosition;
+use winit::event::{
+    ButtonSource, DeviceEvent, ElementState, Ime, MouseButton, MouseScrollDelta, PointerKind,
+    PointerSource, WindowEvent,
+};
+use winit::event_loop::{AsyncRequestSerial, DndAction};
 use winit::window::{CursorGrabMode, WindowId};
 
 pub const NONE: i32 = 0;
@@ -530,13 +536,13 @@ pub fn write(wid: u32, ev: Ev, out_data: *mut c_void) -> i32 {
                 VSYNC
             }
             Ev::Drop(path) => {
-                let id = drop_payload_insert(path.clone());
-                *iout.add(14) = id as i32;
                 // Legacy consumers read inline UTF-8 text. Lossy conversion is
                 // fine for this preview — current consumers pull the exact
                 // bytes through slot14 + dd_window_drop_path.
                 let preview = String::from_utf8_lossy(&path);
                 copy_utf8_prefix(out_data as *mut u8, &preview, DROP_INLINE_MAX);
+                let id = drop_payload_insert(path);
+                *iout.add(14) = id as i32;
                 DROP_FILE
             }
             Ev::Text(s) => {
@@ -554,11 +560,194 @@ unsafe fn write_cstr(out: *mut u8, s: &str, max: usize) {
     *out.add(n) = 0;
 }
 
+// ── Drag-and-drop data-transfer state ────────────────────────────────────
+//
+// winit 0.31 no longer delivers one synchronous DroppedFile(path) event.
+// File drops are an async data transfer: DragEntered/DragDropped identify
+// the transfer, fetch_data_transfer requests text/uri-list, and the bytes
+// arrive later as DataTransferReceived. Preserve the established wire ABI by
+// expanding each resulting file URI into the existing one-Drop-event-per-file
+// sequence (full raw path bytes still travel through DROP_PAYLOADS).
+
+struct DragState {
+    wid: u32,
+    paths: Option<Vec<Vec<u8>>>,
+    dropped: bool,
+    fetch_requested: bool,
+}
+
+static DRAGS: LazyLock<Mutex<HashMap<DataTransferId, DragState>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+static DRAG_FETCHES: LazyLock<Mutex<HashMap<AsyncRequestSerial, DataTransferId>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn drags_guard() -> std::sync::MutexGuard<'static, HashMap<DataTransferId, DragState>> {
+    DRAGS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn drag_fetches_guard(
+) -> std::sync::MutexGuard<'static, HashMap<AsyncRequestSerial, DataTransferId>> {
+    DRAG_FETCHES.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn remove_drag(id: DataTransferId) {
+    drags_guard().remove(&id);
+    drag_fetches_guard().retain(|_, drag_id| *drag_id != id);
+}
+
+/// Accept URI-list drops and start fetching their payload. Safe to call from
+/// both DragEntered and DragDropped — the fetch is only started once.
+fn accept_file_drag(el: &dyn winit::event_loop::ActiveEventLoop, id: DataTransferId, wid: u32) {
+    let Ok(transfer) = el.data_transfer(id) else {
+        return;
+    };
+    if !transfer.has_type(&TypeHint::UriList) {
+        let _ = el.set_valid_dnd_actions(id, &[]);
+        return;
+    }
+
+    let should_fetch = {
+        let mut drags = drags_guard();
+        let state = drags.entry(id).or_insert(DragState {
+            wid,
+            paths: None,
+            dropped: false,
+            fetch_requested: false,
+        });
+        state.wid = wid;
+        !state.fetch_requested
+    };
+
+    // DownDraft copies dropped files into the guest/app destination. Do not
+    // accept Move: the source application is entitled to delete the original
+    // after a move, while our consumer only ever copies it.
+    if el.set_valid_dnd_actions(id, &[DndAction::Copy]).is_err() {
+        return;
+    }
+    if !should_fetch {
+        return;
+    }
+    if let Ok(serial) = el.fetch_data_transfer(id, &TypeHint::UriList) {
+        drag_fetches_guard().insert(serial, id);
+        if let Some(state) = drags_guard().get_mut(&id) {
+            state.fetch_requested = true;
+        }
+    }
+}
+
+/// Emit queued paths for a completed drop. Called when the data arrives after
+/// DragDropped, or immediately from DragDropped when the data was preloaded.
+fn emit_drop_paths(wid: u32, paths: Vec<Vec<u8>>) {
+    for path in paths {
+        push(wid, Ev::Drop(path));
+    }
+}
+
+fn complete_drag_if_ready(id: DataTransferId) {
+    let ready = {
+        let mut drags = drags_guard();
+        if drags
+            .get(&id)
+            .is_some_and(|state| state.dropped && state.paths.is_some())
+        {
+            drags.remove(&id)
+        } else {
+            None
+        }
+    };
+    if let Some(state) = ready {
+        drag_fetches_guard().retain(|_, drag_id| *drag_id != id);
+        if let Some(paths) = state.paths {
+            emit_drop_paths(state.wid, paths);
+        }
+    }
+}
+
+fn handle_drag_data_received(
+    serial: AsyncRequestSerial,
+    value: &dyn winit::data_transfer::TypedData,
+) {
+    let Some(id) = drag_fetches_guard().remove(&serial) else {
+        // X11 note in winit's API: some backends can broadcast a transfer to
+        // every interested window. Serials are globally unique, so consuming
+        // the first copy is the required deduplication.
+        return;
+    };
+    match uri_list_path_bytes(value) {
+        Ok(paths) => {
+            if paths.is_empty() {
+                remove_drag(id);
+                return;
+            }
+            {
+                let mut drags = drags_guard();
+                let Some(state) = drags.get_mut(&id) else {
+                    return;
+                };
+                state.paths = Some(paths);
+            }
+            complete_drag_if_ready(id);
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+            // The TypedData contract allows incremental backends to report
+            // WouldBlock and make more bytes available on a later
+            // DataTransferReceived for the same serial. Keep the serial
+            // mapped unless the drag itself has already gone away.
+            if drags_guard().contains_key(&id) {
+                drag_fetches_guard().insert(serial, id);
+            }
+        }
+        Err(err) => {
+            downdraft_native_log::dd_log!(warn, "window", "drop uri-list decode failed: {err}");
+            remove_drag(id);
+        }
+    }
+}
+
+/// Decode a text/uri-list transfer into exact host path bytes. Parse the URIs
+/// here rather than using TypedData::try_as_file_paths so malformed/non-file
+/// entries and RFC comments cannot discard the valid files around them (and
+/// so X11/Wayland backend line-splitting differences stay contained here).
+fn uri_list_path_bytes(
+    value: &dyn winit::data_transfer::TypedData,
+) -> std::io::Result<Vec<Vec<u8>>> {
+    let uris = value.try_as_uris()?;
+    let mut paths = Vec::new();
+    let mut rejected = 0usize;
+    for uri in uris {
+        if uri.is_empty() || uri.starts_with('#') {
+            continue;
+        }
+        let path = url::Url::parse(&uri)
+            .ok()
+            .and_then(|url| url.to_file_path().ok());
+        if let Some(path) = path {
+            paths.push(os_path_wire_bytes(&path));
+        } else {
+            rejected += 1;
+        }
+    }
+    if rejected != 0 {
+        downdraft_native_log::dd_log!(
+            warn,
+            "window",
+            "ignored {rejected} non-local/invalid uri(s) in drop"
+        );
+    }
+    if paths.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "uri-list contains no local file paths",
+        ));
+    }
+    Ok(paths)
+}
+
 pub fn translate_window_event(
     ctx: &mut Ctx,
     id: WindowId,
     ev: WindowEvent,
-    _el: &winit::event_loop::ActiveEventLoop,
+    el: &dyn winit::event_loop::ActiveEventLoop,
 ) {
     let wid = ctx.ids.get(&id).copied().unwrap_or(0);
     match ev {
@@ -632,7 +821,7 @@ pub fn translate_window_event(
             push(wid, Ev::ThemeChanged(code));
         }
 
-        WindowEvent::Resized(size) => {
+        WindowEvent::SurfaceResized(size) => {
             // Minimization/output-teardown transients can report 0×0. That is
             // occlusion state, not a real drawable extent: forwarding it lets
             // the coalescer clobber a legitimate resize and wedges surfaces at
@@ -661,10 +850,10 @@ pub fn translate_window_event(
         // recomputes CSS dimensions from the new scale instead.
         WindowEvent::ScaleFactorChanged {
             scale_factor,
-            mut inner_size_writer,
+            mut surface_size_writer,
         } => {
             if let Some(w) = window_by_id(ctx, id) {
-                let _ = inner_size_writer.request_inner_size(w.inner_size());
+                let _ = surface_size_writer.request_surface_size(w.surface_size());
             }
             push(
                 wid,
@@ -704,7 +893,7 @@ pub fn translate_window_event(
             ctx.mods = (if s.shift_key() { KMOD_SHIFT } else { 0 })
                 | (if s.control_key() { KMOD_CTRL } else { 0 })
                 | (if s.alt_key() { KMOD_ALT } else { 0 })
-                | (if s.super_key() { KMOD_GUI } else { 0 });
+                | (if s.meta_key() { KMOD_GUI } else { 0 });
         }
 
         WindowEvent::KeyboardInput { event, .. } => {
@@ -746,52 +935,117 @@ pub fn translate_window_event(
             }
         }
 
-        WindowEvent::CursorMoved { position, .. } => {
-            let st = ctx.input.entry(id).or_default();
-            if st.grabbed {
-                return; // grabbed motion arrives via DeviceEvent::MouseMotion
+        WindowEvent::PointerMoved {
+            position, source, ..
+        } => {
+            if let PointerSource::Touch { finger_id, .. } = source {
+                let st = ctx.input.entry(id).or_default();
+                if st.touches.contains(&finger_id.into_raw()) {
+                    push(
+                        wid,
+                        Ev::Touch {
+                            phase: 1,
+                            id: finger_id.into_raw() as i32,
+                            x: position.x.round() as i32,
+                            y: position.y.round() as i32,
+                        },
+                    );
+                }
+            } else {
+                let st = ctx.input.entry(id).or_default();
+                if st.grabbed {
+                    return; // grabbed motion arrives via DeviceEvent::PointerMotion
+                }
+                let (lx, ly) = st.cursor;
+                let x = position.x.round() as i32;
+                let y = position.y.round() as i32;
+                let xrel = (position.x - lx).round() as i32;
+                let yrel = (position.y - ly).round() as i32;
+                st.cursor = (position.x, position.y);
+                push(
+                    wid,
+                    Ev::MouseMove {
+                        x,
+                        y,
+                        xrel,
+                        yrel,
+                        buttons: st.buttons as i32,
+                        mods: ctx.mods,
+                    },
+                );
             }
-            let (lx, ly) = st.cursor;
-            let x = position.x.round() as i32;
-            let y = position.y.round() as i32;
-            let xrel = (position.x - lx).round() as i32;
-            let yrel = (position.y - ly).round() as i32;
-            st.cursor = (position.x, position.y);
-            push(
-                wid,
-                Ev::MouseMove {
-                    x,
-                    y,
-                    xrel,
-                    yrel,
-                    buttons: st.buttons as i32,
-                    mods: ctx.mods,
-                },
-            );
         }
 
-        WindowEvent::MouseInput { state, button, .. } => {
-            let st = ctx.input.entry(id).or_default();
-            let idx = wire_button(button);
-            if idx > 0 && idx <= 31 {
-                let bit = 1u32 << (idx - 1);
-                match state {
-                    ElementState::Pressed => st.buttons |= bit,
-                    ElementState::Released => st.buttons &= !bit,
+        WindowEvent::PointerButton {
+            state,
+            position,
+            button,
+            ..
+        } => match button {
+            ButtonSource::Mouse(mouse) => {
+                translate_mouse_button(ctx, id, wid, state, mouse, position)
+            }
+            ButtonSource::TabletTool { button, .. } => {
+                if let Some(mouse) = Option::<MouseButton>::from(button) {
+                    translate_mouse_button(ctx, id, wid, state, mouse, position)
                 }
             }
-            let (cx, cy) = st.cursor;
-            push(
-                wid,
-                Ev::MouseBtn {
-                    down: state == ElementState::Pressed,
-                    x: cx.round() as i32,
-                    y: cy.round() as i32,
-                    button: idx,
-                    buttons: st.buttons as i32,
-                    mods: ctx.mods,
-                },
-            );
+            ButtonSource::Touch { finger_id, .. } => {
+                let st = ctx.input.entry(id).or_default();
+                let raw = finger_id.into_raw();
+                match state {
+                    ElementState::Pressed => {
+                        if st.touches.insert(raw) {
+                            push(
+                                wid,
+                                Ev::Touch {
+                                    phase: 0,
+                                    id: raw as i32,
+                                    x: position.x.round() as i32,
+                                    y: position.y.round() as i32,
+                                },
+                            );
+                        }
+                    }
+                    ElementState::Released => {
+                        if st.touches.remove(&raw) {
+                            push(
+                                wid,
+                                Ev::Touch {
+                                    phase: 2,
+                                    id: raw as i32,
+                                    x: position.x.round() as i32,
+                                    y: position.y.round() as i32,
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+            _ => {}
+        },
+
+        WindowEvent::PointerLeft {
+            kind: PointerKind::Touch(finger_id),
+            position,
+            ..
+        } => {
+            let st = ctx.input.entry(id).or_default();
+            let raw = finger_id.into_raw();
+            if st.touches.remove(&raw) {
+                let (x, y) = position
+                    .map(|p| (p.x.round() as i32, p.y.round() as i32))
+                    .unwrap_or((st.cursor.0.round() as i32, st.cursor.1.round() as i32));
+                push(
+                    wid,
+                    Ev::Touch {
+                        phase: 3,
+                        id: raw as i32,
+                        x,
+                        y,
+                    },
+                );
+            }
         }
 
         WindowEvent::MouseWheel { delta, .. } => {
@@ -800,6 +1054,7 @@ pub fn translate_window_event(
                 MouseScrollDelta::PixelDelta(p) => {
                     (p.x as f32 / PIXELS_PER_LINE, p.y as f32 / PIXELS_PER_LINE)
                 }
+                _ => (0.0, 0.0),
             };
             let (cx, cy) = ctx.input.entry(id).or_default().cursor;
             push(
@@ -814,28 +1069,45 @@ pub fn translate_window_event(
             );
         }
 
-        WindowEvent::DroppedFile(path) => {
-            push(wid, Ev::Drop(os_path_wire_bytes(&path)));
+        WindowEvent::DragEntered { id: drag_id, .. } => {
+            accept_file_drag(el, drag_id, wid);
         }
 
-        // Primary input on Android; also reachable on desktop touchscreens.
-        // The JS side synthesizes pointer events from these.
-        WindowEvent::Touch(touch) => {
-            let phase = match touch.phase {
-                winit::event::TouchPhase::Started => 0,
-                winit::event::TouchPhase::Moved => 1,
-                winit::event::TouchPhase::Ended => 2,
-                winit::event::TouchPhase::Cancelled => 3,
-            };
-            push(
-                wid,
-                Ev::Touch {
-                    phase,
-                    id: touch.id as i32,
-                    x: touch.location.x.round() as i32,
-                    y: touch.location.y.round() as i32,
-                },
-            );
+        WindowEvent::DragDropped { id: drag_id, .. } => {
+            // A very fast drop can outrun the DragEntered-side prefetch. Try
+            // once more here, then mark the transfer complete; the later
+            // DataTransferReceived emits the file events.
+            accept_file_drag(el, drag_id, wid);
+            {
+                let mut drags = drags_guard();
+                if let Some(state) = drags.get_mut(&drag_id) {
+                    state.wid = wid;
+                    state.dropped = true;
+                }
+            }
+            complete_drag_if_ready(drag_id);
+            // A fetch can be refused permanently (unsupported backend, dead
+            // source, expired transfer). Once the drop itself has arrived
+            // there is no later event that can retry it — retire the state
+            // instead of leaking one map entry per failed drag.
+            if drags_guard().get(&drag_id).is_some_and(|state| {
+                state.dropped && !state.fetch_requested && state.paths.is_none()
+            }) {
+                downdraft_native_log::dd_log!(
+                    warn,
+                    "window",
+                    "drop data fetch was refused; discarding drop"
+                );
+                remove_drag(drag_id);
+            }
+        }
+
+        WindowEvent::DragLeft { id: drag_id } => {
+            remove_drag(drag_id);
+        }
+
+        WindowEvent::DataTransferReceived { serial, value, .. } => {
+            handle_drag_data_received(serial, value.as_ref());
         }
 
         _ => {}
@@ -856,10 +1128,42 @@ fn os_path_wire_bytes(path: &std::path::Path) -> Vec<u8> {
     path.to_string_lossy().into_owned().into_bytes()
 }
 
+/// Shared mouse/tablet button translation for the unified PointerButton event.
+fn translate_mouse_button(
+    ctx: &mut Ctx,
+    id: WindowId,
+    wid: u32,
+    state: ElementState,
+    button: MouseButton,
+    position: PhysicalPosition<f64>,
+) {
+    let st = ctx.input.entry(id).or_default();
+    st.cursor = (position.x, position.y);
+    let idx = wire_button(button);
+    if idx > 0 && idx <= 31 {
+        let bit = 1u32 << (idx - 1);
+        match state {
+            ElementState::Pressed => st.buttons |= bit,
+            ElementState::Released => st.buttons &= !bit,
+        }
+    }
+    push(
+        wid,
+        Ev::MouseBtn {
+            down: state == ElementState::Pressed,
+            x: position.x.round() as i32,
+            y: position.y.round() as i32,
+            button: idx,
+            buttons: st.buttons as i32,
+            mods: ctx.mods,
+        },
+    );
+}
+
 /// Raw device motion — only surfaced while the cursor is grabbed, matching
 /// Wire relative-mouse-mode semantics (xrel/yrel only; x/y stay put).
 pub fn translate_device_event(ctx: &mut Ctx, ev: DeviceEvent) {
-    if let DeviceEvent::MouseMotion { delta } = ev {
+    if let DeviceEvent::PointerMotion { delta } = ev {
         // Relative motion belongs to whichever window owns the pointer grab
         // (only the primary grabs today, but the lookup is handle-agnostic).
         let Some((wid, st)) = ctx
@@ -889,12 +1193,14 @@ pub fn translate_device_event(ctx: &mut Ctx, ev: DeviceEvent) {
 /// 4=X1/back, 5=X2/forward).
 fn wire_button(b: MouseButton) -> i32 {
     match b {
+        // Preserve the established wire order (middle before right); the
+        // remaining numbered buttons map naturally to 6..=32.
         MouseButton::Left => 1,
         MouseButton::Middle => 2,
         MouseButton::Right => 3,
         MouseButton::Back => 4,
         MouseButton::Forward => 5,
-        MouseButton::Other(v) => 5 + v as i32 + 1, // keep distinct from 1..5
+        other => other as i32 + 1,
     }
 }
 
@@ -1005,5 +1311,166 @@ mod tests {
         assert_eq!(needed as usize, path.len() + 1);
         assert_eq!(&out, b"/tm\0");
         assert_eq!(dd_window_drop_path(id, ptr::null_mut(), 0), 0);
+    }
+
+    #[derive(Debug)]
+    struct UriListType;
+
+    impl winit::data_transfer::TransferType for UriListType {
+        fn hint(&self) -> Option<TypeHint> {
+            Some(TypeHint::UriList)
+        }
+
+        fn matches(&self, other: &dyn winit::data_transfer::TransferType) -> bool {
+            other.hint() == Some(TypeHint::UriList)
+        }
+    }
+
+    #[derive(Debug)]
+    struct MockUriData {
+        type_: UriListType,
+        result: Result<Vec<String>, std::io::ErrorKind>,
+    }
+
+    impl winit::data_transfer::TypedData for MockUriData {
+        fn type_(&self) -> &dyn winit::data_transfer::TransferType {
+            &self.type_
+        }
+
+        fn try_read(&self) -> Option<Box<dyn std::io::BufRead>> {
+            None
+        }
+
+        fn try_as_uris(&self) -> std::io::Result<Vec<String>> {
+            match &self.result {
+                Ok(uris) => Ok(uris.clone()),
+                Err(kind) => Err(std::io::Error::new(*kind, "mock transfer")),
+            }
+        }
+
+        fn try_as_string(&self) -> std::io::Result<String> {
+            Ok(String::new())
+        }
+    }
+
+    fn reset_drag_test_state() {
+        clear();
+        drags_guard().clear();
+        drag_fetches_guard().clear();
+    }
+
+    fn mock_uris(uris: &[&str]) -> MockUriData {
+        MockUriData {
+            type_: UriListType,
+            result: Ok(uris.iter().map(|s| (*s).to_owned()).collect()),
+        }
+    }
+
+    fn insert_drag(id: DataTransferId, serial: AsyncRequestSerial, wid: u32, dropped: bool) {
+        drags_guard().insert(
+            id,
+            DragState {
+                wid,
+                paths: None,
+                dropped,
+                fetch_requested: true,
+            },
+        );
+        drag_fetches_guard().insert(serial, id);
+    }
+
+    fn take_drops() -> Vec<(u32, Vec<u8>)> {
+        let mut out = Vec::new();
+        while let Some((wid, ev)) = take() {
+            match ev {
+                Ev::Drop(path) => out.push((wid, path)),
+                other => panic!(
+                    "unexpected queued event while draining drops: {}",
+                    write(wid, other, ptr::null_mut())
+                ),
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn drop_before_data_expands_valid_uris_in_order_once() {
+        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_drag_test_state();
+        let id = DataTransferId::from_raw(10_001);
+        let serial = AsyncRequestSerial::get();
+        insert_drag(id, serial, 9, true);
+
+        handle_drag_data_received(
+            serial,
+            &mock_uris(&[
+                "# an rfc comment that must not poison the list",
+                "file:///tmp/first%20file.txt",
+                "https://example.invalid/not-local",
+                "file:///tmp/unicode-%CE%B1%CE%B2.txt",
+            ]),
+        );
+        let drops = take_drops();
+        assert_eq!(drops.len(), 2);
+        assert_eq!(drops[0].0, 9);
+        assert_eq!(drops[0].1, b"/tmp/first file.txt");
+        assert_eq!(drops[1].1, "/tmp/unicode-αβ.txt".as_bytes());
+
+        // X11 can deliver a broadcast duplicate for the same serial. It is
+        // consumed above and must not duplicate the emitted files.
+        handle_drag_data_received(serial, &mock_uris(&["file:///tmp/first%20file.txt"]));
+        assert!(take_drops().is_empty());
+        assert!(drags_guard().is_empty());
+    }
+
+    #[test]
+    fn data_before_drop_waits_for_drop_completion() {
+        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_drag_test_state();
+        let id = DataTransferId::from_raw(10_002);
+        let serial = AsyncRequestSerial::get();
+        insert_drag(id, serial, 4, false);
+
+        handle_drag_data_received(serial, &mock_uris(&["file:///tmp/preloaded.txt"]));
+        assert!(take_drops().is_empty(), "data alone is not a drop");
+        drags_guard().get_mut(&id).unwrap().dropped = true;
+        complete_drag_if_ready(id);
+        let drops = take_drops();
+        assert_eq!(drops, vec![(4, b"/tmp/preloaded.txt".to_vec())]);
+    }
+
+    #[test]
+    fn wouldblock_keeps_serial_pending_for_later_transfer_data() {
+        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_drag_test_state();
+        let id = DataTransferId::from_raw(10_003);
+        let serial = AsyncRequestSerial::get();
+        insert_drag(id, serial, 2, true);
+
+        handle_drag_data_received(
+            serial,
+            &MockUriData {
+                type_: UriListType,
+                result: Err(std::io::ErrorKind::WouldBlock),
+            },
+        );
+        assert!(take_drops().is_empty());
+        assert!(drag_fetches_guard().contains_key(&serial));
+
+        handle_drag_data_received(serial, &mock_uris(&["file:///tmp/later.txt"]));
+        assert_eq!(take_drops(), vec![(2, b"/tmp/later.txt".to_vec())]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn percent_encoded_non_utf8_unix_path_roundtrips_as_bytes() {
+        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_drag_test_state();
+        let id = DataTransferId::from_raw(10_004);
+        let serial = AsyncRequestSerial::get();
+        insert_drag(id, serial, 3, true);
+
+        handle_drag_data_received(serial, &mock_uris(&["file:///tmp/%FF-report.bin"]));
+        assert_eq!(take_drops(), vec![(3, b"/tmp/\xff-report.bin".to_vec())]);
     }
 }

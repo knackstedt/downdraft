@@ -20,7 +20,8 @@ crate-type = ["cdylib", "rlib"]
 downdraft-native-log = { path = "../../../native-shared/logging" }
 image = "0.25"
 cosmic-text = "0.19"
-winit = "0.30"
+winit = "=0.31.0-beta.3"
+url = "2.5"
 raw-window-handle = "0.6"
 wgpu = "30"
 # Vello GPU raster for html-ui OSR panels — wgpu_shim_vello_render shades an

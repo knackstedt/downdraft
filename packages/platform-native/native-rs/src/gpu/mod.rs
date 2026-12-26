@@ -4040,7 +4040,7 @@ pub extern "C" fn wgpu_shim_queue_on_submitted_work_done(queue: Handle) {
 /// [`create_surface_for_window`].
 pub(crate) fn create_surface_for_window(
     instance: Handle,
-    window: std::sync::Arc<winit::window::Window>,
+    window: std::sync::Arc<dyn winit::window::Window>,
 ) -> Handle {
     if instance.is_null() {
         return ptr::null_mut();

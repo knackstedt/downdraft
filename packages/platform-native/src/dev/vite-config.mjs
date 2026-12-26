@@ -9,7 +9,7 @@
 // resolve aliases derived from the app's tsconfig paths.
 // ============================================================================
 
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, lstatSync, readFileSync } from "node:fs";
 import { createServer as createHttpServer } from "node:http";
 import { builtinModules, createRequire } from "node:module";
 import { dirname, join, relative, resolve } from "node:path";
@@ -207,6 +207,12 @@ if (import.meta.hot) {
   };
 }
 
+export function isInitialScanSymlinkCreate(type, stats, scanStartedAt) {
+  return type === "create"
+    && stats?.isSymbolicLink?.() === true
+    && stats.ctimeMs < scanStartedAt;
+}
+
 /**
  * Update classifier — decides which tier each changed file routes to.
  * Runs inside vite's `hotUpdate` hook for the "native" environment.
@@ -237,6 +243,8 @@ export function nativeHmrPlugin(options) {
 
   const matches = (file, patterns) =>
     patterns.some((p) => file.includes(p));
+
+  let scanStartedAt = Date.now();
 
   // Sibling-app guard: the watcher can see files outside this app (repo
   // watch paths, files vite adds itself). A file inside another app clone
@@ -270,6 +278,7 @@ export function nativeHmrPlugin(options) {
     name: "downdraft-native-hmr",
     apply: "serve",
     configureServer(server) {
+      scanStartedAt = Date.now();
       // The watcher only covers vite's root + graph files. Worker-graph
       // files (never imported by the runner graph) need explicit watch paths.
       if (options.watchPaths?.length) server.watcher.add(options.watchPaths);
@@ -279,6 +288,11 @@ export function nativeHmrPlugin(options) {
       handler(opts) {
         if (this.environment?.name !== "native") return;
         const file = opts.file.replace(/\\/g, "/");
+        if (opts.type === "create") {
+          let stats;
+          try { stats = lstatSync(file); } catch { stats = null; }
+          if (stats && isInitialScanSymlinkCreate(opts.type, stats, scanStartedAt)) return [];
+        }
         if (matches(file, excludePaths)) return undefined;
         if (isForeignAppFile(file)) return undefined;
         if (matches(file, processRestartPaths)) {

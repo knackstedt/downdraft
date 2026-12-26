@@ -19,7 +19,6 @@ use skrifa::instance::{LocationRef, Size};
 use skrifa::outline::{DrawSettings, HintingInstance, OutlinePen};
 use zeno::{Command, Format, Mask as ZenoMask, Origin, Point, Vector};
 
-use crate::Pixmap;
 use crate::atlas::RasterMetrics;
 use crate::mask::FtMask;
 use crate::peniko::FontData;
@@ -129,7 +128,7 @@ pub(crate) fn rasterize(font: &FontData, glyph_id: u32, ppem: f32, x_phase: f32)
             }
         })
         .collect();
-    let pixmap = Arc::new(Pixmap::from_parts(px, w, h));
+    let pixmap = Arc::new(crate::mask::pixmap_from_premul(px, w, h));
 
     Some(FtMask::Mask {
         pixmap,

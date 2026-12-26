@@ -1,6 +1,6 @@
 {
   "git": {
-    "sha1": "c5f889688962ed619cf268b66f514bf185ed58b2"
+    "sha1": "cf0f14776102ec775af61bcdcaac2ab345f4fafb"
   },
   "path_in_vcs": "crates/anyrender_vello_cpu"
 }

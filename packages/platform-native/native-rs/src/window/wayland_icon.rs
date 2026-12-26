@@ -34,7 +34,7 @@ delegate_noop!(State: ignore wl_shm_pool::WlShmPool);
 delegate_noop!(State: ignore wl_buffer::WlBuffer);
 
 pub fn set_toplevel_icon(
-    window: &Window,
+    window: &dyn Window,
     rgba: &[u8],
     width: u32,
     height: u32,

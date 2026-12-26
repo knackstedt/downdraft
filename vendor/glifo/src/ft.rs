@@ -31,7 +31,6 @@ use std::sync::{Mutex, OnceLock};
 
 use freetype_sys as ft;
 
-use crate::Pixmap;
 use crate::atlas::RasterMetrics;
 use crate::mask::FtMask;
 use crate::peniko::FontData;
@@ -274,7 +273,11 @@ pub(crate) fn rasterize(font: &FontData, glyph_id: u32, ppem: f32, x_phase: f32)
             a: v,
         });
     }
-    let pixmap = Arc::new(Pixmap::from_parts(px, bmp.width as u16, bmp.rows as u16));
+    let pixmap = Arc::new(crate::mask::pixmap_from_premul(
+        px,
+        bmp.width as u16,
+        bmp.rows as u16,
+    ));
 
     Some(FtMask::Mask {
         pixmap,
@@ -332,8 +335,16 @@ pub(crate) fn rasterize_lcd(
             });
         }
     }
-    let mask = Arc::new(Pixmap::from_parts(mask_px, cols as u16, bmp.rows as u16));
-    let inv = Arc::new(Pixmap::from_parts(inv_px, cols as u16, bmp.rows as u16));
+    let mask = Arc::new(crate::mask::pixmap_from_premul(
+        mask_px,
+        cols as u16,
+        bmp.rows as u16,
+    ));
+    let inv = Arc::new(crate::mask::pixmap_from_premul(
+        inv_px,
+        cols as u16,
+        bmp.rows as u16,
+    ));
 
     Some(FtMask::Lcd {
         mask,

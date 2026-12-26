@@ -12,7 +12,7 @@ mod highp;
 mod lowp;
 
 use crate::coarse::depth::DepthBuffer;
-use crate::coarse::{CommandBucketer, LayerFillAttrs, RenderCmd, RowState};
+use crate::coarse::{CommandBucketer, RenderCmd, RowState};
 use crate::filter::context::ScratchBuffer;
 use crate::fine::common::gradient::GradientPainter;
 pub(crate) use crate::fine::common::gradient::calculate_t_vals;
@@ -28,6 +28,8 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt::Debug;
 use core::iter;
+use vello_common::TargetInit;
+use vello_common::color::AlphaColor;
 use vello_common::encode::{
     EncodedBlurredRoundedRectangle, EncodedGradient, EncodedImage, EncodedKind, EncodedPaint,
 };
@@ -47,7 +49,9 @@ use vello_common::util::{VecPool, f32_to_u8};
 #[doc(hidden)]
 pub use crate::coarse::PaintFillAttrs;
 #[doc(hidden)]
-pub use crate::util::Span;
+pub use crate::span::Span;
+#[doc(hidden)]
+pub use crate::span::TileAlignedSpan;
 pub use highp::F32Kernel;
 pub use lowp::U8Kernel;
 
@@ -134,25 +138,36 @@ pub(crate) fn u8_to_f32<S: Simd>(val: u8x16<S>) -> f32x16<S> {
     let simd = val.simd;
     let zeroes = u8x16::splat(simd, 0);
 
-    let zip1 = simd.zip_high_u8x16(val, zeroes);
-    let zip2 = simd.zip_low_u8x16(val, zeroes);
+    #[cfg(target_endian = "little")]
+    let (p1, p2, p3, p4) = {
+        let lo = simd.zip_low_u8x16(val, zeroes);
+        let hi = simd.zip_high_u8x16(val, zeroes);
 
-    let p1 = simd
-        .zip_low_u8x16(zip2, zeroes)
-        .bitcast::<u32x4<S>>()
-        .to_float::<f32x4<S>>();
-    let p2 = simd
-        .zip_high_u8x16(zip2, zeroes)
-        .bitcast::<u32x4<S>>()
-        .to_float::<f32x4<S>>();
-    let p3 = simd
-        .zip_low_u8x16(zip1, zeroes)
-        .bitcast::<u32x4<S>>()
-        .to_float::<f32x4<S>>();
-    let p4 = simd
-        .zip_high_u8x16(zip1, zeroes)
-        .bitcast::<u32x4<S>>()
-        .to_float::<f32x4<S>>();
+        (
+            simd.zip_low_u8x16(lo, zeroes),
+            simd.zip_high_u8x16(lo, zeroes),
+            simd.zip_low_u8x16(hi, zeroes),
+            simd.zip_high_u8x16(hi, zeroes),
+        )
+    };
+
+    #[cfg(target_endian = "big")]
+    let (p1, p2, p3, p4) = {
+        let lo = simd.zip_low_u8x16(zeroes, val);
+        let hi = simd.zip_high_u8x16(zeroes, val);
+
+        (
+            simd.zip_low_u8x16(zeroes, lo),
+            simd.zip_high_u8x16(zeroes, lo),
+            simd.zip_low_u8x16(zeroes, hi),
+            simd.zip_high_u8x16(zeroes, hi),
+        )
+    };
+
+    let p1 = p1.bitcast::<u32x4<S>>().to_float::<f32x4<S>>();
+    let p2 = p2.bitcast::<u32x4<S>>().to_float::<f32x4<S>>();
+    let p3 = p3.bitcast::<u32x4<S>>().to_float::<f32x4<S>>();
+    let p4 = p4.bitcast::<u32x4<S>>().to_float::<f32x4<S>>();
 
     simd.combine_f32x8(simd.combine_f32x4(p1, p2), simd.combine_f32x4(p3, p4))
 }
@@ -458,14 +473,29 @@ pub(crate) fn rasterize_region<S: Simd, T: FineKernel<S>>(
     region: &mut Region<'_>,
     bucketer: &CommandBucketer,
     resources: FineResources<'_>,
-    unpack_dest: bool,
+    mut target_init: TargetInit<PremulColor>,
+    root_is_blend_target: bool,
 ) {
     let scene_y = region.row_idx as u16 * Tile::HEIGHT;
     let row = &bucketer.rows()[region.row_idx];
-    let span = Span::new(0, region.width());
+    let span = Span::new(0, region.width()).tile_aligned();
 
     fine.set_row_y(scene_y);
     depth.clear();
+
+    let has_cmds = !row.depth_cmds.is_empty() || !row.render_cmds.is_empty();
+    let isolate_bg = root_is_blend_target
+        && has_cmds
+        && match target_init {
+            TargetInit::SrcOver => true,
+            TargetInit::Clear(color) => !color.is_transparent(),
+        };
+    if isolate_bg {
+        fine.init_uncovered_range(span, region, target_init, depth);
+        fine.push_buf(None);
+
+        target_init = TargetInit::Clear(PremulColor::from_alpha_color(AlphaColor::TRANSPARENT));
+    }
 
     // Render depth-buffer commands front-to-back, with depth-buffer read and write.
     for &cmd in row.depth_cmds.iter().rev() {
@@ -477,12 +507,17 @@ pub(crate) fn rasterize_region<S: Simd, T: FineKernel<S>>(
         });
     }
 
-    // Clear any regions in the fine buffer that haven't been filled with an opaque fill.
-    fine.init_uncovered_range(span, region, unpack_dest, depth);
+    // Initialize any regions in the fine buffer that haven't been filled with an opaque fill.
+    fine.init_uncovered_range(span, region, target_init, depth);
 
     // Render the main commands back-to-front, with depth-buffer read.
     for cmd in &row.render_cmds {
         fine.run_cmd(*cmd, bucketer, row, scene_y, resources, depth);
+    }
+
+    if isolate_bg {
+        fine.layer_fill(scene_y, span, BlendMode::default(), 1.0, None, None);
+        fine.pop_buf();
     }
 
     // Pack the composited result back into the pixmap.
@@ -497,7 +532,7 @@ pub struct Fine<S: Simd, T: FineKernel<S>> {
     simd: S,
     // TODO: If we make sure that strips never exceed the viewport, we can delete this.
     /// Pixel span covered by the blend buffers.
-    buffer_span: Span,
+    buffer_span: TileAlignedSpan,
     /// Stack of blend buffers for managing layers and composition.
     ///
     /// Each layer pushes a new buffer onto this stack, and layers are composited
@@ -524,7 +559,7 @@ impl<S: Simd, T: FineKernel<S>> Fine<S, T> {
         let scratch_len = usize::from(buffer_width) * TILE_HEIGHT_COMPONENTS;
         Self {
             simd,
-            buffer_span: Span::new(0, buffer_width),
+            buffer_span: TileAlignedSpan::try_from(Span::new(0, buffer_width)).unwrap(),
             blend_buffers: vec![vec![T::Numeric::ZERO; scratch_len]],
             buffer_pool: VecPool::new(false),
             paint_buf: Vec::new(),
@@ -542,7 +577,7 @@ impl<S: Simd, T: FineKernel<S>> Fine<S, T> {
         self.origin = paint_offset;
     }
 
-    fn scratch_range(span: Span) -> core::ops::Range<usize> {
+    fn scratch_range(span: TileAlignedSpan) -> core::ops::Range<usize> {
         let start = usize::from(span.pixel_x()) * TILE_HEIGHT_COMPONENTS;
         let len = usize::from(span.pixel_width()) * TILE_HEIGHT_COMPONENTS;
         start..start + len
@@ -555,29 +590,80 @@ impl<S: Simd, T: FineKernel<S>> Fine<S, T> {
     // a certain range of pixels is already filled with an opaque paint. Therefore, we only
     // need to clear (or unpack) the parts that are not covered by such a paint.
     /// Initialize every range in the buffer that has not been filled yet
-    /// with a solid paint.
-    ///
-    /// In case [`ComositeMode::SrcOver`] was chosen, it will be initialized with
-    /// the pixels from the user-supplied pixmap. Otherwise, the range will simply be zeroed.
+    /// with a paint.
     fn init_uncovered_range(
         &mut self,
-        scratch_span: Span,
+        scratch_span: TileAlignedSpan,
         region: &mut Region<'_>,
-        use_src_over: bool,
+        target_init: TargetInit<PremulColor>,
         depth: &DepthBuffer,
     ) {
-        depth.for_each_unset_run(scratch_span, |span| {
-            let x = span.pixel_x();
-            let end = span.pixel_end();
-
-            if use_src_over {
-                let mut region = region.sub_span(x, end - x);
-                self.unpack(x, &mut region);
-            } else {
-                self.blend_buffers[0][Self::scratch_range(Span::new(x, end - x))]
-                    .fill(T::Numeric::ZERO);
+        match target_init {
+            TargetInit::SrcOver => {
+                depth.for_each_unset_run(
+                    scratch_span,
+                    #[inline]
+                    |span| {
+                        if let Some(span) = span
+                            .as_span()
+                            // The pixmap we load from does not necessarily have a width that is
+                            // a multiple of the tile width! We therefore clamp and leave any
+                            // tail in the blend buffer uninitialized.
+                            .intersect(Span::new(0, region.width()))
+                        {
+                            let mut region = region.sub_span(span.pixel_x(), span.pixel_width());
+                            self.unpack(span.pixel_x(), &mut region);
+                        }
+                    },
+                );
             }
-        });
+            // We can hint the compiler to lower this into a memory-zeroing operation,
+            // hence why we handle this case explicitly.
+            TargetInit::Clear(color) if color.is_transparent() => {
+                depth.for_each_unset_run(
+                    scratch_span,
+                    #[inline]
+                    |span| {
+                        let range = Self::scratch_range(span);
+                        self.blend_buffers.last_mut().unwrap()[range].fill(T::Numeric::ZERO);
+                    },
+                );
+            }
+            TargetInit::Clear(color) => {
+                let color = T::extract_color(color);
+                depth.for_each_unset_run(
+                    scratch_span,
+                    #[inline]
+                    |span| {
+                        let range = Self::scratch_range(span);
+                        T::copy_solid(
+                            self.simd,
+                            &mut self.blend_buffers.last_mut().unwrap()[range],
+                            color,
+                        );
+                    },
+                );
+            }
+        }
+    }
+
+    fn push_buf(&mut self, span: Option<TileAlignedSpan>) {
+        let mut buf = self.buffer_pool.take();
+        // Reused vectors will retain their length, so in most cases this
+        // will be a no-op.
+        buf.resize(self.blend_buffers[0].len(), T::Numeric::ZERO);
+
+        // Instead of always zeroing out the whole buffer, only zero the
+        // row-local span that will be read when compositing this layer.
+        if let Some(span) = span.and_then(|span| span.intersect(self.buffer_span)) {
+            buf[Self::scratch_range(span)].fill(T::Numeric::ZERO);
+        }
+        self.blend_buffers.push(buf);
+    }
+
+    fn pop_buf(&mut self) {
+        let popped = self.blend_buffers.pop().unwrap();
+        self.buffer_pool.submit(popped);
     }
 
     /// Writes the current buffer contents to the output row.
@@ -628,7 +714,7 @@ impl<S: Simd, T: FineKernel<S>> Fine<S, T> {
                     return;
                 };
 
-                let paint_fill = |fine: &mut Self, span: Span| {
+                let paint_fill = |fine: &mut Self, span: TileAlignedSpan| {
                     let alphas = cmd.alpha_idx().map(|alpha_idx| {
                         let alpha_offset = alpha_idx as usize
                             + usize::from(span.pixel_x() - cmd.span.pixel_x())
@@ -650,23 +736,8 @@ impl<S: Simd, T: FineKernel<S>> Fine<S, T> {
                     paint_fill(self, span);
                 }
             }
-            RenderCmd::PushBuf(span) => {
-                let mut buf = self.buffer_pool.take();
-                // Reused vectors will retain their length, so in most cases this
-                // will be a no-op.
-                buf.resize(self.blend_buffers[0].len(), T::Numeric::ZERO);
-
-                // Instead of always zeroing out the whole buffer, only zero the
-                // row-local span that will be read when compositing this layer.
-                if let Some(span) = span.and_then(|span| span.intersect(self.buffer_span)) {
-                    buf[Self::scratch_range(span)].fill(T::Numeric::ZERO);
-                }
-                self.blend_buffers.push(buf);
-            }
-            RenderCmd::PopBuf => {
-                let popped = self.blend_buffers.pop().unwrap();
-                self.buffer_pool.submit(popped);
-            }
+            RenderCmd::PushBuf(span) => self.push_buf(span),
+            RenderCmd::PopBuf => self.pop_buf(),
             RenderCmd::LayerFill(cmd) => {
                 let Some(span) = cmd.span.intersect(self.buffer_span) else {
                     return;
@@ -675,7 +746,7 @@ impl<S: Simd, T: FineKernel<S>> Fine<S, T> {
                 let attrs = &bucketer.layer_fill_attrs[cmd.attrs_idx as usize];
                 let alpha_buffer = resources.alpha_buffers[attrs.thread_idx as usize];
 
-                let layer_fill = |fine: &mut Self, span: Span| {
+                let layer_fill = |fine: &mut Self, span: TileAlignedSpan| {
                     let alphas = cmd.alpha_idx().map(|alpha_idx| {
                         let alpha_offset = alpha_idx as usize
                             + usize::from(span.pixel_x() - cmd.span.pixel_x())
@@ -683,7 +754,14 @@ impl<S: Simd, T: FineKernel<S>> Fine<S, T> {
                         &alpha_buffer[alpha_offset..]
                     });
 
-                    fine.layer_fill(row_y, span, attrs, alphas);
+                    fine.layer_fill(
+                        row_y,
+                        span,
+                        attrs.blend_mode,
+                        attrs.opacity,
+                        attrs.mask.as_ref(),
+                        alphas,
+                    );
                 };
 
                 // Same as for paint fills.
@@ -698,7 +776,7 @@ impl<S: Simd, T: FineKernel<S>> Fine<S, T> {
         }
     }
 
-    fn opacity(&mut self, span: Span, opacity: f32) {
+    fn opacity(&mut self, span: TileAlignedSpan, opacity: f32) {
         let target = self.blend_buffers.last_mut().unwrap();
         let target = &mut target[Self::scratch_range(span)];
 
@@ -712,7 +790,7 @@ impl<S: Simd, T: FineKernel<S>> Fine<S, T> {
         );
     }
 
-    fn mask(&mut self, row_y: u16, span: Span, mask: &Mask) {
+    fn mask(&mut self, row_y: u16, span: TileAlignedSpan, mask: &Mask) {
         let x = span.pixel_x();
         let width = span.pixel_width();
         let target = self.blend_buffers.last_mut().unwrap();
@@ -751,14 +829,16 @@ impl<S: Simd, T: FineKernel<S>> Fine<S, T> {
     fn layer_fill(
         &mut self,
         row_y: u16,
-        span: Span,
-        attrs: &LayerFillAttrs,
+        span: TileAlignedSpan,
+        blend_mode: BlendMode,
+        opacity: f32,
+        mask: Option<&Mask>,
         alphas: Option<&[u8]>,
     ) {
-        if attrs.opacity != 1.0 {
-            self.opacity(span, attrs.opacity);
+        if opacity != 1.0 {
+            self.opacity(span, opacity);
         }
-        if let Some(mask) = attrs.mask.as_ref() {
+        if let Some(mask) = mask {
             self.mask(row_y, span, mask);
         }
 
@@ -769,7 +849,7 @@ impl<S: Simd, T: FineKernel<S>> Fine<S, T> {
         let source = &mut source[range.clone()];
         let target = &mut target[range];
 
-        if attrs.blend_mode == BlendMode::default() {
+        if blend_mode == BlendMode::default() {
             T::alpha_composite_buffer(self.simd, target, source, alphas);
         } else {
             T::blend(
@@ -780,7 +860,7 @@ impl<S: Simd, T: FineKernel<S>> Fine<S, T> {
                 source
                     .chunks_exact(T::Composite::LENGTH)
                     .map(|s| T::Composite::from_slice(self.simd, s)),
-                attrs.blend_mode,
+                blend_mode,
                 alphas,
                 None,
             );
@@ -790,7 +870,7 @@ impl<S: Simd, T: FineKernel<S>> Fine<S, T> {
     #[doc(hidden)]
     pub fn paint_fill(
         &mut self,
-        span: Span,
+        span: TileAlignedSpan,
         attrs: &PaintFillAttrs,
         resources: FineResources<'_>,
         alphas: Option<&[u8]>,
@@ -808,7 +888,7 @@ impl<S: Simd, T: FineKernel<S>> Fine<S, T> {
 
     fn solid_fill(
         &mut self,
-        span: Span,
+        span: TileAlignedSpan,
         color: PremulColor,
         attrs: &PaintFillAttrs,
         alphas: Option<&[u8]>,
@@ -847,7 +927,7 @@ impl<S: Simd, T: FineKernel<S>> Fine<S, T> {
 
     fn indexed_fill(
         &mut self,
-        span: Span,
+        span: TileAlignedSpan,
         paint_index: usize,
         attrs: &PaintFillAttrs,
         resources: FineResources<'_>,
@@ -1003,6 +1083,9 @@ impl<S: Simd, T: FineKernel<S>> Fine<S, T> {
                         .image_resolver
                         .resolve(*id)
                         .unwrap_or_else(|| panic!("Image {:?} not found in registry", id)),
+                    ImageSource::ExternalTexture { .. } => {
+                        unimplemented!("External textures are not supported by `vello_cpu`")
+                    }
                 };
                 let tint = image.tint.as_ref();
 
@@ -1062,9 +1145,6 @@ impl<S: Simd, T: FineKernel<S>> Fine<S, T> {
                         );
                     }
                 }
-            }
-            EncodedPaint::ExternalTexture(_) => {
-                unimplemented!("External textures are not supported by `vello_cpu`")
             }
         }
     }
@@ -1165,26 +1245,15 @@ pub(crate) struct ShaderResultF32<S: Simd> {
 impl<S: Simd> ShaderResultF32<S> {
     /// Convert from planar format to interleaved RGBA format.
     ///
-    /// Returns two f32x16 vectors containing 8 pixels (4 RGBA components each)
-    /// with channels interleaved in the standard RGBA order.
+    /// Returns two sets of four f32x4 vectors containing 8 pixels (4 RGBA components each),
     #[inline(always)]
-    pub(crate) fn get(&self) -> (f32x16<S>, f32x16<S>) {
+    pub(crate) fn get(&self) -> [[f32x4<S>; 4]; 2] {
         let (r_1, r_2) = self.r.simd.split_f32x8(self.r);
         let (g_1, g_2) = self.g.simd.split_f32x8(self.g);
         let (b_1, b_2) = self.b.simd.split_f32x8(self.b);
         let (a_1, a_2) = self.a.simd.split_f32x8(self.a);
 
-        let first = self.r.simd.combine_f32x8(
-            self.r.simd.combine_f32x4(r_1, g_1),
-            self.r.simd.combine_f32x4(b_1, a_1),
-        );
-
-        let second = self.r.simd.combine_f32x8(
-            self.r.simd.combine_f32x4(r_2, g_2),
-            self.r.simd.combine_f32x4(b_2, a_2),
-        );
-
-        (first, second)
+        [[r_1, g_1, b_1, a_1], [r_2, g_2, b_2, a_2]]
     }
 }
 

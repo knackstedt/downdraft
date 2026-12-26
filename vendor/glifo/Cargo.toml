@@ -11,9 +11,9 @@
 
 [package]
 edition = "2024"
-rust-version = "1.88"
+rust-version = "1.89"
 name = "glifo"
-version = "0.2.0"
+version = "0.4.0"
 build = false
 autolib = false
 autobins = false
@@ -143,7 +143,7 @@ default-features = false
 version = "1.15.1"
 
 [dependencies.vello_common]
-version = "0.1.0"
+version = "0.3.0"
 default-features = false
 
 [lints.clippy]
@@ -187,3 +187,12 @@ unused_import_braces = "warn"
 unused_lifetimes = "warn"
 unused_macro_rules = "warn"
 unused_qualifications = "warn"
+
+[lints.rust.unexpected_cfgs]
+level = "warn"
+priority = 0
+check-cfg = [
+    "cfg(disable_dispatch_sse4_2)",
+    "cfg(disable_dispatch_avx2)",
+    "cfg(disable_dispatch_avx512)",
+]

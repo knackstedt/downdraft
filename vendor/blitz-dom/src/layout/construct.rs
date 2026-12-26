@@ -1,6 +1,5 @@
 use blitz_traits::node_id::NodeId;
 use core::str;
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use markup5ever::{QualName, local_name, ns};
@@ -11,10 +10,9 @@ use parley::{
 use style::{
     computed_values::position::T as PositionProperty,
     data::ElementData as StyloElementData,
-    properties::ComputedValues,
     shared_lock::StylesheetGuards,
     values::{
-        computed::{Content, ContentItem, Display, Float, TextTransform, font::LineHeight},
+        computed::{Content, ContentItem, Display, Float},
         specified::box_::{DisplayInside, DisplayOutside},
     },
 };
@@ -22,8 +20,9 @@ use thin_vec::ThinVec;
 
 use crate::{
     BaseDocument, ElementData, Node, NodeData,
-    font_metrics::normal_line_height,
-    layout::damage::{CONSTRUCT_BOX, CONSTRUCT_DESCENDENT, CONSTRUCT_FC},
+    layout::damage::{
+        CONSTRUCT_BOX, CONSTRUCT_DESCENDENT, CONSTRUCT_FC, sort_layout_children_by_order,
+    },
     node::{
         ListItemLayout, ListItemLayoutPosition, Marker, NodeFlags, NodeKind, SpecialElementData,
         TextBrush, TextInputData, TextLayout,
@@ -35,8 +34,9 @@ use crate::{
 use super::{
     damage::ALL_DAMAGE,
     list::{BULLET_FONT_FAMILY, collect_list_item_children},
-    replaced::is_replaced_element,
+    replaced::is_inline_box_element,
     table::build_table_context,
+    text_transform::{CaseTransform, TextTransformer},
 };
 
 const DUMMY_NAME: QualName = qual_name!("div", html);
@@ -94,7 +94,7 @@ impl LayoutChildren {
         fn block_is_only_whitespace(doc: &BaseDocument, node_id: NodeId) -> bool {
             for child_id in doc.nodes[node_id].children.iter().copied() {
                 let child = &doc.nodes[child_id];
-                if !child.is_whitespace_node() {
+                if !child.is_collapsible_whitespace_node() {
                     return false;
                 }
             }
@@ -265,7 +265,7 @@ fn push_hoisted_children_and_pseudos(
     let children = std::mem::take(&mut doc.nodes[container_node_id].children);
     for child_id in children.iter().copied() {
         let child = &doc.nodes[child_id];
-        if child.data.kind() == NodeKind::Comment || child.is_whitespace_node() {
+        if child.data.kind() == NodeKind::Comment || child.is_collapsible_whitespace_node() {
             continue;
         }
         push_hoisted_child(doc, child_id, out, wrap);
@@ -286,80 +286,6 @@ fn push_non_whitespace_children_and_pseudos(layout_children: &mut ThinVec<NodeId
     }));
     if let Some(after) = node.after() {
         layout_children.push(after);
-    }
-}
-
-/// Resolve the used `line-height` (in CSS px) of an element. `normal` is resolved
-/// from the metrics of the element's first available font.
-fn resolve_line_height(font_ctx: &mut FontContext, style: &ComputedValues, scale: f32) -> f32 {
-    let font = style.get_font();
-    let font_size = font.font_size.used_size.0.px();
-    match font.line_height {
-        LineHeight::Normal => {
-            normal_line_height(font_ctx, font, font_size, scale).unwrap_or(font_size * 1.2)
-        }
-        LineHeight::Number(num) => font_size * num.0,
-        LineHeight::Length(value) => value.0.px(),
-    }
-}
-
-/// Whether an inline-level element is laid out as a Parley style span (as opposed
-/// to an atomic inline box) within an inline formatting context.
-fn is_inline_style_span(element_data: &ElementData) -> bool {
-    let tag_name = &element_data.name.local;
-    !(is_replaced_element(tag_name)
-        || *tag_name == local_name!("input")
-        || *tag_name == local_name!("textarea")
-        || *tag_name == local_name!("button")
-        || *tag_name == local_name!("br"))
-}
-
-/// Iterate a node's `::before` pseudo, children and `::after` pseudo, in tree order.
-fn children_and_pseudos(node: &Node) -> impl Iterator<Item = NodeId> + '_ {
-    node.before()
-        .into_iter()
-        .chain(node.children.iter().copied())
-        .chain(node.after())
-}
-
-/// Pre-compute the used line-height of every inline style span within an inline
-/// formatting context, floored by the line-height of the inline context's root.
-/// See https://www.w3.org/TR/CSS21/visudet.html#line-height
-///
-/// This has to happen before the Parley `TreeBuilder` is created as the builder
-/// holds a mutable borrow of the `FontContext`.
-fn collect_span_line_heights(
-    nodes: &crate::NodeTree,
-    font_ctx: &mut FontContext,
-    node_id: NodeId,
-    root_line_height: f32,
-    scale: f32,
-    out: &mut HashMap<NodeId, f32>,
-) {
-    let node = &nodes[node_id];
-    let (NodeData::Element(element_data) | NodeData::AnonymousBlock(element_data)) = &node.data
-    else {
-        return;
-    };
-
-    let display = node.display_style().unwrap_or(Display::inline());
-    match (display.outside(), display.inside()) {
-        (DisplayOutside::None, DisplayInside::Contents) => {
-            for child_id in node.children.iter().copied() {
-                collect_span_line_heights(nodes, font_ctx, child_id, root_line_height, scale, out);
-            }
-        }
-        (DisplayOutside::Inline, DisplayInside::Flow) if is_inline_style_span(element_data) => {
-            if let Some(style) = node.primary_styles() {
-                let line_height =
-                    resolve_line_height(font_ctx, &style, scale).max(root_line_height);
-                out.insert(node_id, line_height);
-            }
-            for child_id in children_and_pseudos(node) {
-                collect_span_line_heights(nodes, font_ctx, child_id, root_line_height, scale, out);
-            }
-        }
-        _ => {}
     }
 }
 
@@ -425,9 +351,7 @@ fn classify_flow_children(
         // Unwraps on Text and SVG nodes
         let style = child.primary_styles();
         let style = style.as_ref();
-        let display = style
-            .map(|s| s.clone_display())
-            .unwrap_or(Display::inline());
+        let display = child.display_style().unwrap_or(Display::inline());
         if matches!(display.inside(), DisplayInside::Contents) {
             // Transparent for box generation: the contents node casts
             // no vote itself — its children decide.
@@ -442,8 +366,8 @@ fn classify_flow_children(
                 .unwrap_or(PositionProperty::Static);
             let float = style.map(|s| s.clone_float()).unwrap_or(Float::None);
 
-            // Ignore nodes that are entirely whitespace
-            if child.is_whitespace_node() {
+            // Ignore nodes whose whitespace is entirely collapsed away
+            if child.is_collapsible_whitespace_node() {
                 continue;
             }
 
@@ -535,14 +459,7 @@ fn collect_layout_children_with_wrap(
 
         #[cfg(feature = "svg")]
         if matches!(tag_name, "svg") {
-            let mut outer_html = doc.get_node(container_node_id).unwrap().outer_html();
-
-            // HACK: usvg fails to parse SVGs that don't have the SVG xmlns set. So inject it
-            // if the generated source doesn't have it.
-            if !outer_html.contains("xmlns") {
-                outer_html =
-                    outer_html.replace("<svg", "<svg xmlns=\"http://www.w3.org/2000/svg\"");
-            }
+            let outer_html = doc.get_node(container_node_id).unwrap().svg_source();
 
             // Remove contruction damage from subtree
             doc.iter_subtree_mut(container_node_id, |id: NodeId, doc: &mut BaseDocument| {
@@ -582,7 +499,7 @@ fn collect_layout_children_with_wrap(
                 el.attr_parsed(local_name!("reversed")).unwrap_or(false),
             )
         } else {
-            (1, false)
+            (0, false)
         };
         collect_list_item_children(doc, &mut index, reversed, container_node_id);
     }
@@ -630,19 +547,22 @@ fn collect_layout_children_with_wrap(
                 });
 
             if !has_text_node_or_contents {
-                return push_non_whitespace_children_and_pseudos(
+                push_non_whitespace_children_and_pseudos(
                     &mut out.children,
                     &doc.nodes[container_node_id],
                 );
+            } else {
+                collect_complex_layout_children(
+                    doc,
+                    container_node_id,
+                    out,
+                    true,
+                    text_item_needs_wrap,
+                );
             }
 
-            collect_complex_layout_children(
-                doc,
-                container_node_id,
-                out,
-                true,
-                text_item_needs_wrap,
-            );
+            // Flex/grid items are laid out in order-modified document order.
+            sort_layout_children_by_order(&doc.nodes, &mut out.children);
         }
 
         DisplayInside::Table => {
@@ -939,12 +859,25 @@ fn create_text_editor(doc: &mut BaseDocument, input_element_id: NodeId, is_multi
         .as_ref()
         .map(|s| stylo_to_parley::style(node.id, s))
         .unwrap_or_default();
+    let alignment = node
+        .primary_styles()
+        .map(|s| stylo_to_parley::text_align(s.clone_text_align()))
+        .unwrap_or(parley::layout::Alignment::Start);
+    let base_direction = node
+        .primary_styles()
+        .map(|s| stylo_to_parley::base_direction(s.clone_direction(), s.clone_unicode_bidi()))
+        .unwrap_or(parley::BaseDirection::Auto);
 
+    let initial_text = if is_multiline {
+        node.text_content()
+    } else {
+        node.attr(local_name!("value")).unwrap_or("").to_string()
+    };
     let element = &mut node.data.downcast_element_mut().unwrap();
     if !matches!(element.special_data, SpecialElementData::TextInput(_)) {
         let mut text_input_data = TextInputData::new(is_multiline);
         let editor = &mut text_input_data.editor;
-        editor.set_text(element.attr(local_name!("value")).unwrap_or(""));
+        editor.set_text(&initial_text);
         element.special_data = SpecialElementData::TextInput(text_input_data);
     }
 
@@ -958,9 +891,25 @@ fn create_text_editor(doc: &mut BaseDocument, input_element_id: NodeId, is_multi
 
     let styles = editor.edit_styles();
     styles.retain(|_| false);
+    styles.insert(StyleProperty::FontFamily(parley_style.font_family));
     styles.insert(StyleProperty::FontSize(parley_style.font_size));
+    styles.insert(StyleProperty::FontWidth(parley_style.font_width));
+    styles.insert(StyleProperty::FontStyle(parley_style.font_style));
+    styles.insert(StyleProperty::FontWeight(parley_style.font_weight));
+    styles.insert(StyleProperty::FontVariations(parley_style.font_variations));
+    styles.insert(StyleProperty::FontFeatures(parley_style.font_features));
     styles.insert(StyleProperty::LineHeight(parley_style.line_height));
+    styles.insert(StyleProperty::WordSpacing(parley_style.word_spacing));
+    styles.insert(StyleProperty::LetterSpacing(parley_style.letter_spacing));
+    styles.insert(StyleProperty::WordBreak(parley_style.word_break));
+    styles.insert(StyleProperty::OverflowWrap(parley_style.overflow_wrap));
+    styles.insert(StyleProperty::TextWrapMode(parley_style.text_wrap_mode));
+    styles.insert(StyleProperty::WhiteSpaceCollapse(
+        parley_style.white_space_collapse,
+    ));
     styles.insert(StyleProperty::Brush(parley_style.brush));
+    editor.set_alignment(alignment);
+    editor.set_base_direction(base_direction);
 
     editor.refresh_layout(&mut doc.font_ctx.lock().unwrap(), &mut doc.layout_ctx);
 }
@@ -1052,11 +1001,7 @@ pub(crate) fn find_inline_layout_embedded_boxes(
                     (DisplayOutside::Inline, DisplayInside::Flow) => {
                         let tag_name = &element_data.name.local;
 
-                        if is_replaced_element(tag_name)
-                            || *tag_name == local_name!("input")
-                            || *tag_name == local_name!("textarea")
-                            || *tag_name == local_name!("button")
-                        {
+                        if is_inline_box_element(tag_name) {
                             layout_children.push(node_id);
                         } else if *tag_name == local_name!("br") {
                             node.remove_damage(CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);
@@ -1102,47 +1047,27 @@ pub(crate) fn build_inline_layout_into(
             .and_then(|parent_id| nodes[parent_id].primary_styles())
     });
 
-    let mut parley_style = root_node_style
+    let parley_style = root_node_style
         .as_ref()
         .map(|s| stylo_to_parley::style(inline_context_root_node_id, s))
-        .unwrap_or_default();
-
-    // The line-height of the inline context's root (the "strut"). `normal` is resolved
-    // against the root's first available font rather than per-run by Parley, so that
-    // fallback fonts don't change the line height.
-    let root_line_height = root_node_style
-        .as_deref()
-        .map(|s| resolve_line_height(font_ctx, s, scale))
-        .unwrap_or(parley_style.font_size * 1.2);
-    parley_style.line_height = parley::LineHeight::Absolute(root_line_height);
-
-    let mut span_line_heights = HashMap::new();
-    for child_id in children_and_pseudos(root_node) {
-        collect_span_line_heights(
-            nodes,
-            font_ctx,
-            child_id,
-            root_line_height,
-            scale,
-            &mut span_line_heights,
-        );
-    }
+        .unwrap_or_else(|| parley::TextStyle {
+            white_space_collapse: WhiteSpaceCollapse::Collapse,
+            ..Default::default()
+        });
 
     // Create a parley tree builder
     let mut builder = layout_ctx.tree_builder(font_ctx, scale, true, &parley_style);
-
-    // Set whitespace collapsing mode
-    let collapse_mode = root_node_style
-        .as_ref()
-        .map(|s| s.get_inherited_text().white_space_collapse)
-        .map(stylo_to_parley::white_space_collapse)
-        .unwrap_or(WhiteSpaceCollapse::Collapse);
-    builder.set_white_space_mode(collapse_mode);
+    if let Some(style) = root_node_style.as_deref() {
+        builder.set_base_direction(stylo_to_parley::base_direction(
+            style.clone_direction(),
+            style.clone_unicode_bidi(),
+        ));
+    }
 
     let text_transform = root_node_style
-        .as_ref()
-        .map(|s| s.clone_text_transform() & TextTransform::CASE_TRANSFORMS)
-        .unwrap_or(TextTransform::NONE);
+        .as_deref()
+        .map(|s| CaseTransform::from_style(s))
+        .unwrap_or(CaseTransform::NONE);
 
     // Render position-inside list items
     if let Some(ListItemLayout {
@@ -1167,38 +1092,35 @@ pub(crate) fn build_inline_layout_into(
             Marker::String(str) => builder.push_text(str),
         }
     };
+    // The marker is a separate box, so words in the content don't continue from it.
+    let mut text_transformer = TextTransformer::default();
+    text_transformer.word_break(&builder);
 
     if let Some(before_id) = root_node.before() {
         build_inline_layout_recursive(
             &mut builder,
+            &mut text_transformer,
             nodes,
-            inline_context_root_node_id,
             before_id,
-            collapse_mode,
-            text_transform,
-            &span_line_heights,
+            &text_transform,
         );
     }
     for child_id in root_node.children.iter().copied() {
         build_inline_layout_recursive(
             &mut builder,
+            &mut text_transformer,
             nodes,
-            inline_context_root_node_id,
             child_id,
-            collapse_mode,
-            text_transform,
-            &span_line_heights,
+            &text_transform,
         );
     }
     if let Some(after_id) = root_node.after() {
         build_inline_layout_recursive(
             &mut builder,
+            &mut text_transformer,
             nodes,
-            inline_context_root_node_id,
             after_id,
-            collapse_mode,
-            text_transform,
-            &span_line_heights,
+            &text_transform,
         );
     }
 
@@ -1207,31 +1129,19 @@ pub(crate) fn build_inline_layout_into(
 
     fn build_inline_layout_recursive(
         builder: &mut TreeBuilder<TextBrush>,
+        text_transformer: &mut TextTransformer,
         nodes: &crate::NodeTree,
-        parent_id: NodeId,
         node_id: NodeId,
-        collapse_mode: WhiteSpaceCollapse,
-        parent_text_transform: TextTransform,
-        span_line_heights: &HashMap<NodeId, f32>,
+        parent_text_transform: &CaseTransform,
     ) {
         let node = &nodes[node_id];
-
-        // Set layout_parent for node.
-        node.layout_parent.set(Some(parent_id));
 
         let style = node.primary_styles();
         let style = style.as_ref();
 
-        // Set whitespace collapsing mode
-        let collapse_mode = style
-            .map(|s| s.clone_white_space_collapse())
-            .map(stylo_to_parley::white_space_collapse)
-            .unwrap_or(collapse_mode);
-        builder.set_white_space_mode(collapse_mode);
-
         let text_transform = style
-            .map(|s| s.clone_text_transform() & TextTransform::CASE_TRANSFORMS)
-            .unwrap_or(TextTransform::NONE);
+            .map(|s| CaseTransform::from_style(s))
+            .unwrap_or(CaseTransform::NONE);
 
         match &node.data {
             NodeData::Element(element_data) | NodeData::AnonymousBlock(element_data) => {
@@ -1260,27 +1170,42 @@ pub(crate) fn build_inline_layout_into(
                         // node.remove_damage(CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);
                     }
                     (DisplayOutside::None, DisplayInside::Contents) => {
+                        let whitespace = style.map(|s| {
+                            [
+                                parley::StyleProperty::WhiteSpaceCollapse(
+                                    stylo_to_parley::white_space_collapse(
+                                        s.clone_white_space_collapse(),
+                                    ),
+                                ),
+                                parley::StyleProperty::TextWrapMode(
+                                    stylo_to_parley::text_wrap_mode(s.clone_text_wrap_mode()),
+                                ),
+                            ]
+                        });
+                        builder.push_style_modification_span(
+                            whitespace
+                                .as_ref()
+                                .map_or(&[][..], |styles| styles.as_slice()),
+                        );
                         for child_id in node.children.iter().copied() {
                             // node.remove_damage(CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);
                             build_inline_layout_recursive(
                                 builder,
+                                text_transformer,
                                 nodes,
-                                parent_id,
                                 child_id,
-                                collapse_mode,
-                                text_transform,
-                                span_line_heights,
+                                &text_transform,
                             );
                         }
+                        builder.pop_style_span();
                     }
                     (DisplayOutside::Inline, DisplayInside::Flow) => {
                         let tag_name = &element_data.name.local;
 
-                        if is_replaced_element(tag_name)
-                            || *tag_name == local_name!("input")
-                            || *tag_name == local_name!("textarea")
-                            || *tag_name == local_name!("button")
-                        {
+                        if is_inline_box_element(tag_name) {
+                            if box_kind == InlineBoxKind::InFlow {
+                                text_transformer.word_break(builder);
+                            }
                             builder.push_inline_box(InlineBox {
                                 id: node_id.as_u64(),
                                 kind: box_kind,
@@ -1289,65 +1214,61 @@ pub(crate) fn build_inline_layout_into(
                                 // Width and height are set during layout
                                 width: 0.0,
                                 height: 0.0,
+                                baseline: None,
+                                vertical_align: node
+                                    .primary_styles()
+                                    .map(|s| stylo_to_parley::vertical_align(&s))
+                                    .unwrap_or_default(),
                             });
                         } else if *tag_name == local_name!("br") {
                             // node.remove_damage(CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);
                             // TODO: update span id for br spans
-                            builder.push_style_modification_span(&[]);
-                            builder.set_white_space_mode(WhiteSpaceCollapse::Preserve);
+                            builder.push_style_modification_span(&[
+                                parley::StyleProperty::WhiteSpaceCollapse(
+                                    WhiteSpaceCollapse::Preserve,
+                                ),
+                            ]);
                             builder.push_text("\n");
                             builder.pop_style_span();
-                            builder.set_white_space_mode(collapse_mode);
+                            text_transformer.word_break(builder);
                         } else {
                             // node.remove_damage(CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);
-                            let mut style = node
+                            let style = node
                                 .primary_styles()
                                 .map(|s| stylo_to_parley::style(node.id, &s))
-                                .unwrap_or_default();
-
-                            // Floor the line-height of the span by the line-height of the inline context
-                            // See https://www.w3.org/TR/CSS21/visudet.html#line-height
-                            if let Some(line_height) = span_line_heights.get(&node_id) {
-                                style.line_height = parley::LineHeight::Absolute(*line_height);
-                            }
-
-                            // dbg!(node_id);
-                            // dbg!(&style);
+                                .unwrap_or_else(|| parley::TextStyle {
+                                    white_space_collapse: WhiteSpaceCollapse::Collapse,
+                                    ..Default::default()
+                                });
 
                             builder.push_style_span(style);
 
                             if let Some(before_id) = node.before() {
                                 build_inline_layout_recursive(
                                     builder,
+                                    text_transformer,
                                     nodes,
-                                    node_id,
                                     before_id,
-                                    collapse_mode,
-                                    text_transform,
-                                    span_line_heights,
+                                    &text_transform,
                                 );
                             }
 
                             for child_id in node.children.iter().copied() {
                                 build_inline_layout_recursive(
                                     builder,
+                                    text_transformer,
                                     nodes,
-                                    node_id,
                                     child_id,
-                                    collapse_mode,
-                                    text_transform,
-                                    span_line_heights,
+                                    &text_transform,
                                 );
                             }
                             if let Some(after_id) = node.after() {
                                 build_inline_layout_recursive(
                                     builder,
+                                    text_transformer,
                                     nodes,
-                                    node_id,
                                     after_id,
-                                    collapse_mode,
-                                    text_transform,
-                                    span_line_heights,
+                                    &text_transform,
                                 );
                             }
 
@@ -1356,6 +1277,9 @@ pub(crate) fn build_inline_layout_into(
                     }
                     // Inline box
                     (_, _) => {
+                        if box_kind == InlineBoxKind::InFlow {
+                            text_transformer.word_break(builder);
+                        }
                         builder.push_inline_box(InlineBox {
                             id: node_id.as_u64(),
                             kind: box_kind,
@@ -1364,6 +1288,11 @@ pub(crate) fn build_inline_layout_into(
                             // Width and height are set during layout
                             width: 0.0,
                             height: 0.0,
+                            baseline: None,
+                            vertical_align: node
+                                .primary_styles()
+                                .map(|s| stylo_to_parley::vertical_align(&s))
+                                .unwrap_or_default(),
                         });
                     }
                 };
@@ -1372,18 +1301,9 @@ pub(crate) fn build_inline_layout_into(
                 // node.remove_damage(CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);
                 // dbg!(&data.content);
 
-                // TODO: optimize case transforms to be non-allocating
-                match parent_text_transform {
-                    TextTransform::UPPERCASE => {
-                        builder.push_text(&data.content.to_uppercase());
-                    }
-                    TextTransform::LOWERCASE => {
-                        builder.push_text(&data.content.to_lowercase());
-                    }
-                    _ => {
-                        builder.push_text(&data.content);
-                    }
-                }
+                let text =
+                    text_transformer.transform(&data.content, parent_text_transform, builder);
+                builder.push_text(text);
             }
             NodeData::Comment { .. } => {
                 // node.remove_damage(CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);

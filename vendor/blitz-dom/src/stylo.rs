@@ -10,7 +10,7 @@ use crate::StyleThreading;
 use crate::layout::damage::compute_layout_damage;
 use crate::node::Node;
 use crate::node::NodeData;
-use markup5ever::{LocalName, LocalNameStaticSet, Namespace, NamespaceStaticSet, local_name};
+use markup5ever::{LocalName, LocalNameStaticSet, Namespace, NamespaceStaticSet, local_name, ns};
 use selectors::bloom::BLOOM_HASH_MASK;
 use selectors::{
     Element, OpaqueElement,
@@ -36,7 +36,7 @@ use style::selector_parser::RestyleDamage;
 use style::stylesheets::layer_rule::LayerOrder;
 use style::stylesheets::scope_rule::ImplicitScopeRoot;
 use style::values::AtomString;
-use style::values::specified::NoCalcPercentage;
+use style::values::specified::{NoCalcPercentage, XLang};
 use style::{
     Atom,
     context::{
@@ -51,7 +51,7 @@ use style::{
     shared_lock::{Locked, SharedRwLock, StylesheetGuards},
     stylist::RuleInclusion,
     thread_state::ThreadState,
-    traversal::{DomTraversal, PerLevelTraversalData, resolve_style},
+    traversal::{DomTraversal, resolve_style},
     traversal_flags::TraversalFlags,
     values::{AtomIdent, GenericAtomIdent},
 };
@@ -986,9 +986,21 @@ impl<'a> TElement for BlitzNode<'a> {
                 attr.name.local == local_name!("type") && attr.value.eq_ignore_ascii_case("image")
             });
 
+        // https://html.spec.whatwg.org/multipage/#the-lang-and-xml:lang-attributes
+        let accepts_lang = elem.name.ns == ns!(html) || elem.name.ns == ns!(svg);
+        let mut lang = None;
+
         for attr in elem.attrs() {
             let name = &attr.name.local;
             let value = attr.value.as_str();
+
+            if *name == local_name!("lang") {
+                if attr.name.ns == ns!(xml) {
+                    lang = Some(value);
+                } else if attr.name.ns == ns!() && accepts_lang {
+                    lang = lang.or(Some(value));
+                }
+            }
 
             if *name == local_name!("align") {
                 use style::values::specified::TextAlign;
@@ -1181,6 +1193,10 @@ impl<'a> TElement for BlitzNode<'a> {
                 push_style(PropertyDeclaration::Display(Display::None));
             }
         }
+
+        if let Some(lang) = lang {
+            push_style(PropertyDeclaration::XLang(XLang(Atom::from(lang))));
+        }
     }
 
     fn local_name(&self) -> &LocalName {
@@ -1309,7 +1325,6 @@ impl<'a> RecalcStyle<'a> {
 impl<'dom> DomTraversal<BlitzNode<'dom>> for RecalcStyle<'_> {
     fn process_preorder<F: FnMut(BlitzNode<'dom>)>(
         &self,
-        traversal_data: &PerLevelTraversalData,
         context: &mut StyleContext<BlitzNode<'dom>>,
         node: BlitzNode<'dom>,
         note_child: F,
@@ -1317,7 +1332,7 @@ impl<'dom> DomTraversal<BlitzNode<'dom>> for RecalcStyle<'_> {
         if let Some(el) = node.as_element() {
             // let mut data = el.mutate_data().unwrap();
             let mut data = unsafe { el.ensure_data() };
-            recalc_style_at(self, traversal_data, context, el, &mut data, note_child);
+            recalc_style_at(self, context, el, &mut data, note_child);
 
             sync_pseudo_element_styles(el, &data, &self.nodes_needing_style_image_flush);
 

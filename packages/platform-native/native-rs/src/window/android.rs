@@ -24,7 +24,7 @@ use winit::event::{DeviceEvent, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::platform::android::activity::AndroidApp;
 use winit::platform::android::EventLoopBuilderExtAndroid;
-use winit::window::Window;
+use winit::window::WindowAttributes;
 
 use super::events::{self, Ev};
 use super::{cstr_title, install_window, CTX};
@@ -163,7 +163,7 @@ pub(crate) fn hide_soft_input() {
 
 /// Proxy to wake the loop from the JS thread when a create request arrives
 /// while already resumed (the common case — Node boots after first resume).
-static PROXY: Mutex<Option<EventLoopProxy<()>>> = Mutex::new(None);
+static PROXY: Mutex<Option<EventLoopProxy>> = Mutex::new(None);
 
 /// wgpu surfaces released by the JS thread (wgpu_shim_release_surface). The
 /// real drop is marshaled onto the app thread: vkDestroySurfaceKHR destroys
@@ -176,7 +176,7 @@ static PENDING_RELEASES: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 pub(crate) fn defer_surface_release(p: usize) {
     PENDING_RELEASES.lock().unwrap().push(p);
     if let Some(proxy) = PROXY.lock().unwrap().as_ref() {
-        let _ = proxy.send_event(());
+        proxy.wake_up();
     }
 }
 
@@ -194,7 +194,7 @@ struct AndroidPump {
 }
 
 impl AndroidPump {
-    fn try_create_window(&mut self, el: &ActiveEventLoop) {
+    fn try_create_window(&mut self, el: &dyn ActiveEventLoop) {
         if !self.resumed {
             return;
         }
@@ -208,9 +208,9 @@ impl AndroidPump {
         }
         let req = REQ.lock().unwrap().clone();
         let Some((title, w, h)) = req else { return };
-        let attrs = Window::default_attributes()
+        let attrs = WindowAttributes::default()
             .with_title(title)
-            .with_inner_size(LogicalSize::new(w.max(1) as f64, h.max(1) as f64))
+            .with_surface_size(LogicalSize::new(w.max(1) as f64, h.max(1) as f64))
             .with_resizable(true)
             .with_visible(true);
         match el.create_window(attrs) {
@@ -223,7 +223,7 @@ impl AndroidPump {
                 // 1200×800 request while the real backing window is 2400×1600.
                 // Besides blurry upscaling, pointer physical coordinates are
                 // then doubly offset from every hit-test rect.
-                let size = win.inner_size();
+                let size = win.surface_size();
                 let native_size = APP
                     .lock()
                     .unwrap()
@@ -234,7 +234,7 @@ impl AndroidPump {
                     Some((w, h)) if w > 0 && h > 0 => (w, h),
                     _ => (size.width as i32, size.height as i32),
                 };
-                install_window(Arc::new(win));
+                install_window(Arc::from(win));
                 if width > 0 && height > 0 {
                     events::push(
                         0,
@@ -259,12 +259,20 @@ impl AndroidPump {
 }
 
 impl winit::application::ApplicationHandler for AndroidPump {
-    fn resumed(&mut self, el: &ActiveEventLoop) {
+    fn resumed(&mut self, el: &dyn ActiveEventLoop) {
         self.resumed = true;
         self.try_create_window(el);
     }
 
-    fn suspended(&mut self, _el: &ActiveEventLoop) {
+    /// Android's explicit "native window exists" lifecycle point. This is the
+    /// authoritative surface gate in winit 0.31; resumed() is only the
+    /// activity lifecycle and may not imply a valid ANativeWindow.
+    fn can_create_surfaces(&mut self, el: &dyn ActiveEventLoop) {
+        self.resumed = true;
+        self.try_create_window(el);
+    }
+
+    fn destroy_surfaces(&mut self, _el: &dyn ActiveEventLoop) {
         self.resumed = false;
         // Drop the window first — JS's suspend handler re-checks CTX.window
         // before dropping the wgpu surface against a stale ANativeWindow.
@@ -274,15 +282,19 @@ impl winit::application::ApplicationHandler for AndroidPump {
         events::push(0, Ev::Suspended);
     }
 
+    fn suspended(&mut self, _el: &dyn ActiveEventLoop) {
+        self.resumed = false;
+    }
+
     /// Wakeup sent by dd_window_create — if the loop is already resumed
     /// this is what actually creates the window (the request may arrive long
     /// after the first resumed). Deferred surface releases drain here too.
-    fn user_event(&mut self, el: &ActiveEventLoop, _ev: ()) {
+    fn proxy_wake_up(&mut self, el: &dyn ActiveEventLoop) {
         drain_surface_releases();
         self.try_create_window(el);
     }
 
-    fn about_to_wait(&mut self, el: &ActiveEventLoop) {
+    fn about_to_wait(&mut self, el: &dyn ActiveEventLoop) {
         drain_surface_releases();
         // EventLoopProxy is normally what wakes us for dd_window_create, but
         // Android can drop/ordering-lose that user event while the activity is
@@ -306,7 +318,12 @@ impl winit::application::ApplicationHandler for AndroidPump {
         }
     }
 
-    fn window_event(&mut self, el: &ActiveEventLoop, id: winit::window::WindowId, ev: WindowEvent) {
+    fn window_event(
+        &mut self,
+        el: &dyn ActiveEventLoop,
+        id: winit::window::WindowId,
+        ev: WindowEvent,
+    ) {
         if let Some(ctx) = CTX.lock().unwrap().as_mut() {
             events::translate_window_event(ctx, id, ev, el);
         }
@@ -314,8 +331,8 @@ impl winit::application::ApplicationHandler for AndroidPump {
 
     fn device_event(
         &mut self,
-        _el: &ActiveEventLoop,
-        _id: winit::event::DeviceId,
+        _el: &dyn ActiveEventLoop,
+        _id: Option<winit::event::DeviceId>,
         ev: DeviceEvent,
     ) {
         if let Some(ctx) = CTX.lock().unwrap().as_mut() {
@@ -415,7 +432,7 @@ pub extern "C" fn dd_window_create(title: *const c_char, width: c_int, height: c
     }
     *REQ.lock().unwrap() = Some((cstr_title(title), width.max(1) as u32, height.max(1) as u32));
     if let Some(p) = PROXY.lock().unwrap().as_ref() {
-        let _ = p.send_event(());
+        p.wake_up();
     }
     0
 }
@@ -425,10 +442,7 @@ pub extern "C" fn dd_window_create(title: *const c_char, width: c_int, height: c
 /// process lifetime (Android apps never return from the activity loop).
 pub fn run_app(app: AndroidApp) -> ! {
     *APP.lock().unwrap() = Some(app.clone());
-    let el = match EventLoop::<()>::with_user_event()
-        .with_android_app(app)
-        .build()
-    {
+    let el = match EventLoop::builder().with_android_app(app).build() {
         Ok(el) => el,
         Err(err) => {
             downdraft_native_log::dd_log!(
@@ -441,7 +455,7 @@ pub fn run_app(app: AndroidApp) -> ! {
     };
     *PROXY.lock().unwrap() = Some(el.create_proxy());
     choreo::start();
-    if let Err(err) = el.run_app(&mut AndroidPump { resumed: false }) {
+    if let Err(err) = el.run_app(AndroidPump { resumed: false }) {
         downdraft_native_log::dd_log!(error, "window", "run_app exited: {err}");
     }
     std::process::exit(0);
