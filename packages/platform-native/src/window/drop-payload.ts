@@ -2,8 +2,8 @@
 // drop-payload.ts — DROP_FILE string decoding
 //
 // The native event record is fixed at 64 bytes. Drop paths therefore carry a
-// payload id in slot 0 plus a short legacy inline preview; the full UTF-8 path
-// is pulled out-of-band with dd_window_drop_path. This module is deliberately
+// payload id in slot 14 plus a short legacy inline preview; the full raw
+// path bytes are pulled out-of-band with dd_window_drop_path. This module is deliberately
 // pure so the sizing/pull/fallback behavior is unit-testable without a window.
 // ============================================================================
 
@@ -41,7 +41,7 @@ export function pullDropPayload(dropId: number, inlineBytes: Uint8Array, pull?: 
       if (needed > 1 && needed <= DROP_PATH_PULL_MAX_BYTES) {
         const buf = new Uint8Array(needed);
         const copied = pull(dropId, buf, buf.length);
-        if (copied > 0) {
+        if (copied === needed) {
           const pathBytes = buf.slice(0, needed - 1);
           return { path: new TextDecoder().decode(pathBytes), pathBytes };
         }

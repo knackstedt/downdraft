@@ -909,7 +909,11 @@ mod tests {
 
     fn write_drop(wid: u32, path: &str) -> (i32, [u8; 64]) {
         let mut buf = [0xaa_u8; 64];
-        let ty = write(wid, Ev::Drop(path.as_bytes().to_vec()), buf.as_mut_ptr() as *mut c_void);
+        let ty = write(
+            wid,
+            Ev::Drop(path.as_bytes().to_vec()),
+            buf.as_mut_ptr() as *mut c_void,
+        );
         assert_eq!(ty, DROP_FILE);
         (ty, buf)
     }
@@ -924,7 +928,11 @@ mod tests {
         clear();
         let long_ascii = format!("/tmp/{}", "a".repeat(240));
         let (_ty, buf) = write_drop(7, &long_ascii);
-        assert_eq!(slot(&buf, 15), 7, "wid routing slot must survive long paths");
+        assert_eq!(
+            slot(&buf, 15),
+            7,
+            "wid routing slot must survive long paths"
+        );
         assert!(slot(&buf, 14) > 0, "slot14 carries the payload id");
         assert_eq!(buf[55], 0, "legacy preview terminates before the wid bytes");
     }
@@ -945,7 +953,11 @@ mod tests {
         assert_eq!(copied, needed);
         assert_eq!(&out[..path.len()], path.as_bytes());
         assert_eq!(out[path.len()], 0);
-        assert_eq!(dd_window_drop_path(id, ptr::null_mut(), 0), 0, "copying pull consumes");
+        assert_eq!(
+            dd_window_drop_path(id, ptr::null_mut(), 0),
+            0,
+            "copying pull consumes"
+        );
     }
 
     #[test]
@@ -969,7 +981,10 @@ mod tests {
         clear();
         let bytes = b"/tmp/\xff-report.bin".to_vec();
         let mut buf = [0xaa_u8; 64];
-        assert_eq!(write(0, Ev::Drop(bytes.clone()), buf.as_mut_ptr() as *mut c_void), DROP_FILE);
+        assert_eq!(
+            write(0, Ev::Drop(bytes.clone()), buf.as_mut_ptr() as *mut c_void),
+            DROP_FILE
+        );
         let id = slot(&buf, 14);
         let needed = dd_window_drop_path(id, ptr::null_mut(), 0);
         assert_eq!(needed as usize, bytes.len() + 1);
