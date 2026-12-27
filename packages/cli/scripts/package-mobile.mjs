@@ -98,7 +98,7 @@ const envPairs = argv.filter((a) => a.startsWith("--env=")).map((a) => a.slice(6
 const positional = argv.filter((a) => !a.startsWith("--"));
 const [entry, outfileArg] = positional;
 if (!entry || !outfileArg) {
-  console.error("usage: bun package-mobile.mjs [--abi=...] [--mode=...] [--app-id=...] [--app-name=...] [--version=...] [--min-sdk=...] [--node-flavor=full|lite] [--libs=a,b] [--exclude-libs=a,b] [--no-strip] [--env KEY=VAL]... [--install|--launch] [--mcp] <entry.ts> <out.apk>");
+  console.error("usage: bun package-mobile.mjs [--abi=...] [--mode=...] [--app-id=...] [--app-name=...] [--version=...] [--icon=png] [--min-sdk=...] [--node-flavor=full|lite] [--libs=a,b] [--exclude-libs=a,b] [--no-strip] [--keystore=path --keystore-pass=pass --keystore-alias=name --key-pass=pass] [--env KEY=VAL]... [--install|--launch] [--mcp] <entry.ts> <out.apk>");
   process.exit(1);
 }
 
@@ -143,6 +143,18 @@ const appName = flagValue("app-name") ?? pkg.productName ?? pkg.build?.productNa
 const versionName = flagValue("version") ?? pkg.version ?? "0.0.1";
 const verParts = (versionName.match(/\d+/g) ?? ["0"]).map(Number);
 const versionCode = Math.max(1, (verParts[0] ?? 0) * 10000 + (verParts[1] ?? 0) * 100 + (verParts[2] ?? 0));
+
+const DEFAULT_ICON = fileURLToPath(new URL("./default-icon.png", import.meta.url));
+function resolveIcon() {
+  const explicit = flagValue("icon") ?? pkg.build?.icon;
+  const candidates = [
+    explicit ? resolve(appDir, explicit) : null,
+    join(appDir, "assets/icon.png"),
+    join(appDir, "icon.png"),
+  ].filter(Boolean);
+  return candidates.find((p) => existsSync(p)) ?? (existsSync(DEFAULT_ICON) ? DEFAULT_ICON : null);
+}
+const iconPath = resolveIcon();
 
 // ── Android SDK / build-tools discovery ──
 
@@ -1215,6 +1227,35 @@ if (wpeAndroid) {
     `runtime assets + ${wpeServicesXml.split("<service").length - 1} service slots`);
 }
 
+async function compileIconResources() {
+  if (!iconPath) return null;
+  const resRoot = join(stageRoot, "dd-icon-res");
+  const sizes = [["mdpi", 48], ["hdpi", 72], ["xhdpi", 96], ["xxhdpi", 144], ["xxxhdpi", 192]];
+  let img = null;
+  try {
+    const { Jimp } = await import("jimp");
+    img = await Jimp.read(iconPath);
+  } catch { /* unreadable — png fallback below */ }
+  if (img) {
+    for (const [density, px] of sizes.values()) {
+      const dir = join(resRoot, `mipmap-${density}`);
+      mkdirSync(dir, { recursive: true });
+      await img.clone().resize({ w: px, h: px }).write(join(dir, "ic_launcher.png"));
+    }
+  } else if (/\.png$/i.test(iconPath)) {
+    const dir = join(resRoot, "mipmap-nodpi");
+    mkdirSync(dir, { recursive: true });
+    copyFileSync(iconPath, join(dir, "ic_launcher.png"));
+  } else {
+    console.warn(`[package-mobile] icon ${iconPath} is not decodable as a bitmap — APK launcher icon omitted`);
+    return null;
+  }
+  const out = join(stageRoot, "icon-res.zip");
+  run(join(bt, "aapt2"), ["compile", "--dir", resRoot, "-o", out]);
+  return out;
+}
+const iconResZip = await compileIconResources();
+
 const manifestTplPath = [
   join(monorepoRoot, "packages/android-shell/AndroidManifest.xml"),
   join(scriptDir, "../templates/android/AndroidManifest.xml"),
@@ -1237,6 +1278,7 @@ const manifest = manifestTpl
   // libWPEAndroidCommon's embedded-libc++ exports (see dd-java comment).
   .replaceAll("@APP_COMPONENT_FACTORY_ATTR@",
     wpeAndroid ? 'android:appComponentFactory="org.downdraft.webui.WpeAppComponentFactory"' : "")
+  .replaceAll("@APP_ICON_ATTR@", iconResZip ? 'android:icon="@mipmap/ic_launcher"' : "")
   .replaceAll("@EXTRA_APPLICATION_XML@", wpeServicesXml);
 writeFileSync(join(stageRoot, "AndroidManifest.xml"), manifest);
 
@@ -1249,6 +1291,7 @@ run(join(bt, "aapt2"), [
   "-I", androidJar,
   "--manifest", join(stageRoot, "AndroidManifest.xml"),
   "-A", join(stageRoot, "assets"),
+  ...(iconResZip ? ["-R", iconResZip] : []),
   ...(existsSync(wpeResZip) ? ["-R", wpeResZip] : []),
   "--auto-add-overlay",
 ]);
@@ -1262,23 +1305,36 @@ run("zip", ["-qr", unsigned, ...zipEntries], { cwd: stageRoot });
 run(join(bt, "zipalign"), ["-f", "-p", "4", unsigned, aligned]);
 
 // Sign with the standard Android debug key unless a keystore is provided.
-const keystore = flagValue("keystore") ?? join(process.env.HOME ?? "", ".android/debug.keystore");
-const ksPass = flagValue("keystore-pass") ?? "android";
-const ksAlias = flagValue("keystore-alias") ?? "androiddebugkey";
+const envValue = (name) => process.env[name] || undefined;
+const explicitKeystore = flagValue("keystore") ?? envValue("DOWNDRAFT_ANDROID_KEYSTORE");
+const keystore = resolve(explicitKeystore ?? join(process.env.HOME ?? "", ".android/debug.keystore"));
+const ksPassFlag = flagValue("keystore-pass");
+const keyPassFlag = flagValue("key-pass");
+const ksPass = ksPassFlag ?? envValue("DOWNDRAFT_ANDROID_KEYSTORE_PASS") ?? "android";
+const keyPass = keyPassFlag ?? envValue("DOWNDRAFT_ANDROID_KEY_PASS") ?? ksPass;
+const ksAlias = flagValue("keystore-alias") ?? envValue("DOWNDRAFT_ANDROID_KEYSTORE_ALIAS") ?? "androiddebugkey";
+const ksPassSpec = ksPassFlag !== undefined
+  ? `pass:${ksPassFlag}`
+  : envValue("DOWNDRAFT_ANDROID_KEYSTORE_PASS") ? "env:DOWNDRAFT_ANDROID_KEYSTORE_PASS" : `pass:${ksPass}`;
+const keyPassSpec = keyPassFlag !== undefined
+  ? `pass:${keyPassFlag}`
+  : envValue("DOWNDRAFT_ANDROID_KEY_PASS") ? "env:DOWNDRAFT_ANDROID_KEY_PASS" : ksPassSpec;
 if (!existsSync(keystore)) {
+  if (explicitKeystore) throw new Error(`Android signing keystore not found: ${keystore}`);
   console.log("[package-mobile] no debug keystore — generating one");
   mkdirSync(dirname(keystore), { recursive: true });
   run("keytool", [
     "-genkeypair", "-v", "-keystore", keystore,
-    "-storepass", ksPass, "-alias", ksAlias, "-keypass", ksPass,
+    ...(keyPass !== ksPass ? ["-storetype", "JKS"] : []),
+    "-storepass", ksPass, "-alias", ksAlias, "-keypass", keyPass,
     "-keyalg", "RSA", "-keysize", "2048", "-validity", "10000",
     "-dname", "CN=Android Debug,O=Downdraft,C=US",
   ]);
 }
 mkdirSync(dirname(outfile), { recursive: true });
 run(join(bt, "apksigner"), [
-  "sign", "--ks", keystore, "--ks-pass", `pass:${ksPass}`,
-  "--ks-key-alias", ksAlias, "--key-pass", `pass:${ksPass}`,
+  "sign", "--ks", keystore, "--ks-pass", ksPassSpec,
+  "--ks-key-alias", ksAlias, "--key-pass", keyPassSpec,
   "--out", outfile, aligned,
 ]);
 

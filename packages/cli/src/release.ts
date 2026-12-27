@@ -54,6 +54,11 @@ interface ReleaseArgs {
   mode: string;
   abi: string;
   minSdk: string | null;
+  icon: string | null;
+  keystore: string | null;
+  keystorePass: string | null;
+  keystoreAlias: string | null;
+  keyPass: string | null;
   nodeFlavor: string | null;
   libs: string | null;
   excludeLibs: string | null;
@@ -102,6 +107,11 @@ function parseReleaseArgs(args: string[]): ReleaseArgs {
     mode: (parsed.flags.mode as string) || "prod",
     abi: (parsed.flags.abi as string) || "arm64-v8a",
     minSdk: (parsed.flags["min-sdk"] as string) || null,
+    icon: (parsed.flags.icon as string) || null,
+    keystore: (parsed.flags.keystore as string) || null,
+    keystorePass: (parsed.flags["keystore-pass"] as string) || null,
+    keystoreAlias: (parsed.flags["keystore-alias"] as string) || null,
+    keyPass: (parsed.flags["key-pass"] as string) || null,
     nodeFlavor: (parsed.flags["node-flavor"] as string) || null,
     libs: (parsed.flags.libs as string) || null,
     excludeLibs: (parsed.flags["exclude-libs"] as string) || null,
@@ -361,6 +371,11 @@ function packageAndroid(
     `--app-name=${info.productName}`,
     `--version=${info.version}`,
     ...(opts.minSdk ? [`--min-sdk=${opts.minSdk}`] : []),
+    ...(opts.icon ? [`--icon=${opts.icon}`] : []),
+    ...(opts.keystore ? [`--keystore=${opts.keystore}`] : []),
+    ...(opts.keystorePass ? [`--keystore-pass=${opts.keystorePass}`] : []),
+    ...(opts.keystoreAlias ? [`--keystore-alias=${opts.keystoreAlias}`] : []),
+    ...(opts.keyPass ? [`--key-pass=${opts.keyPass}`] : []),
     ...(opts.nodeFlavor ? [`--node-flavor=${opts.nodeFlavor}`] : []),
     ...(opts.libs ? [`--libs=${opts.libs}`] : []),
     ...(opts.excludeLibs ? [`--exclude-libs=${opts.excludeLibs}`] : []),

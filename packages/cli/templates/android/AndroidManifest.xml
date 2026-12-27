@@ -28,6 +28,7 @@
 
     <application
         android:label="@APP_NAME@"
+        @APP_ICON_ATTR@
         @APPLICATION_NAME_ATTR@
         @APP_COMPONENT_FACTORY_ATTR@
         android:hasCode="@HAS_CODE@"
