@@ -90,6 +90,15 @@ anyrender_vello_cpu = { path = "vendor/anyrender_vello_cpu" }
 # Resources::glyph_atlas_stats for memory introspection.
 vello_cpu = { path = "vendor/vello_cpu" }
 
+# Vendored vello_encoding 0.11.0 — upstream linebender/vello#2090: a resolve
+# with no late-bound patches must preserve the resident image-atlas size.
+# Otherwise one solid-only frame makes vello replace the persistent GPU atlas
+# with a blank 1x1 texture while the resolver still treats older images as
+# clean residents; the next image frame reuses those coordinates without an
+# upload and raster images render transparent. html-ui hits this when an
+# image-free panel frame interleaves with the chrome panel's icon repaint.
+vello_encoding = { path = "vendor/vello_encoding" }
+
 # Blitz is consumed as a git dep pinned to rev 92b11f1 (0.3.0-beta.4) — the source key here
 # must be the bare repo URL. Only the crates we patch are vendored; every
 # other blitz-* package keeps resolving from upstream.

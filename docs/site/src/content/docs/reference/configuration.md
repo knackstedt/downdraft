@@ -175,7 +175,7 @@ CLI flags override these values (`--runtime`, `--format`, …). See the
 | `DOWNDRAFT_GPU_DENY` | csv substrings | Extend the built-in adapter denylist (`venus`, `gfxstream`) |
 | `DOWNDRAFT_GPU_TIMESTAMPS` | `1` | Enable extended wgpu timestamp features on non-CPU adapters — off by default (device loss on lavapipe-class rasterizers and some discrete Vulkan drivers) |
 | `DOWNDRAFT_VULKAN_ICD` | `all` \| csv names \| `a:b` paths | Restrict the Vulkan loader's ICD set (Linux) — memory-footprint knob for multi-GPU hosts |
-| `DOWNDRAFT_GPU_MEMORY_HINTS` | `memory` \| `memory-usage` | Switch the wgpu device to `MemoryHints::MemoryUsage` — smaller GPU heap reservations, marginally higher CPU |
+| `DOWNDRAFT_GPU_MEMORY_HINTS` | `performance` \| `perf` \| `memory` \| `memoryusage` \| `memory-usage` | wgpu device allocator mode (case-insensitive). `MemoryUsage` is the default — smaller GPU heap reservations with little/no frame-time cost for typical apps. `performance`/`perf` restores the old large-block allocator; the memory aliases remain accepted for compatibility |
 
 ### Window / process behavior
 

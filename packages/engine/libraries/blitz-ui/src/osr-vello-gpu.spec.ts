@@ -11,7 +11,7 @@
 import { describe, expect, it } from "bun:test";
 
 import type { WgpuDevice } from "@downdraft/platform-native/gpu/wgpu-device";
-import { OsrDoc, loadOsrLib } from "./native-osr-ffi";
+import { OsrDoc, loadOsrLib, registerOsrResource } from "./native-osr-ffi";
 
 const W = 320;
 const H = 200;
@@ -23,6 +23,17 @@ const html = (generation: number) => `<html><body style="margin:0; background:#1
   <div style="position:absolute;left:0;top:0;opacity:0">${generation}</div>
 </body></html>`;
 const HTML = html(0);
+
+const IMAGE_PNG = new Uint8Array([
+  137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82,
+  0, 0, 0, 16, 0, 0, 0, 16, 8, 6, 0, 0, 0, 31, 243, 255, 97,
+  0, 0, 0, 37, 73, 68, 65, 84, 120, 156, 99, 100, 184, 19, 240, 159, 129,
+  2, 192, 68, 137, 230, 81, 3, 32, 128, 137, 129, 66, 192, 52, 106, 0,
+  195, 104, 24, 48, 80, 30, 6, 0, 13, 163, 2, 75, 29, 115, 88, 232, 0,
+  0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+]);
+const atlasImageHtml = (generation: number) => `<html><body style="margin:0;background:#18242f"><!--${generation}--><img src="ui://vello-test/image.png" style="position:absolute;left:16px;top:16px;width:24px;height:24px"></body></html>`;
+const atlasSolidHtml = `<html><body style="margin:0;background:#18242f"><div style="position:absolute;left:80px;top:16px;width:24px;height:24px;background:#123456"></div></body></html>`;
 
 async function tryBootGpu() {
   const { installGPU } = await import("@downdraft/platform-native/gpu/install");
@@ -166,4 +177,90 @@ describe.skipIf(!loadOsrLib())("osr vello gpu raster", () => {
     cpuDoc!.destroy();
     gpuDoc!.destroy();
   });
-});
+
+  it("keeps raster images resident across an image-free render", async () => {
+    if (!OsrDoc.caps.velloGpu) {
+      console.log("  (skip) OSR cdylib lacks dd_osr_frame_vello");
+      return;
+    }
+    const ctx = await tryBootGpu().catch(() => null);
+    if (!ctx) {
+      if (process.env.DD_REQUIRE_GPU === "1") {
+        throw new Error("DD_REQUIRE_GPU=1 but no wgpu adapter was available");
+      }
+      console.log("  (skip) no wgpu adapter — native lib or GPU driver unavailable");
+      return;
+    }
+    const { device } = ctx;
+    const { loadWgpuVello } = await import("@downdraft/platform-native/gpu/wgpu-ffi");
+    const shim = loadWgpuVello();
+    if (!shim) {
+      console.log("  (skip) platform lib lacks wgpu_shim_vello_render");
+      return;
+    }
+    expect(registerOsrResource("ui://vello-test/image.png", IMAGE_PNG)).toBe(true);
+
+    const target = device.createTexture({
+      size: { width: W, height: H },
+      format: "rgba8unorm",
+      usage:
+        GPUTextureUsage.STORAGE_BINDING |
+        GPUTextureUsage.COPY_SRC |
+        GPUTextureUsage.TEXTURE_BINDING |
+        GPUTextureUsage.COPY_DST,
+    }) as unknown as GPUTexture & { ptr: number | bigint };
+    const imageDoc = OsrDoc.create(W, H, 1, atlasImageHtml(0));
+    const solidDoc = OsrDoc.create(W, H, 1, atlasSolidHtml);
+    expect(imageDoc).not.toBeNull();
+    expect(solidDoc).not.toBeNull();
+    const render = (doc: NonNullable<typeof imageDoc>) => {
+      const enc = doc.frameVello();
+      expect(enc).not.toBe(0);
+      expect(enc).not.toBe(0n);
+      const rc = shim.wgpu_shim_vello_render(
+        (device as unknown as WgpuDevice).ptr,
+        target.ptr,
+        enc,
+        doc.velloEncAbi(),
+        W,
+        H,
+        0,
+      );
+      expect(rc).toBe(0);
+    };
+
+    // The renderer and resolver are shared per device. The solid document
+    // has no image/gradient/glyph patches, so before linebender/vello#2090
+    // its resolve replaced the populated image atlas with a blank 1x1 one
+    // while the resolver still treated this image as resident. The next
+    // image frame then sampled never-uploaded atlas texels and the image
+    // rendered transparent. html-ui panels interleave in exactly this way,
+    // so a raster icon can disappear when a later hover repaints its panel.
+    render(imageDoc!);
+    render(solidDoc!);
+    expect(imageDoc!.setHtml(atlasImageHtml(1))).toBe(true);
+    render(imageDoc!);
+
+    const bytesPerRow = Math.ceil((W * 4) / 256) * 256;
+    const readback = device.createBuffer({
+      size: bytesPerRow * H,
+      usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,
+    });
+    const encoder = device.createCommandEncoder();
+    encoder.copyTextureToBuffer(
+      { texture: target },
+      { buffer: readback, bytesPerRow },
+      { width: W, height: H },
+    );
+    device.queue.submit([encoder.finish()]);
+    await readback.mapAsync(GPUMapMode.READ);
+    const gpu = new Uint8Array(readback.getMappedRange()).slice();
+    readback.unmap();
+    const i = 28 * bytesPerRow + 28 * 4;
+    expect(gpu[i + 1]).toBeGreaterThan(150); // bright-green test PNG, not the dark page bg
+    expect(gpu[i + 1]).toBeGreaterThan(gpu[i] + 80);
+
+    imageDoc!.destroy();
+    solidDoc!.destroy();
+  });
+})

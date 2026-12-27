@@ -57,6 +57,7 @@ All notable changes to this project will be documented in this file. See [standa
 
 ### Changed
 
+- **wgpu devices now default to `MemoryHints::MemoryUsage`** — the allocator uses much smaller device/host memory blocks, avoiding large retained GPU heap reservations in typical apps. `DOWNDRAFT_GPU_MEMORY_HINTS=performance` (or `perf`) opts back into the old large-block allocator; the previous `memory`/`memory-usage` values remain accepted.
 - **`focused` default in `runNativeAppModule`** — the window now requests activation on launch for packaged apps (`isPackaged()`); `draft dev` still maps inactive so dev-shell restarts never steal focus. Explicit `focused:` overrides either way.
 
 - **`DOWNDRAFT_GPU=auto` is the default adapter mode** — hardware-first with automatic software failover; `draft test`'s `--renderer=cpu|gpu` mapping is unchanged.
@@ -64,6 +65,7 @@ All notable changes to this project will be documented in this file. See [standa
 
 ### Fixed
 
+- **html-ui raster images no longer disappear after image-free GPU frames** — `vello_encoding` is vendored with upstream linebender/vello#2090: a patchless resolve preserves the resident image-atlas size instead of letting the shared renderer replace the atlas with a blank 1x1 texture while clean image entries still point at the old allocation. Alternating image-bearing and solid-only panels (for example a window icon plus an empty toast/status panel) no longer make the next image repaint sample transparent atlas texels.
 - **Dropped-file paths no longer corrupt native window events** — `DD_EVENT_DROP_FILE` now carries a bounded legacy preview plus an out-of-band payload id, with the full path pulled through the optional `dd_window_drop_path` symbol. Long Unicode paths cannot overwrite the window-routing slot or the fixed 64-byte event buffer; Unix non-UTF8 path bytes round-trip exactly as `pathBytes`, unhandled payloads are capped, and consumers on older native libraries keep the compatible inline-path fallback.
 - **Android document input and Intl stability** — the Android shell pre-attaches its Node thread to the ART JavaVM, packaged full-flavor libnode carries exact-version external ICU data (`NODE_ICU_DATA` is set before `node::Start`) so `Intl.Segmenter` no longer crashes, and MCP synthetic `textinput`/`type` events carry the native-window `text` alias as well as the DOM `data` spelling.
 - **Packaged desktop CEF runtime staging** — `draft release` now copies the complete optional `@downdraft/native-webui-cef-linux-*` payload into a packaged Linux app's sibling `native/` directory (helper, Chromium resources, and SwiftShader/Vulkan loader files), so CEF webviews work in self-contained desktop packages rather than only in npm/dev installs.

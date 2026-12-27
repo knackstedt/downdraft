@@ -1014,6 +1014,77 @@ pub extern "C" fn wgpu_shim_request_adapter_for_surface(
     })
 }
 
+/// wgpu's Performance allocator reserves large memory blocks up front
+/// (hundreds of MB as devices grow). Most DownDraft apps don't allocate GPU
+/// resources aggressively enough to benefit, so MemoryUsage is the default;
+/// DOWNDRAFT_GPU_MEMORY_HINTS=performance|perf opts back into the old mode.
+/// The memory aliases remain accepted for compatibility with the original
+/// opt-in knob.
+fn parse_memory_hints(value: Option<&str>) -> MemoryHints {
+    let normalized = value
+        .unwrap_or("")
+        .trim()
+        .chars()
+        .filter(|c| *c != '-' && *c != '_')
+        .flat_map(char::to_lowercase)
+        .collect::<String>();
+    match normalized.as_str() {
+        "performance" | "perf" => MemoryHints::Performance,
+        _ => MemoryHints::MemoryUsage,
+    }
+}
+
+#[cfg(test)]
+mod memory_hint_tests {
+    use super::parse_memory_hints;
+    use wgpu::MemoryHints;
+
+    #[test]
+    fn memory_usage_is_the_default() {
+        assert!(matches!(parse_memory_hints(None), MemoryHints::MemoryUsage));
+        assert!(matches!(
+            parse_memory_hints(Some("")),
+            MemoryHints::MemoryUsage
+        ));
+    }
+
+    #[test]
+    fn memory_aliases_remain_accepted() {
+        assert!(matches!(
+            parse_memory_hints(Some("memory")),
+            MemoryHints::MemoryUsage
+        ));
+        assert!(matches!(
+            parse_memory_hints(Some("memory-usage")),
+            MemoryHints::MemoryUsage
+        ));
+        assert!(matches!(
+            parse_memory_hints(Some("MemoryUsage")),
+            MemoryHints::MemoryUsage
+        ));
+        assert!(matches!(
+            parse_memory_hints(Some("memoryusage")),
+            MemoryHints::MemoryUsage
+        ));
+    }
+
+    #[test]
+    fn performance_is_an_explicit_opt_in() {
+        assert!(matches!(
+            parse_memory_hints(Some("performance")),
+            MemoryHints::Performance
+        ));
+        assert!(matches!(
+            parse_memory_hints(Some("Performance")),
+            MemoryHints::Performance
+        ));
+        assert!(matches!(
+            parse_memory_hints(Some("perf")),
+            MemoryHints::Performance
+        ));
+    }
+}
+
 /// limits: flat (fieldIndex, lo32, hi32) triples using the wgpu-wrapper.ts
 /// LIMIT_FIELD_INDEX numbering (0..30; the two u64 fields are single indices
 /// 13/14 and 18). features: u32 WGPUFeatureName values. Shared by the sync
@@ -1080,14 +1151,8 @@ unsafe fn parse_device_desc(
         }
     }
 
-    // DOWNDRAFT_GPU_MEMORY_HINTS=memory|memory-usage opts into wgpu's
-    // reduced-memory allocator mode (smaller blocks, less retained GPU memory)
-    // — worth it for utility/desktop apps that don't push the device hard.
-    // Default stays Performance.
-    let memory_hints = match std::env::var("DOWNDRAFT_GPU_MEMORY_HINTS").as_deref() {
-        Ok("memory") | Ok("memory-usage") | Ok("MemoryUsage") => MemoryHints::MemoryUsage,
-        _ => MemoryHints::Performance,
-    };
+    let memory_hints =
+        parse_memory_hints(std::env::var("DOWNDRAFT_GPU_MEMORY_HINTS").ok().as_deref());
 
     DeviceDescriptor {
         label: None,
