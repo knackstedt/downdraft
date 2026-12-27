@@ -112,6 +112,27 @@ export async function resolveNpmLibDir(pkgName, cacheKey, candidates, cacheRoot,
   }
 }
 
+
+/**
+ * Platform cdylib candidate dirs in packaging probe order. The per-target
+ * npm artifact package carries the full engine cdylib set; platform-native's
+ * postinstall dir carries only the platform sidecars and must not shadow it.
+ *
+ * @param {string} platKey e.g. "linux-x64"
+ * @param {string} monorepoRoot engine monorepo root (or the closest equivalent
+ *   in an installed CLI tree)
+ * @param {string|null} platPkgRoot resolved @downdraft/platform-native root
+ * @param {string|null} nativePkgRoot resolved @downdraft/native-<plat> root
+ */
+export function platformLibCandidates(platKey, monorepoRoot, platPkgRoot, nativePkgRoot) {
+  return [...new Set([
+    join(monorepoRoot, "packages/platform-native/native", platKey),
+    nativePkgRoot && join(nativePkgRoot, "lib"),
+    platPkgRoot && join(platPkgRoot, "native", platKey),
+    platPkgRoot && join(platPkgRoot, platKey),
+  ].filter(Boolean))];
+}
+
 /**
  * Return a dir containing the target platform's cdylibs — the first existing
  * candidate, else the @downdraft/native-<platKey> npm tarball fetched into

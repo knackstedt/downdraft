@@ -76,7 +76,7 @@ import { tmpdir } from "node:os";
 import { basename, dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { engineConditions } from "./engine-source.mjs";
-import { resolvePlatLibDir } from "./native-lib-fetch.mjs";
+import { platformLibCandidates, resolvePlatLibDir } from "./native-lib-fetch.mjs";
 
 // ── Args ──
 
@@ -548,20 +548,16 @@ async function pkgRoot(name) {
 
 async function stageEngineLibs(nativeDir) {
   mkdirSync(nativeDir, { recursive: true });
-  // Same probe order as package-native.mjs — platform dir, installed
-  // platform-native, per-target npm platform package.
+  // Same probe order as package-native.mjs — monorepo platform dir, then
+  // the per-target npm platform package.
   const platPkg = await pkgRoot("@downdraft/platform-native");
   const platNpm = await pkgRoot(`@downdraft/native-${platKey}`);
   const engineRoot = await pkgRoot("@downdraft/engine");
-  // <platPkg>/<platKey> is fetch-native's postinstall dest and only ever
-  // holds libdowndraft_platform — probe it last so it can't shadow the full
-  // @downdraft/native-<plat>-<arch> bundle (see package-native.mjs).
-  const platLibCandidates = [...new Set([
-    join(repoRoot, "packages/platform-native/native", platKey),
-    platPkg && join(platPkg, "native", platKey),
-    platNpm && join(platNpm, "lib"),
-    platPkg && join(platPkg, platKey),
-  ].filter(Boolean))];
+  // <platPkg>/native/<platKey> is fetch-native's postinstall dest and only
+  // holds the platform sidecars — probe it after the full
+  // @downdraft/native-<plat>-<arch> bundle so it can't shadow the engine
+  // cdylibs (see package-native.mjs).
+  const platLibCandidates = platformLibCandidates(platKey, repoRoot, platPkg, platNpm);
   // Foreign-platform optional deps aren't installed on this host — fetch
   // the @downdraft/native-<plat>-<arch> tarball from npm into a cache.
   const platPkgVersion = platPkg &&
