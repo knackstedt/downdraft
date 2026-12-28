@@ -187,7 +187,10 @@ jobs:
         # CI checkouts. webui-wpe checks fine without its vendor prefix.
         run: cargo clippy --workspace --exclude downdraft-webui-cef
       - name: cargo test
-        run: cargo test -p downdraft-platform
+        # blitz-osr carries the html-ui raster regression tests (region
+        # cutouts, svg viewport clipping) — cheap host-side vello_cpu specs,
+        # no GPU needed.
+        run: cargo test -p downdraft-platform -p downdraft-blitz-osr
 
   gpu-smoke:
     name: GPU Smoke (lavapipe)

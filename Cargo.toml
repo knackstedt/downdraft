@@ -112,6 +112,9 @@ vello_encoding = { path = "vendor/vello_encoding" }
 # measure-time line layout (visible as centered button text rendering
 # left-aligned until a hover forces a restyle). Also restores
 # Node::unrounded_absolute_position for the OSR damage/hit-test paths.
+# The UA stylesheet carries `svg|svg { overflow: hidden }` (the SVG spec's
+# initial value for viewport-establishing elements) so inline-SVG overflow
+# computes non-visible without author CSS.
 blitz-dom = { path = "vendor/blitz-dom" }
 
 # Vendored blitz-paint 0.3.0-beta.4 — region-raster support for the html-ui
@@ -119,9 +122,11 @@ blitz-dom = { path = "vendor/blitz-dom" }
 # offsets, the background covers the offset viewport window, and viewport
 # culling/clipping accounts for the translated scene so negative region
 # origins can be rasterized into a small cut-out pixmap. beta.4 handles SVG
-# intrinsic sizing and preserveAspectRatio upstream; the remaining SVG patch
-# clips preserveAspectRatio="slice" overflow to the element box. The older
-# custom SVG object-fit implementation is intentionally no longer carried.
+# intrinsic sizing and preserveAspectRatio upstream. SVG content is clipped
+# to the viewport (content box ∩ object-fit paint rect) unless the author
+# opts out with overflow:visible — upstream lets viewBox-external path
+# geometry paint outside the element box. The older custom SVG object-fit
+# implementation is intentionally no longer carried.
 blitz-paint = { path = "vendor/blitz-paint" }
 
 # `cargo build --release` stays fast for local dev. CI artifact builds use

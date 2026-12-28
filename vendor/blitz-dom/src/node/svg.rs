@@ -80,6 +80,12 @@ pub struct SvgImageData {
     pub tree: Arc<usvg::Tree>,
     /// The dimensions declared on the root `<svg>` element.
     pub intrinsic_dimensions: SvgIntrinsicDimensions,
+    /// Conservative bounding box of the rendered content in tree units,
+    /// including stroke widths and filter expansion (`usvg`'s layer bounding
+    /// box). Cached at parse time so the painter can skip the viewport clip
+    /// layer when the geometry provably stays inside the viewport —
+    /// conforming SVGs then cost no more than an unclipped paint.
+    content_bounds: usvg::NonZeroRect,
 }
 
 impl SvgImageData {
@@ -107,10 +113,18 @@ impl SvgImageData {
         let doc = roxmltree::Document::parse_with_options(text, xml_options)
             .map_err(usvg::Error::ParsingFailed)?;
         let tree = usvg::Tree::from_xmltree(&doc, options)?;
+        let content_bounds = tree.root().abs_layer_bounding_box();
         Ok(Self {
             tree: Arc::new(tree),
             intrinsic_dimensions: SvgIntrinsicDimensions::from_xmltree(&doc),
+            content_bounds,
         })
+    }
+
+    /// The conservative bounding box of the rendered content in tree units
+    /// (see the field docs).
+    pub fn content_bounds(&self) -> usvg::NonZeroRect {
+        self.content_bounds
     }
 
     /// The intrinsic width in CSS px, present only when the root `<svg>`
