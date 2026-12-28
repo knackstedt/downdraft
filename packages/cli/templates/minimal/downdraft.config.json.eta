@@ -1,3 +1,8 @@
 {
-<%~ include("_shared/partials/config-json-fields", it) %>
+  "name": "<%= it.name %>",
+  "version": "<%= it.version %>",
+  "native": {
+    "appId": "downdraft-<%= it.name %>",
+    "title": "<%= it.name %>"
+  }
 }

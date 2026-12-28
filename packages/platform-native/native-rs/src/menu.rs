@@ -217,7 +217,12 @@ pub(crate) mod imp {
         opt_str(spec, "accelerator").and_then(|s| match Accelerator::from_str(s) {
             Ok(a) => Some(a),
             Err(e) => {
-                eprintln!("[dd] menu accelerator {:?} rejected: {e}", s);
+                downdraft_native_log::dd_log!(
+                    warn,
+                    "menu",
+                    "menu accelerator {:?} rejected: {e}",
+                    s
+                );
                 None
             }
         })

@@ -3,6 +3,8 @@
 
 //! Shared glyph rendering logic for rendering backends.
 
+#[cfg(feature = "mask")]
+use crate::Pixmap;
 use crate::atlas::commands::{AtlasCommand, AtlasCommandRecorder};
 use crate::atlas::key::subpixel_offset;
 use crate::atlas::{AtlasSlot, GlyphAtlas, GlyphCacheKey, ImageCache, RasterMetrics};
@@ -13,7 +15,7 @@ use crate::glyph::{
 };
 use crate::interface::{DrawSink, GlyphRenderer};
 use crate::util::AffineExt;
-use crate::{Pixmap, kurbo, peniko};
+use crate::{kurbo, peniko};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 #[cfg(not(feature = "std"))]
@@ -21,9 +23,9 @@ use core_maths::CoreFloat as _;
 use kurbo::{Affine, BezPath, Rect, Shape};
 use peniko::color::palette::css::BLACK;
 use peniko::color::{AlphaColor, Srgb};
-use peniko::{Extend, ImageQuality, ImageSampler};
-#[cfg(feature = "freetype")]
+#[cfg(feature = "mask")]
 use peniko::{BlendMode, Compose, Mix};
+use peniko::{Extend, ImageQuality, ImageSampler};
 use vello_common::paint::{Image, ImageSource, Tint, TintMode};
 
 /// Outcome of a cache-first render attempt.
@@ -242,7 +244,7 @@ fn render_uncached_bitmap_glyph(
         sampler: ImageSampler {
             x_extend: Extend::Pad,
             y_extend: Extend::Pad,
-            quality: quality_for_scale(&outline_transform),
+            quality: ImageQuality::Medium,
             alpha: 1.0,
         },
     };
@@ -273,7 +275,7 @@ fn render_uncached_colr_glyph(
     if glyph.has_non_default_blend {
         renderer.push_clip_layer(&glyph.area.to_path(0.1));
     } else {
-        renderer.push_clip_path(&glyph.area.to_path(0.1));
+        renderer.push_clip_rect(&glyph.area);
     }
 
     // TODO: Maybe ColrPainter can be reused across glyphs?
@@ -376,7 +378,7 @@ fn render_colr_to_atlas(
     if glyph.has_non_default_blend {
         recorder.push_clip_layer(&glyph.area.to_path(0.1));
     } else {
-        recorder.push_clip_path(&glyph.area.to_path(0.1));
+        recorder.push_clip_rect(&glyph.area);
     }
 
     // TODO: Maybe ColrPainter can be reused across glyphs?
@@ -468,7 +470,7 @@ fn insert_and_render_bitmap(
         atlas_slot,
         transform,
         glyph.area,
-        quality_for_scale(&transform),
+        ImageQuality::Medium,
         None,
     );
     CacheResult::CachedAndRendered
@@ -548,9 +550,9 @@ fn render_outline_glyph_from_atlas(
 /// Insert a FreeType-rendered coverage mask into the outline atlas and
 /// render it back with the same AlphaMask tint path as outline glyphs.
 ///
-/// DownDraft patch: used instead of `insert_and_render_outline` when the
-/// `freetype` feature is enabled and FreeType produced a mask.
-#[cfg(feature = "freetype")]
+/// DownDraft patch: used instead of `insert_and_render_outline` when a mask
+/// backend produced coverage pixels.
+#[cfg(feature = "mask")]
 pub(crate) fn insert_and_render_ft_mask(
     renderer: &mut impl GlyphRenderer,
     mask: Arc<Pixmap>,
@@ -582,7 +584,7 @@ pub(crate) fn insert_and_render_ft_mask(
 /// Net effect: `dst.c = dst.c*(1-mask.c) + color.c*mask.c` — the standard
 /// LCD blend. Both masks carry `a = max(subpixel coverage)` so semi-covered
 /// edge columns attenuate rather than punching opaque holes.
-#[cfg(feature = "freetype")]
+#[cfg(feature = "mask")]
 pub(crate) fn render_lcd_from_atlas(
     renderer: &mut impl GlyphRenderer,
     mask_slot: AtlasSlot,
@@ -595,12 +597,7 @@ pub(crate) fn render_lcd_from_atlas(
         tx.floor() + mask_slot.bearing_x as f64,
         ty.floor() + mask_slot.bearing_y as f64,
     ));
-    let area = Rect::new(
-        0.0,
-        0.0,
-        mask_slot.width as f64,
-        mask_slot.height as f64,
-    );
+    let area = Rect::new(0.0, 0.0, mask_slot.width as f64, mask_slot.height as f64);
     let mk_image = |image| Image {
         image,
         sampler: ImageSampler {
@@ -643,7 +640,7 @@ pub(crate) fn render_lcd_from_atlas(
 
 /// Insert an LCD mask pair into the atlas (two slots under variant keys) and
 /// render via [`render_lcd_from_atlas`]. DownDraft patch.
-#[cfg(feature = "freetype")]
+#[cfg(feature = "mask")]
 #[expect(clippy::too_many_arguments, reason = "mirrors insert_and_render_*")]
 pub(crate) fn insert_and_render_lcd(
     renderer: &mut impl GlyphRenderer,
@@ -687,7 +684,7 @@ fn render_bitmap_glyph_from_atlas(
         atlas_slot,
         transform,
         area,
-        quality_for_scale(&transform),
+        ImageQuality::Medium,
         None,
     );
 }
@@ -724,7 +721,7 @@ pub(crate) fn calculate_raster_metrics(bounds: &Rect) -> RasterMetrics {
     // extra pixel to accommodate the horizontal subpixel offset (up to 0.75 px)
     // applied when rasterising into the atlas; the Y axis has no subpixel shift
     // so floor/ceil alone is sufficient. GLYPH_PADDING in the atlas allocator
-    // provides the guard band needed by the hybrid renderer's Extend::Pad sampling.
+    // provides the guard band needed by the GPU renderer's Extend::Pad sampling.
     let min_x = bounds.x0.floor() as i32;
     let max_x = bounds.x1.ceil() as i32 + 1;
 
@@ -741,20 +738,6 @@ pub(crate) fn calculate_raster_metrics(bounds: &Rect) -> RasterMetrics {
         height,
         bearing_x: min_x as i16,
         bearing_y: flipped_min_y as i16,
-    }
-}
-
-/// Choose image sampling quality based on downscale factor.
-///
-/// Returns `High` when the transform scales below 50% (where aliasing is
-/// visible), `Medium` otherwise.
-#[inline]
-pub fn quality_for_scale(transform: &Affine) -> ImageQuality {
-    let [a, _, _, d, _, _] = transform.as_coeffs();
-    if a < 0.5 || d < 0.5 {
-        ImageQuality::High
-    } else {
-        ImageQuality::Medium
     }
 }
 
@@ -785,6 +768,7 @@ pub fn replay_atlas_commands(commands: &mut Vec<AtlasCommand>, target: &mut impl
             AtlasCommand::FillRect(r) => target.fill_rect(&r),
             AtlasCommand::PushClipLayer(c) => target.push_clip_layer(&c),
             AtlasCommand::PushClipPath(c) => target.push_clip_path(&c),
+            AtlasCommand::PushClipRect(r) => target.push_clip_rect(&r),
             AtlasCommand::PushBlendLayer(m) => target.push_blend_layer(m),
             AtlasCommand::PopLayer => target.pop_layer(),
             AtlasCommand::PopClipPath => target.pop_clip_path(),

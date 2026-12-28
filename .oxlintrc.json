@@ -41,9 +41,8 @@
         "**/*.mjs",
         "scripts/**",
         "packages/*/scripts/**",
-        "examples/**",
+        "dev/**",
         "docs/**",
-        "**/test-beds/**",
         "**/test-android/**",
         "**/*-spike.ts",
         "packages/engine/core/src/util/logger.ts"

@@ -232,7 +232,7 @@ export class NativeCanvasContext {
       if (texPtr !== 0n) {
         if (!NativeCanvasContext.loggedFirstAcquire) {
           NativeCanvasContext.loggedFirstAcquire = true;
-          log.info("surface", `first swapchain acquire ok — fmt=${this.format} ${this.width}x${this.height}`);
+          log.debug("surface", `first swapchain acquire ok — fmt=${this.format} ${this.width}x${this.height}`);
           // A presented frame proves the GPU stack healthy — disarm the
           // hardware-boot crash sentinel (see gpu/adapter-policy.ts).
           try { (globalThis as { __ddGpuBootHealthy?: () => void }).__ddGpuBootHealthy?.(); }
@@ -500,6 +500,15 @@ export class NativeSurface extends MiniEventTarget {
   }
 
   get pointerLocked(): boolean { return this._pointerLocked; }
+
+  /** Apply a CSS cursor name to the owning native window. Renderer modules
+   *  use this for embedded web/OSR views whose cursor styles are reported
+   *  out-of-band rather than through DOM style. */
+  setCursor(cursor: string): boolean {
+    const win = (globalThis as { __nativeWindow?: { setCursor?: (cursor: string) => boolean } })
+      .__nativeWindow;
+    return win?.setCursor?.(cursor) === true;
+  }
 
   requestPointerLock(): Promise<void> | void {
     this._pointerLocked = true;

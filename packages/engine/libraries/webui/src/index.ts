@@ -14,7 +14,7 @@
 // ============================================================================
 
 export type {
-    WebUiBackend, WebUiEvent, WebUiHostBridge, WebUiInputEvent,
+    WebUiBackend, WebUiColorScheme, WebUiEvent, WebUiHostBridge, WebUiInputEvent,
     WebUiNavOp,
     WebUiPixelFormat, WebUiViewConfig,
     WebUiViewStatus

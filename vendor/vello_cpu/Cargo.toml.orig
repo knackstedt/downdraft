@@ -1,6 +1,6 @@
 [package]
 name = "vello_cpu"
-version = "0.1.0"
+version = "0.3.0"
 description = "A CPU-based renderer for Vello, optimized for SIMD and multithreaded execution."
 categories = ["rendering", "graphics"]
 keywords = ["2d", "vector-graphics"]
@@ -25,6 +25,9 @@ crossbeam-channel = { workspace = true, optional = true }
 ordered-channel = { workspace = true, optional = true, features = ["crossbeam-channel"] }
 rayon = { workspace = true, optional = true }
 thread_local = { workspace = true, optional = true }
+
+[dev-dependencies]
+fearless_simd = { workspace = true, features = ["force_support_fallback"] }
 
 [features]
 # If adding new features, also add to `src/lib.rs`

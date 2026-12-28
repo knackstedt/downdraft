@@ -403,7 +403,7 @@ export async function bootstrapApp(opts: BootstrapAppOptions): Promise<void> {
     deterministic,
     getActiveModules: opts.getActiveModules,
   });
-  log.info("bootstrap-app", encodeFeatureLogLine(renderFeatureLog));
+  log.debug("bootstrap-app", encodeFeatureLogLine(renderFeatureLog));
 
   // 7. FPS polling (if onFpsUpdate provided). unref so the interval can't
   //    pin the runtime after the window closes (packaged mode has no session

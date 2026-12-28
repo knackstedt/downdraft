@@ -1,6 +1,6 @@
 {
   "git": {
-    "sha1": "1b63b04c03873d81109b25316a7a523bec17b5e6"
+    "sha1": "f3000c8d9e7a9c7e6abb09b9587238bf8b4860ff"
   },
-  "path_in_vcs": "sparse_strips/vello_cpu"
+  "path_in_vcs": "vello_cpu"
 }

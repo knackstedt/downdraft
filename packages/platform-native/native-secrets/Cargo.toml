@@ -16,4 +16,5 @@ crate-type = ["cdylib", "rlib"]
 # session secret-service simply has no credential store instead of failing
 # to load the platform library entirely.
 [dependencies]
+downdraft-native-log = { path = "../../../native-shared/logging" }
 keyring = "4"

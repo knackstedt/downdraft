@@ -8,15 +8,15 @@
 // packages/native-mobile-android-<arch>/{lib,include}/. Called by publish.yml
 // before scripts/publish-packages.mjs.
 //
-// Bundle layout (produced by packages/node-mobile/scripts/package-android.mjs
-// / the node-mobile.yml workflow):
+// Bundle layout (produced by the node-mobile.yml workflow):
 //   libnode.so          → lib/libnode.so
+//   icudt*l.dat         → lib/icudt*l.dat (when the artifact carries it)
 //   include/node/*.h    → include/node/*.h
 // ============================================================================
 
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readdirSync, rmSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
@@ -63,6 +63,12 @@ for (const tarball of tarballs.values()) {
   // libc++_shared.so ships beside libnode — same-NDK pairing matters.
   const cxxShared = join(extractDir, abiDir, "libc++_shared.so");
   if (existsSync(cxxShared)) execFileSync("cp", [cxxShared, join(libDir, "libc++_shared.so")]);
+  // Full-flavor small-icu builds ship exact-version external ICU data beside
+  // libnode so package-mobile can protect Intl.Segmenter from the missing
+  // break-iterator crash. Copy whichever icudt*l.dat the artifact carries.
+  readdirSync(join(extractDir, abiDir))
+    .filter((f) => /^icudt\d+l\.dat$/.test(f))
+    .forEach((f) => execFileSync("cp", [join(extractDir, abiDir, f), join(libDir, f)]));
   const incSrc = join(extractDir, "include");
   if (existsSync(incSrc)) {
     execFileSync("cp", ["-r", incSrc, join(pkgDir, "include")]);

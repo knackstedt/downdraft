@@ -17,32 +17,32 @@ A comprehensive cross-thread profiling + tracing system (Puffin-style flame grap
   - `WarningEngine` — multi-level warning-rules engine. Rules fire in two modes: instantaneous (worker-side, `checkInstant()`) and windowed (renderer-side, `checkWindow()`). Supports auto-trace (starts recording on warning).
   - `EventLoopMonitor` — rAF jitter, long-task detection, idle headroom measurement.
   - `TraceEventWriter` — Chrome Trace Event / Perfetto / Spall format export.
-  - IOPS patches: `patchOpfsPrototypes()` + `patchIndexedDbPrototypes()` — wrap OPFS/IDB methods to record IOPS to the ring. `disableRendererIndexedDb()` — patches the renderer's `indexedDB.open` to throw (renderer should not do I/O).
+  - IOPS ring: the SAB layout reserves an IOPS record ring written through `IopsRingWriter`, but the OPFS/IndexedDB prototype patches (`patchOpfsPrototypes`/`patchIndexedDbPrototypes`/`disableRendererIndexedDb`) were **removed** — those storage APIs don't exist on the native runtime. The ring remains for app-instrumented I/O.
   - `worker-prelude.ts` — imported at the top of every instrumented worker. On load, detects worker realm, and if a ProfilingSAB is attached, claims a slot + initializes all writers + the warning engine + event-loop monitor + patches prototypes.
 - **`@downdraft/engine/worker/instrumented-worker-host`** — `InstrumentedWorkerHost` (extends `BaseWorkerHost`) auto-attaches the ProfilingSAB before `onInit()`. `exposeProfilingApi()` merges `__profilingAttach` / `__profilingAddRule` / `__profilingOnWarning` RPC methods into a worker's `expose()` API.
 - **Worker prelude wiring** — there is no Vite injection plugin; engine worker entries import `worker-prelude` directly (`sim-worker-base.ts`, `task-worker.ts`, `quickjs-bridge.ts`, `wasm-worker.ts`), so instrumentation is unconditional for engine-owned workers. App-authored workers that want instrumentation should import `@downdraft/engine/profiling`'s `worker-prelude` at the top of the worker entry.
 - **`@downdraft/engine/modules/debug`** — extended with:
   - `DebugViewDescriptor` + `registerView()` — declarative registration of profiler overlay views.
   - `attachProfilingSAB()` / `getProfilingSAB()` — SAB management on the devtools API.
-  - `ProfilingBridge` — renderer-side bridge that creates the ProfilingSAB, runs the WarningEngine + EventLoopMonitor + TraceEventWriter, drains the warning ring each frame, fires auto-trace, and registers the 10 built-in view descriptors.
+  - `ProfilingBridge` — renderer-side bridge that creates the ProfilingSAB, runs the WarningEngine + EventLoopMonitor + TraceEventWriter, drains the warning ring each frame, fires auto-trace, and registers the 8 built-in view descriptors.
   - `initDevTools({ profiling: true })` — creates the ProfilingBridge + exposes the ProfilingSAB on `__downdraftDevtools`.
   - `exposeDevToolsApi()` — now merges `exposeProfilingApi()` so workers get both devtools + profiling RPC methods.
 - **`@downdraft/engine/core/telemetry`** — the collector/profilers/GC controller that feed the devtools host. The imui-based `DebugOverlay`/`ProfilerOverlay` in-app panels and the pixi-based profiler overlay library have been deleted.
 
-### Built-in views (10)
+### Built-in views (8)
 
 | View | Kind | Description |
 |------|------|-------------|
 | Memory | `memory` | Heap used / total per worker |
 | CPU | `cpu` | CPU percent + frame time per worker |
 | Task Latency | `task-latency` | p50/p95/p99/max task latency |
-| IOPS: OPFS | `iops-opfs` | OPFS I/O operations (op, tag, bytes, latency) |
-| IOPS: IDB | `iops-idb` | IndexedDB I/O operations |
 | Event Loop | `event-loop` | rAF jitter, long tasks, idle headroom |
 | GC & Heap | `gc-heap` | GC pauses, heap over time, snapshot + force-GC |
 | Flame Graph | `flame-graph` | Puffin-style task latency flame graph |
 | GPU Passes | `gpu-passes` | WebGPU pass timings (render/compute/blit) |
 | Warnings | `warnings` | Profiling warnings + auto-trace log |
+
+(The `iops-opfs`/`iops-idb` views were removed with the storage-IOPS instrumentation — OPFS/IndexedDB don't exist on the native runtime.)
 
 ### WebGPU timestamp queries
 
@@ -68,5 +68,5 @@ The following execution paths are instrumented with `recordTaskLatency()` + `che
 
 (The old `profilingPreludePlugin` Vite option and the `enableProfilingOverlay` in-app overlay are gone — profiling surfaces live in the devtools host.)
 
-Code lives under `packages/engine/core/src/profiling/` (one file per primitive above, plus `iops/` patches), `core/src/worker/instrumented-worker-host.ts`, `modules/debug/src/profiling-bridge.ts` + `debug-view-descriptors.ts`, and `core/src/telemetry/gpu-{timer-pool,profiler}.ts`.
+Code lives under `packages/engine/core/src/profiling/` (one file per primitive above), `core/src/worker/instrumented-worker-host.ts`, `modules/debug/src/profiling-bridge.ts` + `debug-view-descriptors.ts`, and `core/src/telemetry/gpu-{timer-pool,profiler}.ts`.
 

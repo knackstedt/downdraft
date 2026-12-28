@@ -3,20 +3,20 @@ import type { AppModule } from "@downdraft/engine/app/main";
 // ============================================================================
 // Minimal app template — declarative AppModule
 //
-// The SAME module drives both entry points:
-//   src/native-entry.ts — Bun + SDL + wgpu-native (draft dev, the default)
+// The module is booted by src/native-entry.ts on the native runtime —
+// winit + wgpu under Bun, Node, or Deno (`draft dev` or a packaged build).
 //
 // For a more complete example with WebGPU rendering, sim worker, and
-// libraries, see the "full" template (`draft init --template full`).
+// libraries, see the "full" template (`draft new --template full`).
 // ============================================================================
 
 export const appModule: AppModule = {
-  // Renderer factory — creates the renderer from a canvas element
-  renderer: (canvas) => ({
+  // Renderer factory — creates the renderer from the native RenderSurface.
+  // This no-op renderer satisfies the AppRendererLike contract; replace it
+  // with AppRenderer when you want GPU rendering.
+  renderer: (_surface) => ({
     async init() { return true; },
-    setBuffers() {},
-    setupInputListeners() {},
-    render() {},
+    start() {},
     stop() {},
     getFPS() { return 0; },
   }),

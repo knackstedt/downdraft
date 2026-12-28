@@ -1,0 +1,8 @@
+{
+  "name": "devtools-target",
+  "version": "0.1.0",
+  "native": {
+    "appId": "downdraft-dd-target",
+    "title": "Devtools Target"
+  }
+}

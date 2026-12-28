@@ -14,6 +14,7 @@ import { MiniEventTarget } from "../dom/mini-event-target";
 import type { ptr } from "../ffi/ffi-adapter";
 import { wgpu } from "../gpu/wgpu-ffi";
 import { fireGlobalHotkey } from "./global-hotkeys";
+import { pullDropPayload, type DropPathPull } from "./drop-payload";
 import { NativeSurface } from "./native-surface";
 import {
     DD_EVENT_CLOSE_REQUEST,
@@ -56,6 +57,10 @@ import {
     KMOD_SHIFT,
     win,
     winDesktop,
+    winCursor,
+    winClipboardExt,
+    winDisplayExt,
+    winDrop,
     winExt,
     winMulti,
     wireButtonsToDom
@@ -104,7 +109,8 @@ export interface NativeWindowConfig {
    *  No-op on other platforms and on libs predating the symbol. */
   appId?: string;
   /** Path to an image decoded as the window icon (_NET_WM_ICON on X11,
-   *  taskbar icon on Windows; Wayland resolves icons via appId instead). */
+   *  taskbar icon on Windows, xdg-toplevel-icon-v1 on supporting Wayland
+   *  compositors; other Wayland compositors resolve icons via appId). */
   iconPath?: string;
   /** Secondary window (overlay/splitscreen) — created through
    *  dd_window_secondary_create against a live primary window instead of the
@@ -130,6 +136,10 @@ export interface NativeWindowConfig {
   minHeight?: number;
   maxWidth?: number;
   maxHeight?: number;
+}
+
+export function isHeadlessWindowRequested(): boolean {
+  return process.env.DOWNDRAFT_HEADLESS === "1" && process.env.DOWNDRAFT_HEADED !== "1";
 }
 
 type RAFCallback = (time: number) => void;
@@ -161,8 +171,8 @@ const RAF_DISPATCH_EPSILON_MS = 0.5;
 // Window-event read buffer — shared across NativeWindow instances: events are
 // consumed synchronously on this thread, and an event popped by one
 // window's loop is forwarded to the owning window's handler with these
-// views still hot (a routed Drop/Text payload lives in the buffer, not in
-// the per-event int slots). i32 slot 15 carries the owning window handle.
+// views still hot (a routed Text payload lives in the buffer, not in the
+// per-event int slots). i32 slot 15 carries the owning window handle.
 const sharedEventData = new ArrayBuffer(64);
 const sharedEventView = new Int32Array(sharedEventData);
 const sharedEventFloatView = new Float32Array(sharedEventData);
@@ -215,7 +225,7 @@ export class NativeWindow extends MiniEventTarget {
   private idleLoopStreak = 0;
   // Pump-loop observability — always-on counters (a few int bumps per
   // iteration, noise next to the FFI call); the 5s stats line is gated on
-  // DOWNDRAFT_PUMP_STATS and lands on stdout (logcat on Android). The
+  // DOWNDRAFT_PUMP_STATS and is emitted through the standard logger. The
   // native side reports its own queue-residency counters via pumpStatsBuf.
   private pumpStats = { iters: 0, waits: 0, emptyWaits: 0, events: 0, dispatches: 0 };
   private pumpStatsBuf = new BigInt64Array(4);
@@ -258,7 +268,16 @@ export class NativeWindow extends MiniEventTarget {
   // Latest window resize, coalesced — the native pump emits one event per pixel during a
   // drag (and a burst on maximize); only the newest dims are applied, once
   // per loop iteration, so listeners + the surface see a single resize.
-  private pendingResize: { width: number; height: number } | null = null;
+  private pendingResize: { width: number; height: number; source: "event" | "reconcile" } | null = null;
+
+  /** Queue a resize, preserving event-derived data over a same-iteration
+   *  reconcile snapshot. Reconcile is ground truth on its own iteration, but
+   *  it must not clobber a newer native resize that is already queued. */
+  private queuePendingResize(width: number, height: number, source: "event" | "reconcile"): void {
+    if (!(width > 0) || !(height > 0)) return;
+    if (source === "reconcile" && this.pendingResize?.source === "event") return;
+    this.pendingResize = { width, height, source };
+  }
   // Extent-reconcile cadence (see the runLoop check) — resizes can be missed
   // entirely when the platform moves/resizes the window outside winit's
   // event stream (monitor disconnect re-homing, WM re-tiles on output
@@ -321,12 +340,36 @@ export class NativeWindow extends MiniEventTarget {
   // pointer/mouse events (deltas feed pointer-locked camera look; absent
   // values are read as undefined → NaN by app handlers).
   private lastTouchPos = new Map<number, [number, number]>();
+  // Long-press context-click synthesis for the primary touch. Mobile UIs do
+  // not have a right button; without this translation NativeActivity apps can
+  // never reach either DOM contextmenu handlers or the right-button paths of
+  // custom GPU surfaces.
+  private touchLongPress: {
+    id: number;
+    x: number;
+    y: number;
+    fired: boolean;
+  } | null = null;
+  private touchLongPressTimer: ReturnType<typeof setTimeout> | null = null;
+  private static readonly TOUCH_LONG_PRESS_MS = 550;
+  // clientX/Y are buffer px here. 28px is ~14dp at density 2 — close to
+  // Android's long-press touch slop without canceling on ordinary finger noise.
+  private static readonly TOUCH_LONG_PRESS_SLOP_PX = 28;
   // Set on DD_EVENT_SUSPENDED, cleared on RESUMED — gates the resume path's
   // surface recreation.
   private surfaceSuspended = false;
 
   constructor(config: NativeWindowConfig) {
     super();
+    // Width/height are public config input: NaN, zero, negatives, and huge
+    // values otherwise reach native creation, where clamping silently turns
+    // them into 1px or WM-specific geometry. Normalize to a sane positive
+    // integer before any create/early-host path consumes them.
+    config = {
+      ...config,
+      width: Number.isFinite(config.width) ? Math.max(1, Math.min(16384, Math.round(config.width))) : 1280,
+      height: Number.isFinite(config.height) ? Math.max(1, Math.min(16384, Math.round(config.height))) : 720,
+    };
     // 1. Create the native window — identity/icon must land before create (the
     // winit attrs bake them in); env-based DD_APP_ID/DD_APP_ICON covers
     // launcher-exported env, these cover runtimes whose process.env writes
@@ -418,8 +461,21 @@ export class NativeWindow extends MiniEventTarget {
 
     // 3. Create NativeSurface — the scale-factor getter feeds its CSS-px
     //    clientWidth/clientHeight (the window polyfill doesn't exist yet).
+    //    Seed from the real post-create extent, not the requested logical
+    //    dimensions: KWin placement/scaling/restored state may already have
+    //    changed them, and a stale first swapchain causes the launch-time
+    //    resize/reconfigure churn seen on Plasma.
+    let surfaceWidth = config.width;
+    let surfaceHeight = config.height;
+    try {
+      const actual = this.getWindowSize();
+      if (actual.width > 0 && actual.height > 0) {
+        surfaceWidth = actual.width;
+        surfaceHeight = actual.height;
+      }
+    } catch { /* pre-size libs — requested dims are the only fallback */ }
     this.surface = new NativeSurface(
-      config.width, config.height, this.surfacePtr,
+      surfaceWidth, surfaceHeight, this.surfacePtr,
       () => this.getDisplayInfo().scaleFactor,
     );
     this.startTime = performance.now();
@@ -511,6 +567,14 @@ export class NativeWindow extends MiniEventTarget {
     }
   }
 
+  /** Decode + apply a window icon after creation. Primarily for adopted
+   *  early-boot windows whose real entry config arrives after the native
+   *  window already exists. Returns false when the lib/decode rejects it. */
+  setIcon(path: string): boolean {
+    try { return winExt.dd_window_set_icon_file?.(path) === 0; }
+    catch { return false; }
+  }
+
   /** Arm the activation-retry loop as if config.focused had been passed —
    *  used when an adopted host was created before the caller's window
    *  config was known. */
@@ -590,6 +654,14 @@ export class NativeWindow extends MiniEventTarget {
     if (--this.textInputArms === 0) win.dd_window_stop_text_input();
   }
 
+  /** Re-request the soft keyboard without taking another refcounted arm.
+   *  Android lets the user dismiss the IME independently of the logical
+   *  text-input arm; editable surfaces call this on a repeat tap inside an
+   *  active edit session so the keyboard can be raised again. */
+  requestTextInput(): void {
+    win.dd_window_start_text_input();
+  }
+
   /** Set the text input rect (for IME candidate window positioning). */
   setTextInputRect(x: number, y: number, w: number, h: number): void {
     win.dd_window_set_text_input_rect(x, y, w, h);
@@ -645,15 +717,47 @@ export class NativeWindow extends MiniEventTarget {
     if (this.windowHandle === 0) win.dd_window_set_size(width, height);
   }
 
-  /** Refresh rate (Hz) and content scale factor of the display the window is on. */
-  getDisplayInfo(): { refreshRate: number; scaleFactor: number } {
+  /** Precise refresh rate (millihertz) and content scale factor of the
+   *  display the window is on. Millihertz matters on mixed-refresh desktops:
+   *  truncating 99.98/143.98Hz to integer Hz measurably mis-paces software
+   *  rAF and compounds FIFO backpressure at launch. */
+  getDisplayMetrics(): { refreshMillihertz: number; scaleFactor: number } {
     const refresh = new Int32Array(1);
     const scale = new Float32Array(1);
-    win.dd_window_get_display_info(refresh as any, scale as any);
-    const hz = refresh[0]! > 0 ? refresh[0]!
-      : this.vsyncIntervalMs > 0 ? 1000 / this.vsyncIntervalMs
+    const precise = winDisplayExt.dd_window_get_display_info_precise;
+    if (precise) {
+      precise(refresh as any, scale as any);
+    } else {
+      win.dd_window_get_display_info(refresh as any, scale as any);
+      refresh[0] = refresh[0]! * 1000;
+    }
+    const mhz = refresh[0]! > 0 ? refresh[0]!
+      : this.vsyncIntervalMs > 0 ? Math.round(1000_000 / this.vsyncIntervalMs)
       : 0;
-    return { refreshRate: hz, scaleFactor: scale[0] ?? 1.0 };
+    return { refreshMillihertz: mhz, scaleFactor: scale[0] ?? 1.0 };
+  }
+
+  /** Refresh rate (Hz) and content scale factor of the display the window is on. */
+  getDisplayInfo(): { refreshRate: number; scaleFactor: number } {
+    const metrics = this.getDisplayMetrics();
+    return { refreshRate: metrics.refreshMillihertz / 1000, scaleFactor: metrics.scaleFactor };
+  }
+
+  /** Physical bounds of every currently attached monitor, best-effort. */
+  getMonitorBounds(): { x: number; y: number; width: number; height: number }[] {
+    const countFn = winDisplayExt.dd_window_get_monitor_count;
+    const boundsFn = winDisplayExt.dd_window_get_monitor_bounds;
+    if (!countFn || !boundsFn) return [];
+    const count = Math.max(0, countFn());
+    const out: { x: number; y: number; width: number; height: number }[] = [];
+    for (let i = 0; i < count; i++) {
+      const v = new Int32Array(4);
+      if (boundsFn(i, v.subarray(0, 1) as any, v.subarray(1, 2) as any, v.subarray(2, 3) as any, v.subarray(3, 4) as any) === 1
+        && v[2]! > 0 && v[3]! > 0) {
+        out.push({ x: v[0]!, y: v[1]!, width: v[2]!, height: v[3]! });
+      }
+    }
+    return out;
   }
 
   /** Push DD_EVENT_QUIT so the event loop exits through the normal close path. */
@@ -724,9 +828,10 @@ export class NativeWindow extends MiniEventTarget {
     const now = performance.now();
     if (this.frameIntervalMs <= 0 || now - this.frameIntervalCheckedAt > NativeWindow.FRAME_INTERVAL_RECHECK_MS) {
       this.frameIntervalCheckedAt = now;
-      const hz = this.getDisplayInfo().refreshRate;
-      if (hz > 0) {
-        const interval = 1000 / hz;
+      const mhz = this.getDisplayMetrics().refreshMillihertz;
+      const hz = mhz / 1000;
+      if (mhz > 0) {
+        const interval = 1000_000 / mhz;
         // current_monitor() flaps when the window straddles displays with
         // different refresh rates (e.g. 360Hz + 100Hz) — each flap used to
         // re-pace the loop every recheck. Require two consecutive agreeing
@@ -759,6 +864,19 @@ export class NativeWindow extends MiniEventTarget {
 
   setClipboardText(text: string): void {
     win.dd_window_set_clipboard(text);
+  }
+
+  /** Copy tightly packed RGBA8 pixels as an image (Linux: image/png). */
+  setClipboardImage(width: number, height: number, rgba: Uint8Array): boolean {
+    const f = winClipboardExt.dd_window_set_clipboard_image_rgba;
+    if (!f || rgba.length !== width * height * 4) return false;
+    return f(width, height, rgba as any, rgba.length) === 1;
+  }
+
+  /** Copy a file object (paste into file managers / attachment targets). */
+  setClipboardFile(path: string): boolean {
+    const f = winClipboardExt.dd_window_set_clipboard_file;
+    return !!f && f(path) === 1;
   }
 
   getClipboardText(): string {
@@ -856,12 +974,12 @@ export class NativeWindow extends MiniEventTarget {
           if (sz.width !== this.surface.width || sz.height !== this.surface.height) {
             log.warn("native-window",
               `extent reconcile: surface ${this.surface.width}x${this.surface.height} ≠ window ${sz.width}x${sz.height} — re-syncing`);
-            this.pendingResize = { width: sz.width, height: sz.height };
+            this.queuePendingResize(sz.width, sz.height, "reconcile");
           } else if (!this.pendingResize) {
             // Same physical extent — still nudge so a silent scale-factor
             // drift recomputes the surface's CSS dims (deduped inside
             // resize()), but never clobber a real queued resize.
-            this.pendingResize = { width: sz.width, height: sz.height };
+            this.queuePendingResize(sz.width, sz.height, "reconcile");
           }
         }
       }
@@ -1005,6 +1123,67 @@ export class NativeWindow extends MiniEventTarget {
    * bus key/up handlers). MiniEventTarget has no real bubbling, so we
    * dispatch the same event object to both, target first.
    */
+  private cancelTouchLongPress(): void {
+    if (this.touchLongPressTimer !== null) {
+      clearTimeout(this.touchLongPressTimer);
+      this.touchLongPressTimer = null;
+    }
+    this.touchLongPress = null;
+  }
+
+  private armTouchLongPress(id: number, x: number, y: number): void {
+    this.cancelTouchLongPress();
+    this.touchLongPress = { id, x, y, fired: false };
+    this.touchLongPressTimer = setTimeout(() => {
+      const lp = this.touchLongPress;
+      if (!lp || lp.id !== id) return;
+      lp.fired = true;
+      this.touchLongPressTimer = null;
+      const common = {
+        clientX: lp.x,
+        clientY: lp.y,
+        movementX: 0,
+        movementY: 0,
+        ...this.modifiers(0),
+        preventDefault: () => {},
+        stopPropagation: () => {},
+        stopImmediatePropagation: () => {},
+      };
+      const pointer = {
+        ...common,
+        pointerId: TOUCH_POINTER_BASE + lp.id,
+        pointerType: "touch",
+        isPrimary: true,
+        width: 1,
+        height: 1,
+      };
+      // Custom GPU surfaces key context menus off the right-button pointer
+      // transition. DOM parity additionally wants the contextmenu event;
+      // dispatching both here keeps Blitz chrome and canvas-style surfaces on
+      // one mobile gesture without requiring every app to implement a timer.
+      this.dispatchInputEvent({
+        ...pointer,
+        type: "pointerdown",
+        button: 2,
+        buttons: 2,
+        pressure: 0.5,
+      });
+      this.dispatchInputEvent({
+        ...pointer,
+        type: "pointerup",
+        button: 2,
+        buttons: 0,
+        pressure: 0,
+      });
+      this.dispatchInputEvent({
+        ...common,
+        type: "contextmenu",
+        button: 2,
+        buttons: 2,
+      });
+    }, NativeWindow.TOUCH_LONG_PRESS_MS);
+  }
+
   private dispatchInputEvent(event: any): void {
     this.surface?.dispatchEvent(event);
     // MiniEventTarget sets __miniStop when a surface listener calls
@@ -1044,9 +1223,8 @@ export class NativeWindow extends MiniEventTarget {
 
   /** Route a popped event to its owning window by the handle in slot 15 —
    *  one shared queue feeds every window's loop, and whichever instance pops
-   *  an event forwards it. Handles are 0/1/2… so a garbage wid (Drop paths
-   *  ≥60 bytes overwrite slot 15) can never alias a live window — it falls
-   *  back to the primary, then to the popper. */
+   *  an event forwards it. Handles are 0/1/2…; an unknown wid falls back to
+   *  the primary, then to the popper. */
   private routeEvent(eventType: number): void {
     const wid = sharedEventView[15] ?? 0;
     const target = NativeWindow.byHandle.get(wid)
@@ -1183,7 +1361,7 @@ export class NativeWindow extends MiniEventTarget {
         // re-homing). Nudge pendingResize so the surface recomputes its CSS
         // dims against the live factor — deduped when nothing changed.
         const sz = this.getWindowSize();
-        if (sz.width > 0 && sz.height > 0) this.pendingResize = { width: sz.width, height: sz.height };
+        if (sz.width > 0 && sz.height > 0) this.queuePendingResize(sz.width, sz.height, "reconcile");
         this.dispatchEvent({ type: "moved", x: eventView[0], y: eventView[1] });
         break;
       }
@@ -1195,14 +1373,23 @@ export class NativeWindow extends MiniEventTarget {
         // recomputes and re-fires "resize" even when no Resized arrives.
         // (Also re-fires CanvasResizeWatcher, which re-reads the live DPR.)
         const sz = this.getWindowSize();
-        if (sz.width > 0 && sz.height > 0) this.pendingResize = { width: sz.width, height: sz.height };
+        if (sz.width > 0 && sz.height > 0) this.queuePendingResize(sz.width, sz.height, "reconcile");
         this.dispatchEvent({ type: "scale-changed", scaleFactor: floatView[0] });
         break;
       }
 
       case DD_EVENT_DROP_FILE: {
-        const path = new TextDecoder().decode(new Uint8Array(sharedEventData)).replace(/\0.*$/, "");
-        if (path) this.dispatchEvent({ type: "dropfile", path });
+        // slot14 is the out-of-band payload id on current native libs; bytes
+        // 0..55 remain a legacy inline preview for older libs/consumers.
+        const bytes = new Uint8Array(eventView.buffer, eventView.byteOffset, eventView.byteLength);
+        const payload = pullDropPayload(eventView[14] ?? 0, bytes, winDrop.dd_window_drop_path as DropPathPull | undefined);
+        if (payload.path) this.dispatchEvent({
+          type: "dropfile",
+          path: payload.path,
+          paths: [payload.path],
+          pathBytes: payload.pathBytes,
+          pathsBytes: payload.pathBytes ? [payload.pathBytes] : undefined,
+        });
         break;
       }
 
@@ -1230,6 +1417,20 @@ export class NativeWindow extends MiniEventTarget {
           stopPropagation: () => {},
           stopImmediatePropagation: () => {},
         });
+        // Android IME key events arrive through NativeInputConnection's
+        // sendKeyEvent path with no winit WindowEvent::KeyboardInput.text
+        // companion. Emit the same keydown → textinput ordering real desktop
+        // input uses; IMEs that instead call commitText never emit this key
+        // event, so the paths do not double-insert.
+        if (IS_ANDROID) {
+          const logicalCp = eventView[3]!;
+          const chorded = (mod & KMOD_GUI) !== 0
+            || (mod & KMOD_CTRL) !== 0 && (mod & KMOD_ALT) === 0;
+          if (!chorded && logicalCp >= 0x20 && logicalCp <= 0x10ffff
+            && !(logicalCp >= 0xd800 && logicalCp <= 0xdfff) && logicalCp !== 0x7f) {
+            this.dispatchEvent({ type: "textinput", text: String.fromCodePoint(logicalCp) });
+          }
+        }
         break;
       }
 
@@ -1419,7 +1620,12 @@ export class NativeWindow extends MiniEventTarget {
 
       case DD_EVENT_RESIZE:
         // Coalesced — applied once per loop iteration by flushPendingResize().
-        this.pendingResize = { width: eventView[0], height: eventView[1] };
+        // Older native libs can still forward 0×0 minimize transients; those
+        // are occlusion, not a real resize, and must never clobber a valid
+        // queued extent.
+        if (eventView[0]! > 0 && eventView[1]! > 0) {
+          this.queuePendingResize(eventView[0]!, eventView[1]!, "event");
+        }
         break;
 
       case DD_EVENT_TEXT_INPUT: {
@@ -1446,10 +1652,21 @@ export class NativeWindow extends MiniEventTarget {
         const movementY = lastTouch ? rawY - lastTouch[1] : 0;
         if (phase === 2 || phase === 3) this.lastTouchPos.delete(id);
         else this.lastTouchPos.set(id, [rawX, rawY]);
-        if (phase === 0 && this.primaryTouchId === null) this.primaryTouchId = id;
+        const hadPrimaryTouch = this.primaryTouchId !== null;
+        if (phase === 0 && !hadPrimaryTouch) this.primaryTouchId = id;
         // Touch contact is engagement too (see MOUSE_DOWN).
         if (phase === 0) { this.gestureSeen = true; this.applyPendingGrab(); }
         const isPrimary = this.primaryTouchId === id;
+        if (phase === 0 && isPrimary) this.armTouchLongPress(id, x, y);
+        // A second contact is a scroll/pinch gesture, not a long press.
+        if (phase === 0 && hadPrimaryTouch && !isPrimary) this.cancelTouchLongPress();
+        const activeLongPress = isPrimary && this.touchLongPress?.id === id ? this.touchLongPress : null;
+        if (phase === 1 && activeLongPress && !activeLongPress.fired) {
+          const dx = x - activeLongPress.x;
+          const dy = y - activeLongPress.y;
+          if (Math.hypot(dx, dy) > NativeWindow.TOUCH_LONG_PRESS_SLOP_PX) this.cancelTouchLongPress();
+        }
+        const longPressFired = phase === 2 && activeLongPress?.fired === true;
         const down = phase === 0 || phase === 1;
         const base = {
           clientX: x,
@@ -1481,11 +1698,16 @@ export class NativeWindow extends MiniEventTarget {
           this.dispatchInputEvent({ ...base, type: mouseType });
           if (phase === 0) this.lastMouseDown = { button: 0 };
           if (phase === 2 && this.lastMouseDown) {
-            this.dispatchInputEvent({ ...base, type: "click", detail: 1 });
+            // A completed long press is the context gesture; its trailing
+            // release must not also activate whatever sits under the finger.
+            if (!longPressFired) this.dispatchInputEvent({ ...base, type: "click", detail: 1 });
             this.lastMouseDown = null;
           }
         }
-        if ((phase === 2 || phase === 3) && isPrimary) this.primaryTouchId = null;
+        if ((phase === 2 || phase === 3) && isPrimary) {
+          this.cancelTouchLongPress();
+          this.primaryTouchId = null;
+        }
         break;
       }
 
@@ -1538,7 +1760,7 @@ export class NativeWindow extends MiniEventTarget {
           this.surface?.rebindSurface(this.surfacePtr);
           const sz = this.getWindowSize();
           if (sz.width > 0 && sz.height > 0) {
-            this.pendingResize = { width: sz.width, height: sz.height };
+            this.queuePendingResize(sz.width, sz.height, "reconcile");
           }
         }
         this.surfaceSuspended = false;
@@ -1638,6 +1860,14 @@ export class NativeWindow extends MiniEventTarget {
    *  the platform supports it. */
   requestAttention(urgent = false): void {
     winDesktop.dd_window_secondary_request_attention?.(this.windowHandle, urgent ? 1 : 0);
+  }
+
+  /** Apply a standard CSS cursor name to this window. Returns false on old
+   *  native libs / unknown names. Primarily for embedded web views, where
+   *  the page-reported cursor cannot affect the host window by itself. */
+  setCursor(cursor: string): boolean {
+    try { return (winCursor.dd_window_secondary_set_cursor?.(this.windowHandle, cursor) ?? 0) === 1; }
+    catch { return false; }
   }
 
   /** Effective window theme — "light" | "dark" | "unknown" (absent lib or

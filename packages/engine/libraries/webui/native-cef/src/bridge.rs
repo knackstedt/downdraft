@@ -12,6 +12,10 @@ pub const MSG_EVAL_RES: &str = "dd:eval:res";
 pub const MSG_POST: &str = "dd:post";
 /// renderer → browser: page → host message. args: [payload_json].
 pub const MSG_MSG: &str = "dd:msg";
+/// renderer → browser: helper diagnostic. args: [level, message]. Renderer
+/// subprocesses inherit the host's stderr, so helper diagnostics must ride
+/// the process-message channel and be emitted by the browser-side log queue.
+pub const MSG_LOG: &str = "dd:log";
 
 /// Injected into each V8 context by the helper's on_context_created.
 /// Defines `globalThis.downdraft.postMessage` (→ __ddSend, the V8-native

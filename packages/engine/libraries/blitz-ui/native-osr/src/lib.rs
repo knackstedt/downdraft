@@ -11,12 +11,17 @@
 //! buffer) or `dd_osr_frame_into` (copy into a host-bound SharedArrayBuffer —
 //! the zero-copy path used by the html-ui worker channel).
 
+#![deny(clippy::print_stdout, clippy::print_stderr)]
+downdraft_native_log::dd_native_log_export!();
+
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::os::raw::{c_int, c_void};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::str::FromStr;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+#[cfg(target_os = "linux")]
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
@@ -32,7 +37,7 @@ use blitz_traits::events::{
     PointerCoords, PointerDetails, UiEvent,
 };
 use blitz_traits::shell::{ColorScheme, ShellProvider, Viewport};
-use keyboard_types::{Code, Key, Location, Modifiers};
+use keyboard_types::{Code, Key, Location, Modifiers, NamedKey};
 use linebender_resource_handle::Blob;
 
 mod damage;
@@ -63,7 +68,7 @@ fn kbt_modifiers(bits: u32) -> Modifiers {
         m.insert(Modifiers::ALT);
     }
     if bits & 8 != 0 {
-        m.insert(Modifiers::SUPER);
+        m.insert(Modifiers::META);
     }
     m
 }
@@ -201,6 +206,10 @@ pub struct OsrDoc {
     prev_pixels: Vec<u8>,
     /// Pixel-space bounding box [x,y,w,h] of the last frame()'s changes.
     dirty_rect: [u32; 4],
+    /// Flattened [count, x,y,w,h, ...] band split of the last banded write —
+    /// read back through dd_osr_frame_bands so the host can upload several
+    /// small rects instead of one sparse union bbox.
+    last_bands: Vec<u32>,
     pub(crate) dirty: bool,
     /// Set by FlagShell whenever the document requests a repaint (hover,
     /// scroll, focus, ...). Folded into `dirty` by pending()/frame().
@@ -486,6 +495,7 @@ fn trim_malloc_arena() -> c_int {
     unsafe { malloc_trim(0) }
 }
 
+#[cfg(target_os = "linux")]
 fn now_millis() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -493,6 +503,7 @@ fn now_millis() -> u64 {
         .unwrap_or(0)
 }
 
+#[cfg(target_os = "linux")]
 static LAST_TRIM_MS: AtomicU64 = AtomicU64::new(0);
 
 /// malloc_trim after big drops (doc rebuild/destroy, subtree clears), max
@@ -560,12 +571,14 @@ pub unsafe extern "C" fn dd_osr_memory_stats(handle: *mut OsrDoc) -> *const u8 {
         });
         let (vw, vh) = doc.viewport().window_size;
         let scratch = RASTER_SCRATCH.with(|s| s.borrow().capacity());
+        let region_scratch = REGION_SCRATCH.with(|s| s.borrow().capacity());
         let (img_entries, img_bytes, img_cap) = d.renderer.image_cache_stats();
         let (atlas_pages, atlas_w, atlas_h) = d.renderer.glyph_atlas_stats().unwrap_or((0, 0, 0));
         let mut json = format!(
             "{{\"nodes\":{nodes},\"elements\":{elements},\"textNodes\":{texts},\
              \"nodeBytes\":{node_bytes},\"pixelsLen\":{},\"prevPixelsLen\":{},\
-             \"sabLen\":{},\"scratchCap\":{scratch},\"vpW\":{vw},\"vpH\":{vh},\
+             \"sabLen\":{},\"scratchCap\":{scratch},\
+             \"regionCap\":{},\"regionScratchCap\":{region_scratch},\"vpW\":{vw},\"vpH\":{vh},\
              \"imgCacheEntries\":{img_entries},\"imgCacheBytes\":{img_bytes},\
              \"imgCacheCap\":{img_cap},\"atlasPages\":{atlas_pages},\
              \"atlasPageW\":{atlas_w},\"atlasPageH\":{atlas_h},\
@@ -573,6 +586,7 @@ pub unsafe extern "C" fn dd_osr_memory_stats(handle: *mut OsrDoc) -> *const u8 {
             d.pixels.len(),
             d.prev_pixels.len(),
             d.frame_buf.as_ref().map(|b| b.len).unwrap_or(0),
+            d.region.capacity(),
             atlas_pages * atlas_w as usize * atlas_h as usize * 4,
         );
         #[cfg(target_os = "linux")]
@@ -614,12 +628,6 @@ pub unsafe extern "C" fn dd_osr_init(
     html_len: usize,
 ) -> *mut OsrDoc {
     ffi(std::ptr::null_mut(), || {
-        static LOG_INIT: std::sync::Once = std::sync::Once::new();
-        LOG_INIT.call_once(|| {
-            let _ =
-                env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("off"))
-                    .try_init();
-        });
         let Some(html) = (unsafe { read_str(html_ptr, html_len) }) else {
             return std::ptr::null_mut();
         };
@@ -629,13 +637,14 @@ pub unsafe extern "C" fn dd_osr_init(
         let redraw = Arc::new(AtomicBool::new(true));
         // Glyph atlas page side — upstream's 4096 costs 64MiB of address space
         // per page per renderer (calloc'd, but hblkhd counts it fully and the
-        // page dirties as glyphs accumulate). OSR docs are UI-scale: 1024 (4MiB
-        // per page) is plenty; DD_GLYPH_ATLAS_SIZE overrides for experiments.
+        // page dirties as glyphs accumulate). OSR docs are UI-scale: 512 (1MiB
+        // per page) keeps text-dense multi-panel apps from paying 4MiB per
+        // document renderer; DD_GLYPH_ATLAS_SIZE overrides for experiments.
         let atlas_size: u16 = std::env::var("DD_GLYPH_ATLAS_SIZE")
             .ok()
             .and_then(|v| v.parse().ok())
             .map(|v: u16| v.clamp(256, 4096))
-            .unwrap_or(1024);
+            .unwrap_or(512);
         let mut renderer = VelloCpuImageRenderer::with_image_cache_config(
             w,
             h,
@@ -653,6 +662,7 @@ pub unsafe extern "C" fn dd_osr_init(
             pixels: Vec::new(),
             prev_pixels: Vec::new(),
             dirty_rect: [0, 0, 0, 0],
+            last_bands: Vec::new(),
             damage: DamageTracker::new(),
             region: Vec::new(),
             region_rect: [0, 0, 0, 0],
@@ -749,7 +759,7 @@ pub unsafe extern "C" fn dd_osr_set_html(
         // pre-swap events.
         d.events.borrow_mut().clear();
         emit_focus_change(d, prev_focus);
-        d.prev_pixels.clear();
+        d.prev_pixels = Vec::new();
         // New DOM — geometry snapshots are stale.
         d.damage.reset();
         // The bound buffer still holds the last delivered (stale) frame —
@@ -883,7 +893,15 @@ fn diff_region(
 
 /// Copy `rw`-px-wide rows of `src` into `dst` (a `dst_stride`-strided frame)
 /// at `(x,y)`.
-fn blit_rows(src: &[u8], rw: usize, dst: &mut [u8], dst_stride: usize, x: usize, y: usize, h: usize) {
+fn blit_rows(
+    src: &[u8],
+    rw: usize,
+    dst: &mut [u8],
+    dst_stride: usize,
+    x: usize,
+    y: usize,
+    h: usize,
+) {
     for r in 0..h {
         let s = r * rw * 4;
         let d0 = (y + r) * dst_stride + x * 4;
@@ -1003,10 +1021,16 @@ fn raster_if_dirty(d: &mut OsrDoc) -> Option<[u32; 4]> {
     let wu = w as usize;
     let hu = h as usize;
     let sab_prev = d.sab_valid
-        && d
-            .frame_buf
+        && d.frame_buf
             .as_ref()
             .is_some_and(|b| b.len >= needed_buf_len(d));
+    if sab_prev && !d.prev_pixels.is_empty() {
+        // The SAB is now the authoritative previous-frame reference. The
+        // first post-bind raster may have populated prev_pixels while the
+        // buffer was still invalid; keeping that full-frame copy alive would
+        // duplicate every zero-copy document's frame for no benefit.
+        d.prev_pixels = Vec::new();
+    }
     let rect = if let Some([rx, ry, rw, rh]) = region_px {
         // Scoped verify-diff: compare just the rastered region against the
         // retained frame. Damage prediction can over-cover (envelopes are
@@ -1017,12 +1041,27 @@ fn raster_if_dirty(d: &mut OsrDoc) -> Option<[u32; 4]> {
             let buf = d.frame_buf.as_ref().unwrap();
             let stride = align256(wu * 4);
             // SAFETY: same bounds argument as the full-frame path.
-            let prev = unsafe {
-                std::slice::from_raw_parts(buf.ptr.add(FRAME_HEADER), stride * hu)
-            };
-            diff_region(prev, stride, &d.region, rx as usize, ry as usize, rw as usize, rh as usize)
+            let prev =
+                unsafe { std::slice::from_raw_parts(buf.ptr.add(FRAME_HEADER), stride * hu) };
+            diff_region(
+                prev,
+                stride,
+                &d.region,
+                rx as usize,
+                ry as usize,
+                rw as usize,
+                rh as usize,
+            )
         } else if d.prev_pixels.len() == wu * hu * 4 {
-            diff_region(&d.prev_pixels, wu * 4, &d.region, rx as usize, ry as usize, rw as usize, rh as usize)
+            diff_region(
+                &d.prev_pixels,
+                wu * 4,
+                &d.region,
+                rx as usize,
+                ry as usize,
+                rw as usize,
+                rh as usize,
+            )
         } else {
             Some([rx, ry, rw, rh])
         }
@@ -1106,10 +1145,12 @@ pub extern "C" fn dd_osr_frame(handle: *mut OsrDoc) -> *const u8 {
             return std::ptr::null();
         };
         let d = g.get();
-        if raster_if_dirty(d).is_none() {
-            return std::ptr::null();
-        }
-        d.pixels.as_ptr()
+        with_region_scratch(d, |d| {
+            if raster_if_dirty(d).is_none() {
+                return std::ptr::null();
+            }
+            d.pixels.as_ptr()
+        })
     })
 }
 
@@ -1204,14 +1245,204 @@ fn write_bound_close(d: &mut OsrDoc) {
 /// raster. Returns 1 on write. Pixel rows land at `stride`-byte offsets so
 /// the host can upload straight out of the buffer via
 /// writeTexture(bytesPerRow).
-fn write_bound_frame(d: &mut OsrDoc, rect: [u32; 4]) -> c_int {
-    if write_bound_header(d, rect) != 0 {
+/// Sparse updates (a count readout at the top + a status line at the
+/// bottom, ticking together) produce a union bbox covering nearly the whole
+/// document — every pixel in between gets copied into the SAB and uploaded
+/// to the GPU for nothing. Split the diff rows into horizontal bands:
+/// changed rows separated by small gaps merge, large gaps split the upload
+/// into independent seqlock transactions the host uploads as separate
+/// writeTexture rects.
+const MAX_BANDS: usize = 4;
+/// Rows of unchanged pixels below this height still merge two bands —
+/// uploading the gap costs less than an extra writeTexture call.
+const BAND_MERGE_GAP: u32 = 16;
+
+/// Compare the new raster against the bound buffer's current rows within
+/// `rect` and group changed rows into bands. Runs inside write_bound_frame's
+/// seqlock-open window only logically — it reads the SAB before any row of
+/// this frame is copied, so the comparison is against the last published
+/// frame. Falls back to the union rect when banding wouldn't save anything.
+fn compute_bands(d: &OsrDoc, rect: [u32; 4]) -> Vec<[u32; 4]> {
+    let [x, y, w, h] = rect;
+    let one = || vec![rect];
+    let Some(buf) = d.frame_buf.as_ref() else {
+        return one();
+    };
+    let (pw, _ph) = d.doc.inner().viewport().window_size;
+    let stride = align256(pw as usize * 4);
+    let regional = d.region_rect[2] > 0;
+    let [rx, ry, rw, _rh] = d.region_rect.map(|v| v as usize);
+    let (cur, cur_stride, cx, cy) = if regional {
+        (d.region.as_slice(), rw, rx, ry)
+    } else {
+        (d.pixels.as_slice(), pw as usize, 0usize, 0usize)
+    };
+    if cur_stride == 0 || w == 0 {
+        return one();
+    }
+    // Per-row change flags within the rect. Bands split vertically only —
+    // rows keep the union's x range: sparse text updates (a top readout + a
+    // bottom status line ticking together) are separated by hundreds of
+    // unchanged rows, so vertical splits capture nearly all the savings
+    // without per-row x-extent bookkeeping.
+    let mut changed: Vec<bool> = Vec::with_capacity(h as usize);
+    unsafe {
+        let base = buf.ptr;
+        for r in 0..h {
+            let fy = (y + r) as usize;
+            let cur_off = (fy - cy) * cur_stride * 4 + (x as usize - cx) * 4;
+            if cur_off + w as usize * 4 > cur.len() {
+                return one();
+            }
+            let cur_row = cur.as_ptr().add(cur_off);
+            let sab_row = base.add(FRAME_HEADER + fy * stride + x as usize * 4);
+            let a = std::slice::from_raw_parts(cur_row, w as usize * 4);
+            let b = std::slice::from_raw_parts(sab_row, w as usize * 4);
+            changed.push(a != b);
+        }
+    }
+    // Group changed rows into bands, merging gaps below BAND_MERGE_GAP.
+    let mut bands: Vec<[u32; 4]> = Vec::new();
+    let mut y0 = 0u32;
+    let mut ylast = 0u32;
+    let mut open = false;
+    let mut gap = 0u32;
+    for (r, ch) in changed.iter().enumerate() {
+        let fy = y + r as u32;
+        if *ch {
+            if !open {
+                y0 = fy;
+                open = true;
+            }
+            ylast = fy;
+            gap = 0;
+        } else if open {
+            gap += 1;
+            if gap > BAND_MERGE_GAP {
+                bands.push([x, y0, w, ylast + 1 - y0]);
+                open = false;
+                gap = 0;
+            }
+        }
+    }
+    if open {
+        bands.push([x, y0, w, ylast + 1 - y0]);
+    }
+    if bands.len() <= 1 {
+        return one();
+    }
+    // Merge closest bands until within the cap.
+    while bands.len() > MAX_BANDS {
+        let mut best = 0;
+        let mut best_gap = u32::MAX;
+        for i in 0..bands.len() - 1 {
+            let g = bands[i + 1][1] - (bands[i][1] + bands[i][3]);
+            if g < best_gap {
+                best_gap = g;
+                best = i;
+            }
+        }
+        let (a, b) = (bands[best], bands[best + 1]);
+        bands[best] = [x, a[1], w, (b[1] + b[3]) - a[1]];
+        bands.remove(best + 1);
+    }
+    // Coverage guard: bands that together cover most of the union aren't
+    // worth the extra writeTexture calls.
+    let band_px: u64 = bands.iter().map(|b| b[2] as u64 * b[3] as u64).sum();
+    let union_px = w as u64 * h as u64;
+    if union_px == 0 || band_px * 10 > union_px * 7 {
+        return one();
+    }
+    bands
+}
+
+/// Write the dirty rect as per-band seqlock transactions when the buffer
+/// comparison shows sparse changes; a dense diff degrades to the single
+/// union-rect write. The header ends on the LAST band — a host poll between
+/// transactions converges through the band frame messages, and never sees a
+/// union rect worth over-uploading.
+fn write_bound_frame_banded(d: &mut OsrDoc, rect: [u32; 4]) -> c_int {
+    let bands = compute_bands(d, rect);
+    d.last_bands.clear();
+    d.last_bands.push(bands.len() as u32);
+    for b in &bands {
+        d.last_bands.extend_from_slice(b);
+    }
+    // ONE seqlock transaction for all bands, header carrying the union rect.
+    // Separate per-band transactions raced the host: its poll reads the
+    // header — which after the final transaction names only the LAST band —
+    // uploads just that band, and the frame messages for the other bands
+    // then dedupe away against the published seq (same seq, rect contained
+    // in what the poll already uploaded). Those pixels never reached the
+    // texture — the panel flickered between correct and partially-stale
+    // states depending on the poll/message race. With a single transaction
+    // every ordering converges: poll-first uploads the union (correct,
+    // pre-banding behavior), message-first uploads the small bands and the
+    // poll dedupes on the unchanged seq.
+    // The header names the LAST band, not the union. Frame messages are the
+    // reliable delivery channel for every band (postMessage ordering is
+    // guaranteed); the header exists for the poll latency shortcut and for
+    // emitSabFrame's unbanded fallback. A union header loses every race:
+    // the poll fires per render frame — 60fps in animated views — while
+    // messages wait for a macrotask, so poll-first was the common case and
+    // the union got uploaded every time, negating the banding entirely.
+    // Rows outside the header rect still land in the same transaction, so
+    // whenever the messages are processed their content is already correct.
+    let header_rect = if bands.len() > 1 {
+        *bands.last().unwrap()
+    } else {
+        rect
+    };
+    if write_bound_header(d, header_rect) != 0 {
         return -3;
     }
+    for b in &bands {
+        copy_bound_rows(d, *b);
+    }
+    write_bound_close(d);
+    d.prev_pixels = Vec::new();
+    1
+}
+
+/// Band split of the last frame_into write — [count, x,y,w,h, ...] valid
+/// until the next rasterizing call. NULL when never written.
+#[no_mangle]
+pub extern "C" fn dd_osr_frame_bands(handle: *mut OsrDoc) -> *const u32 {
+    ffi(std::ptr::null(), || {
+        let Some(mut g) = doc_enter(handle) else {
+            return std::ptr::null();
+        };
+        let d = g.get();
+        if d.last_bands.is_empty() {
+            std::ptr::null()
+        } else {
+            d.last_bands.as_ptr()
+        }
+    })
+}
+
+fn write_bound_frame_and_drop_prev(d: &mut OsrDoc, rect: [u32; 4]) -> c_int {
+    let rc = write_bound_frame(d, rect);
+    if rc == 1 {
+        // A successful write makes the bound buffer the authoritative
+        // previous-frame reference immediately. Do not retain the private
+        // copy that the first post-bind raster may have built while
+        // sab_valid was still false.
+        d.prev_pixels = Vec::new();
+    }
+    rc
+}
+
+/// Copy the dirty rows of one rect from the raster into the bound buffer.
+/// Caller must hold the seqlock open (write_bound_header) — rows are only
+/// safe to publish through write_bound_close.
+fn copy_bound_rows(d: &OsrDoc, rect: [u32; 4]) {
     let [x, y, w, h] = rect;
     let pw = d.doc.inner().viewport().window_size.0;
     let stride = align256(pw as usize * 4);
-    let buf = d.frame_buf.as_mut().unwrap();
+    let Some(buf) = d.frame_buf.as_ref() else {
+        return;
+    };
     unsafe {
         let base = buf.ptr;
         if d.region_rect[2] > 0 {
@@ -1231,6 +1462,13 @@ fn write_bound_frame(d: &mut OsrDoc, rect: [u32; 4]) -> c_int {
             }
         }
     }
+}
+
+fn write_bound_frame(d: &mut OsrDoc, rect: [u32; 4]) -> c_int {
+    if write_bound_header(d, rect) != 0 {
+        return -3;
+    }
+    copy_bound_rows(d, rect);
     write_bound_close(d);
     1
 }
@@ -1242,6 +1480,20 @@ thread_local! {
     /// N-1 full-frame buffers between frames. Swapped into `d.pixels` for
     /// the raster+diff+copy window only; the doc keeps it empty otherwise.
     static RASTER_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+    /// Damage-region scratch shared the same way. Region rasters are only
+    /// read during raster+diff+copy, so per-doc retention multiplied the
+    /// largest damage buffer by the panel count.
+    static REGION_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
+
+fn with_region_scratch<R>(d: &mut OsrDoc, f: impl FnOnce(&mut OsrDoc) -> R) -> R {
+    REGION_SCRATCH.with(|s| {
+        let mut scratch = s.borrow_mut();
+        std::mem::swap(&mut d.region, &mut *scratch);
+        let out = f(d);
+        std::mem::swap(&mut d.region, &mut *scratch);
+        out
+    })
 }
 
 /// Rasterize (when dirty) and copy the dirty rect into the bound buffer.
@@ -1270,10 +1522,10 @@ pub extern "C" fn dd_osr_frame_into(handle: *mut OsrDoc) -> c_int {
             // panic lands at the ffi boundary with the scratch parked in
             // d.pixels — harmless: the next swap recovers it).
             std::mem::swap(&mut d.pixels, &mut *scratch);
-            let rc = match raster_if_dirty(d) {
-                Some(rect) => write_bound_frame(d, rect),
+            let rc = with_region_scratch(d, |d| match raster_if_dirty(d) {
+                Some(rect) => write_bound_frame_banded(d, rect),
                 None => 0,
-            };
+            });
             std::mem::swap(&mut d.pixels, &mut *scratch);
             rc
         })
@@ -1310,10 +1562,10 @@ pub extern "C" fn dd_osr_refresh_into(handle: *mut OsrDoc) -> c_int {
             return RASTER_SCRATCH.with(|s| {
                 let mut scratch = s.borrow_mut();
                 std::mem::swap(&mut d.pixels, &mut *scratch);
-                let rc = match raster_if_dirty(d) {
-                    Some(rect) => write_bound_frame(d, rect),
+                let rc = with_region_scratch(d, |d| match raster_if_dirty(d) {
+                    Some(rect) => write_bound_frame_and_drop_prev(d, rect),
                     None => 0,
-                };
+                });
                 std::mem::swap(&mut d.pixels, &mut *scratch);
                 rc
             });
@@ -1325,12 +1577,12 @@ pub extern "C" fn dd_osr_refresh_into(handle: *mut OsrDoc) -> c_int {
     })
 }
 
-/// Layout handshake for the pointer returned by dd_osr_frame_vello:
-/// `size_of<vello_encoding::Encoding>() << 8 | align_of` as computed by THIS
-/// cdylib. The platform shim refuses to dereference when the value differs
-/// from its own — both sides pin vello_encoding 0.11, so a mismatch means a
-/// version/feature drift (e.g. bump_estimate) and the caller must fall back
-/// to the CPU raster path.
+/// Layout handshake for the pointer returned by dd_osr_frame_vello: a
+/// fingerprint of THIS cdylib's nested vello/peniko/repr(Rust) layouts. The
+/// platform shim refuses to dereference when the value differs from its own —
+/// independently-built cdylibs can diverge even when both pin vello_encoding
+/// 0.11 and the outer Encoding size/alignment match, so the caller must fall
+/// back to the CPU raster path.
 #[no_mangle]
 pub extern "C" fn dd_osr_vello_enc_abi() -> u64 {
     gpu::enc_abi()
@@ -1375,7 +1627,7 @@ pub extern "C" fn dd_osr_frame_vello(handle: *mut OsrDoc) -> *mut c_void {
         d.stats[4] += 1.0;
         d.dirty_rect = region_px.unwrap_or([0, 0, w, h]);
         d.sab_valid = false;
-        d.prev_pixels.clear();
+        d.prev_pixels = Vec::new();
         d.damage.reset();
         d.gpu_scene.encoding_mut() as *mut vello_encoding::Encoding as *mut c_void
     })
@@ -1473,26 +1725,38 @@ fn reveal_scrollbar_at(d: &mut OsrDoc, x: f64, y: f64) {
     let mut inner = d.doc.inner_mut();
     let scale = inner.viewport().scale_f64();
     let (cx, cy) = (x / scale, y / scale);
-    let Some(mut cur) = inner.element_from_point(cx as f32, cy as f32) else {
+    // element_from_point hit-tests in document space (it delegates to hit(),
+    // which only unwinds node scroll_offsets — document.viewport_scroll is
+    // separate), so client coords must be offset by the viewport scroll.
+    let vs = inner.viewport_scroll();
+    let (px, py) = (cx + vs.x, cy + vs.y);
+    let Some(mut cur) = inner.element_from_point(px as f32, py as f32) else {
         return;
     };
     for _ in 0..12 {
         let Some((off, parent, on_v_track, on_h_track)) = ({
-            let Some(node) = inner.get_node(cur) else { break };
+            let Some(node) = inner.get_node(cur) else {
+                break;
+            };
             let pos = node.unrounded_absolute_position(0.0, 0.0);
             let off = *node.scroll_offset();
             let size = node.final_layout().size;
-            // Border box in viewport coords — unrounded_absolute_position
+            // Border box in document coords — unrounded_absolute_position
             // also subtracts this node's own scroll offset, so add it back.
+            // Compare in document space (px/py), not client space.
             let bx = pos.x as f64 + off.x;
             let by = pos.y as f64 + off.y;
             let (w, h) = (size.width as f64, size.height as f64);
             let on_v = node.wants_scrollbar(AbsoluteAxis::Vertical)
-                && cx >= bx + w - GUTTER && cx <= bx + w
-                && cy >= by && cy <= by + h;
+                && px >= bx + w - GUTTER
+                && px <= bx + w
+                && py >= by
+                && py <= by + h;
             let on_h = node.wants_scrollbar(AbsoluteAxis::Horizontal)
-                && cy >= by + h - GUTTER && cy <= by + h
-                && cx >= bx && cx <= bx + w;
+                && py >= by + h - GUTTER
+                && py <= by + h
+                && px >= bx
+                && px <= bx + w;
             Some((off, node.parent, on_v, on_h))
         }) else {
             break;
@@ -1513,12 +1777,10 @@ fn reveal_scrollbar_at(d: &mut OsrDoc, x: f64, y: f64) {
         }
         let (dx, dy) = if on_v_track { (0.0, EPS) } else { (EPS, 0.0) };
         inner.scroll_to(cur, off.x + dx, off.y + dy, ScrollBehavior::Instant);
-        let moved = inner
-            .get_node(cur)
-            .is_some_and(|n| {
-                let o = n.scroll_offset();
-                (o.x - off.x).abs() > 1e-12 || (o.y - off.y).abs() > 1e-12
-            });
+        let moved = inner.get_node(cur).is_some_and(|n| {
+            let o = n.scroll_offset();
+            (o.x - off.x).abs() > 1e-12 || (o.y - off.y).abs() > 1e-12
+        });
         if !moved {
             inner.scroll_to(cur, off.x - dx, off.y - dy, ScrollBehavior::Instant);
         }
@@ -1613,18 +1875,21 @@ pub extern "C" fn dd_osr_pointer(
             // Record the press target post-dispatch (layout is current now).
             // mousedown_node_id misses root-element hits; element_from_point
             // returns the root over background, so the release side can tell
-            // a real press from a stray up.
+            // a real press from a stray up. It hit-tests in document space —
+            // add the viewport scroll to the client coords.
             let doc = d.doc.inner();
             let scale = doc.viewport().scale_f64();
-            d.press_node = doc
-                .get_mousedown_node_id()
-                .or_else(|| doc.element_from_point((x / scale) as f32, (y / scale) as f32));
+            let vs = doc.viewport_scroll();
+            d.press_node = doc.get_mousedown_node_id().or_else(|| {
+                doc.element_from_point((x / scale + vs.x) as f32, (y / scale + vs.y) as f32)
+            });
         }
         if let Some(ev) = up_event {
             let up_node = {
                 let doc = d.doc.inner();
                 let scale = doc.viewport().scale_f64();
-                doc.element_from_point((x / scale) as f32, (y / scale) as f32)
+                let vs = doc.viewport_scroll();
+                doc.element_from_point((x / scale + vs.x) as f32, (y / scale + vs.y) as f32)
                     .or_else(|| doc.get_hover_node_id())
             };
             let down_node = d
@@ -1950,7 +2215,7 @@ pub unsafe extern "C" fn dd_osr_key(
         let d = g.get();
         let key_s = unsafe { read_str(key_ptr, key_len) }.unwrap_or("Unidentified");
         let code_s = unsafe { read_str(code_ptr, code_len) }.unwrap_or("");
-        let key = Key::from_str(key_s).unwrap_or(Key::Unidentified);
+        let key = Key::from_str(key_s).unwrap_or(Key::Named(NamedKey::Unidentified));
         let code = Code::from_str(code_s).unwrap_or(Code::Unidentified);
         let text = unsafe { read_str(text_ptr, text_len) }.map(|t| t.into());
         let event = BlitzKeyEvent {
@@ -1967,12 +2232,43 @@ pub unsafe extern "C" fn dd_osr_key(
             },
             text,
         };
+        // Keyboard activation: blitz-dom moves focus on Tab but never
+        // synthesizes a click for non-native elements (kit controls are
+        // divs), so Enter/Space on a focused widget did nothing. Dispatch a
+        // Click on the focused node — the same event pointer-up produces —
+        // unless it's a text input (keys belong to the editor there).
+        let activate = kind == 0
+            && match &event.key {
+                Key::Named(NamedKey::Enter) => true,
+                Key::Character(c) => c.as_str() == " ",
+                _ => false,
+            };
         let ui_event = if kind == 1 {
             UiEvent::KeyUp(event)
         } else {
             UiEvent::KeyDown(event)
         };
         dispatch(d, ui_event);
+        if activate {
+            // get_focussed_node_id falls back to the root element when nothing
+            // is focused — clicking the root on Enter is wrong (and crashed
+            // the driver), so skip when focus is just the root fallback.
+            let focused = d.doc.inner().get_focussed_node_id();
+            let root = d.doc.inner().try_root_element().map(|el| el.id);
+            if let Some(node_id) = focused.filter(|id| Some(*id) != root) {
+                let is_text_edit = d
+                    .doc
+                    .inner()
+                    .get_node(node_id)
+                    .and_then(|n| n.element_data())
+                    .is_some_and(|e| e.text_input_data().is_some());
+                if !is_text_edit {
+                    let (px, py) = d.pointer_pos;
+                    let ev = make_pointer_event(d, px, py, MouseEventButton::Main);
+                    dispatch_dom_event(d, DomEvent::new(node_id, DomEventData::Click(ev)));
+                }
+            }
+        }
         fold_redraw(d);
         0
     })
@@ -1992,8 +2288,11 @@ pub extern "C" fn dd_osr_hit_test(handle: *mut OsrDoc, x: f64, y: f64) -> c_int 
         resolve_pending_damage(d);
         let doc = d.doc.inner();
         let scale = doc.viewport().scale_f64();
-        let lx = (x / scale) as f32;
-        let ly = (y / scale) as f32;
+        // element_from_point hit-tests in document space — offset client
+        // coords by the viewport scroll.
+        let vs = doc.viewport_scroll();
+        let lx = (x / scale + vs.x) as f32;
+        let ly = (y / scale + vs.y) as f32;
         let mut id = doc.element_from_point(lx, ly);
         while let Some(node_id) = id {
             let Some(node) = doc.get_node(node_id) else {
@@ -2179,10 +2478,6 @@ mod anim_tests {
             let t = i as f64 * 0.1;
             doc.inner_mut().resolve(t);
             let v = doc.inner().resolved_style_value(id, "padding-left");
-            eprintln!(
-                "t={t:.2} animating={} padding-left={v}",
-                doc.inner().is_animating()
-            );
             if t > 0.0 && t < 0.5 && v != "16px" {
                 saw_mid = true;
             }
@@ -2222,10 +2517,6 @@ mod anim_tests {
             let t = i as f64 * 0.1;
             doc.inner_mut().resolve(t);
             let v = doc.inner().resolved_style_value(before_id, "width");
-            eprintln!(
-                "t={t:.2} animating={} ::before width={v}",
-                doc.inner().is_animating()
-            );
             if t > 0.0 && t < 0.5 && v != "20px" {
                 saw_mid = true;
             }
@@ -2443,6 +2734,21 @@ mod region_tests {
                 }
             }
         }
-        assert!(maxd <= 1, "translated region raster diverged (max delta {maxd})");
+        assert!(
+            maxd <= 1,
+            "translated region raster diverged (max delta {maxd})"
+        );
     }
+}
+
+/// ABI version — bump whenever this cdylib's exported symbol surface or wire
+/// layout changes in a way the JS FFI layer cannot safely consume. The JS side
+/// binds `dd_abi_version` before the full spec so stale fetched/dev artifacts
+/// fail loudly instead of missing symbols or corrupting calls.
+pub const DD_OSR_ABI_VERSION: u32 = 2;
+
+/// ABI handshake export — this symbol's name must never change.
+#[no_mangle]
+pub extern "C" fn dd_abi_version() -> u32 {
+    DD_OSR_ABI_VERSION
 }

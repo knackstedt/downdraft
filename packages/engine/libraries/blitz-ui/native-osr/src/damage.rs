@@ -57,9 +57,7 @@ fn damage_mode() -> DamageMode {
             .ok()
             .and_then(|s| s.parse::<u32>().ok())
             .unwrap_or(600);
-        DamageMode::Region {
-            check_every: every,
-        }
+        DamageMode::Region { check_every: every }
     })
 }
 
@@ -425,11 +423,8 @@ impl DamageTracker {
                     // doesn't (colors, shadows, visibility, images).
                     // A raster payload flip (async image load landing in a
                     // layer/special-data slot) repaints without any flag.
-                    let restyled =
-                        old.style_ptr != s.style_ptr || old.img_state != s.img_state;
-                    if (moved || scrolled || restyled)
-                        && (s.transformed || old.transformed)
-                    {
+                    let restyled = old.style_ptr != s.style_ptr || old.img_state != s.img_state;
+                    if (moved || scrolled || restyled) && (s.transformed || old.transformed) {
                         // Transformed paint can land anywhere.
                         u.add([0.0, 0.0, f64::MAX / 4.0, f64::MAX / 4.0]);
                         return;
@@ -536,5 +531,3 @@ impl DamageTracker {
         self.geom = g;
     }
 }
-
-

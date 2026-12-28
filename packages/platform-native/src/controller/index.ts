@@ -16,6 +16,7 @@ import {
 } from "@downdraft/engine/sab/controller-devices";
 import { createLogger } from "@downdraft/engine/util/logger";
 import { join } from "node:path";
+import { assertNativeAbi, EXPECTED_CONTROLLER_ABI, formatNativeLibraryError } from "../ffi/abi";
 import { dlopen, ptr } from "../ffi/ffi-adapter";
 import { packageRoot, resolveNativeLibrary } from "../ffi/lib-paths";
 
@@ -62,6 +63,7 @@ export function initNativeController(): NativeControllerHandle | null {
 
   let lib: { symbols: PadSymbols };
   try {
+    assertNativeAbi(path, "downdraft_controller", EXPECTED_CONTROLLER_ABI);
     lib = dlopen(path, {
       dd_pad_init: { args: [], returns: "i32" },
       dd_pad_attach_sab: { args: ["usize", "usize"], returns: "i32" },
@@ -72,7 +74,7 @@ export function initNativeController(): NativeControllerHandle | null {
       dd_pad_destroy: { args: [], returns: "i32" },
     }) as unknown as { symbols: PadSymbols };
   } catch (e) {
-    log.warn("controller", `failed to load ${path}: ${e}`);
+    log.warn("controller", formatNativeLibraryError(path, "downdraft_controller", e));
     return null;
   }
   const sym = lib.symbols;

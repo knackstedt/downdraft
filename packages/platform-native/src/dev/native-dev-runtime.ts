@@ -68,7 +68,9 @@ async function startEarlyHost(appConfig: any): Promise<any> {
         focused: n.focused,
       },
       appId: n.appId,
+      desktopAppId: n.desktopAppId,
       splash: n.splash,
+      singleInstance: n.singleInstance === true,
     });
     return parts;
   } catch (e) {

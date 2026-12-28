@@ -11,8 +11,8 @@ The engine is a **single npm package**, `@downdraft/engine` (manifest at `packag
 
 Architecturally the engine is split into **core + libraries** (standard engine building blocks, used directly by apps) vs **modules** (opt-in app features with lifecycle + typed DI + diagnostics). Core also includes animation and particles subsystems directly.
 
-- **Engine libraries** (imported as `@downdraft/engine/libraries/<name>`, located in `packages/engine/libraries/`): directories that export classes/functions without a module lifecycle. Apps can either import and wire these directly, or declare them via `EngineLibrary` descriptors in `AppModule.libraries[]` for auto-wiring (SAB allocation, sim system creation, renderer pass creation, typed DI tokens). Engine libraries: asset-browser, audio-kira, blitz-ui, character, devtools, entities, controller, gaussian-splats, gpu-kernels, html-ui-kit, inspectable, lighting, marching-cubes, models, navmesh, networking, pathfinding-2d, persistence, physics-native, physics-rapier, postfx, recast, sand, stickman, surface-nets, water, weather, weatherfx.
-- **Engine modules** (imported as `@downdraft/engine/modules/<name>`, located in `packages/engine/modules/`): directories that implement the `Module` or `RendererModule` interface with a `register()` lifecycle + typed DI. Engine modules: camera-controls, controller-ui, devtools, editor, html-ui, mcp, movement-2d, movement-3d, native-osr, sailing, terrain, vitals, xr.
+- **Engine libraries** (imported as `@downdraft/engine/libraries/<name>`, located in `packages/engine/libraries/`): directories that export classes/functions without a module lifecycle. Apps can either import and wire these directly, or declare them via `EngineLibrary` descriptors in `AppModule.libraries[]` for auto-wiring (SAB allocation, sim system creation, renderer pass creation, typed DI tokens). Engine libraries: asset-browser, audio-kira, blitz-ui, character, controller, devtools, entities, game-world, gaussian-splats, gpu-kernels, html-ui-kit, inspectable, lighting, marching-cubes, models, navmesh, networking, pathfinding-2d, persistence, physics-native, physics-rapier, postfx, recast, sand, stickman, surface-nets, water, weather, weatherfx, webui.
+- **Engine modules** (imported as `@downdraft/engine/modules/<name>`, located in `packages/engine/modules/`): directories that implement the `Module` or `RendererModule` interface with a `register()` lifecycle + typed DI. Engine modules: camera-controls, controller-ui, debug, editor, html-ui, mcp, movement-2d, movement-3d, native-osr, sailing, terrain, vitals, webui, xr. (`debug` is the devtools data/backend module — the visible devtools overlay is the separate `@downdraft/devtools` package; see [Native DevTools](/architecture/devtools/).)
 - **App modules** (e.g. namespace `@my-app/module-*`, located in an app repo's `modules/` dir): app-specific features with a module lifecycle. Examples: crafting, inventory, buoyancy, collision, wildlife.
 - **App libraries** (e.g. namespace `@my-app/library-*`, located in an app repo's `libraries/` dir): app-specific pure libraries without a module lifecycle. Examples: boats, economy, fishing, items, survival.
 
@@ -23,7 +23,7 @@ Apps declare their renderer-side bootstrap as a `AppModule` and call `startApp()
 ```ts
 startApp({
   libraries: [WaterLib],                    // engine library descriptors
-  renderer: (canvas) => new WebGPURenderer(canvas),
+  renderer: (surface) => new AppRenderer(surface),
   sim: (seed) => new SimWebWorker(seed?.libraryBuffers),
   simConfig: { seed: 12345, appmode: 0, rules: {} },
   events: { weather_changed: (data, ctx) => store.setWeather(data) },
@@ -64,9 +64,9 @@ No engine package depends on any app package (verified). The `entities` library 
 
 ### Visual Test Bench
 
-A graphical test program for visually verifying engine effects and systems: a native html-ui menu of minimal tests, each owning its renderer (disposed + recreated on switch). Add tests as `src/tests/<category>/<name>.test.ts` in an app repo calling `registerTest()` — Vite glob auto-discovers them (`VisualTest { id, name, category, createRenderer(canvas), getControls?() }`). Built-ins cover navmesh debug viz and the full PostProcessStack effect chain.
+A graphical test program for visually verifying engine effects and systems: a native html-ui menu of minimal tests, each owning its renderer (disposed + recreated on switch). Add tests as `src/tests/<category>/<name>.test.ts` in an app repo calling `registerTest()` — Vite glob auto-discovers them (`VisualTest { id, name, category, createRenderer(surface), getControls?() }`). Built-ins cover navmesh debug viz and the full PostProcessStack effect chain.
 
-Related manual test rigs under `test-beds/`: `ui-bakeoff` (the framework comparison that picked Blitz) and `component-kit` (live html-ui-kit widget gallery — `bun run test-beds/component-kit/main.ts`, `KIT_SELFTEST=1` for scripted assertions).
+Related manual rigs under `dev/harnesses/`: `ui-bakeoff` (the framework comparison that picked Blitz) and `component-kit` (live html-ui-kit widget gallery — `bun run dev/harnesses/component-kit/main.ts`, `KIT_SELFTEST=1` for scripted assertions).
 
 ### Typed DI (provide/inject + provides/requires)
 
@@ -107,6 +107,8 @@ Set `DOWNDRAFT_STRICT_DIAGNOSTICS=0` to force-disable in dev, `DOWNDRAFT_STRICT_
 ### Logging conventions
 
 All logs go through `createLogger()` (`@downdraft/engine/util/logger`) as `log.<level>(module, msg)` — format `HH:MM:SS LEVEL [module] message`. Module tags are **lowercase-kebab** (`app-renderer`, `platform-native`, `import-cache`); single-identifier tags are normalized to kebab at render time, so stay consistent at the call site anyway. Separators carry meaning: `plugin:<id>` for user plugins, `dev/<sub>` for dev-shell submodules. Process-level tags: `draft` = the CLI, `dev` = the HMR dev shell (`dev/hmr` for runtime-side HMR events). There are **no thread prefixes** (R0/S0/SVC were an Electron-era renderer-vs-main distinction — removed); `setThreadTag()` remains for plugin workers that need origin labels. Routine diagnostics belong at `log.debug` — visible via `--verbose` or `DOWNDRAFT_LOG_LEVEL=debug`; INFO should read as a boot/status narrative, not a stream of internals.
+
+Native Rust diagnostics follow the same contract. First-party cdylib code uses `downdraft_native_log::dd_log!(level, module, ...)` rather than `print!`/`println!`/`eprintln!` or direct stdout/stderr writes. Each cdylib statically links the small queue in `native-shared/logging` and exports `dd_native_log_next`; the native ABI handshake in `packages/platform-native/src/ffi/abi.ts` drains that queue and re-emits entries through `createLogger()`. The export is part of the cdylib ABI, so an artifact missing it is rejected as stale/incomplete. The Clippy `print_stdout`/`print_stderr` denials in native crate roots enforce the rule for production Rust code; test harness output and the Android shell's pre-JS logcat bootstrap are the intentional exceptions. Panics and third-party C/Rust libraries can still write to process stderr outside Downdraft's control — those lines are crash/dependency diagnostics, not an endorsed logging path.
 
 Config when adding/removing an engine library or module: create/remove the directory under `packages/engine/libraries/` or `packages/engine/modules/` with a `src/index.ts`, then run `node scripts/gen-engine-exports.mjs` (regenerates the `exports` map in `packages/engine/package.json`) and `node scripts/gen-deno-import-map.mjs` (regenerates `deno.json`). No tsconfig paths, Vite aliases, or workspace entries are needed — subpath resolution flows through the single `@downdraft/engine` package.
 

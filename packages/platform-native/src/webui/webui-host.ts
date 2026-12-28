@@ -24,6 +24,7 @@ import {
     loadWebUiLib,
     resolveWebUiBackend,
     webUiGlobalInit,
+    webUiGlobalShutdown,
     webUiLoadError,
     WebUIView
 } from "@downdraft/engine/libraries/webui";
@@ -76,16 +77,35 @@ function findBackendRuntimeDir(backend: WebUiBackend, libPath: string): string |
   const envVar = backend === "cef" ? "DD_WEBUI_CEF_DIR" : "DD_WEBUI_WPE_PREFIX";
   const env = process.env[envVar];
   if (env && existsSync(env)) return env;
+  const cefRuntimeFile = process.platform === "win32" ? "libcef.dll" : "libcef.so";
+  const complete = (dir: string) => existsSync(dir)
+    && (backend !== "cef" || existsSync(join(dir, cefRuntimeFile)));
+  // The optional npm package, build-native dist dir, and packaged app all
+  // keep the runtime flat beside the resolved cdylib.
+  const libDir = dirname(libPath);
+  if (complete(libDir)) return libDir;
   const dirName = backend === "cef" ? `cef-${platKey()}` : `wpe-${platKey()}`;
   const candidates = [
-    // Packaged layout: <exe>/native/cef (desktop packager stages the tree).
+    // Alternate nested layouts used by local experiments.
     join(dirname(process.execPath), "native", backend),
     // Dev layout: packages/engine/libraries/webui/vendor/<backend>-<plat>/
     join(findPackageRoot(_dirname), "libraries", "webui", "vendor", dirName),
-    // Sibling of the resolved cdylib (dist/<plat>-<arch>/<backend>/).
-    join(dirname(libPath), backend),
+    join(libDir, backend),
   ];
-  return candidates.find((c) => existsSync(c));
+  return candidates.find(complete);
+}
+
+/** Chromium stderr verbosity — the ABI levels are 0=verbose 1=info
+ *  2=warning 3=error 4=fatal. Default fatal: ERROR-level Chromium messages
+ *  are internal subsystem noise (they fire on normal init/shutdown), while
+ *  genuine failures surface through status/console events. */
+function webUiLogLevelEnv(): number {
+  const v = (process.env.DD_WEBUI_LOG ?? "").toLowerCase();
+  if (v === "verbose" || v === "1" || v === "true") return 0;
+  if (v === "info") return 1;
+  if (v === "warning" || v === "warn") return 2;
+  if (v === "error") return 3;
+  return 4;
 }
 
 // ── Per-backend host cache (forBackend reuses hosts) ──
@@ -103,7 +123,7 @@ export function createWebUiHost(opts: {
   if (!backend) return null;
   if (hosts.has(backend)) return hosts.get(backend)!;
   if (!findWebUiLibrary(backend)) {
-    log.warn("webui", `libdowndraft_webui_${backend} not staged — webui tier disabled`);
+    log.debug("webui", `libdowndraft_webui_${backend} not staged — webui tier disabled`);
     hosts.set(backend, null);
     return null;
   }
@@ -144,12 +164,21 @@ function buildHost(backend: WebUiBackend, initOpts: WebUiGlobalInitOpts = {}): W
     const runtimeDir = findBackendRuntimeDir(backend, entry.path);
     const init: WebUiGlobalInitOpts = {
       headless: true,
-      ...initOpts,
+      // Chromium subsystem errors (zygote shutdown noise, gpu-blocklist
+      // probing, network-service restarts) are not actionable app errors —
+      // fatal-only by default; real page errors arrive through the console
+      // event channel. DD_WEBUI_LOG=verbose|info|warning|error re-enables
+      // the spew when debugging the browser tier itself.
+      logLevel: webUiLogLevelEnv(),
+      ...Object.fromEntries(Object.entries(initOpts).filter(([, v]) => v !== undefined)),
     };
     if (backend === "cef") {
       init.cefDir = init.cefDir ?? runtimeDir;
       // The helper binary stages next to the cdylib (build-native `bins`).
-      init.helperPath = init.helperPath ?? join(dirname(entry.path), "downdraft_cef_helper");
+      init.helperPath = init.helperPath ?? join(
+        dirname(entry.path),
+        process.platform === "win32" ? "downdraft_cef_helper.exe" : "downdraft_cef_helper",
+      );
       // Per-app CEF profile — the native fallback is a single shared
       // tmp/downdraft-webui-cef dir whose SingletonLock makes the second
       // app's global_init fail ("Opening in existing browser session").
@@ -175,6 +204,7 @@ function buildHost(backend: WebUiBackend, initOpts: WebUiGlobalInitOpts = {}): W
     message: new Map<string, Set<(payload: unknown) => void>>(),
     console: new Map<string, Set<(level: number, text: string) => void>>(),
     cursor: new Map<string, Set<(cursor: string) => void>>(),
+    nav: new Map<string, Set<(nav: { url: string; canBack: boolean; canFwd: boolean; loading?: boolean }) => void>>(),
     status: new Map<string, Set<(status: WebUiViewStatus) => void>>(),
   };
   let evalReq = 0;
@@ -216,10 +246,14 @@ function buildHost(backend: WebUiBackend, initOpts: WebUiGlobalInitOpts = {}): W
           case "status":
             cbs.status.get(id)?.forEach((cb) => cb(ev.v));
             break;
-          case "nav":
-            // Forwarded as a message — nav watchers subscribe via onMessage.
+          case "nav": {
+            const nav = { url: ev.url, canBack: ev.canBack, canFwd: ev.canFwd, loading: ev.loading };
+            cbs.nav.get(id)?.forEach((cb) => cb(nav));
+            // Compatibility: early consumers watched navigation through the
+            // pseudo-message channel before onNav existed.
             cbs.message.get(id)?.forEach((cb) => cb({ __nav: { url: ev.url, canBack: ev.canBack, canFwd: ev.canFwd } }));
             break;
+          }
           case "load":
             cbs.message.get(id)?.forEach((cb) => cb({ __load: { url: ev.url } }));
             break;
@@ -247,9 +281,10 @@ function buildHost(backend: WebUiBackend, initOpts: WebUiGlobalInitOpts = {}): W
       const view = WebUIView.create(backend, {
         url: config.url,
         html: config.html,
-        transparent: config.transparent ?? true,
+        transparent: config.transparent ?? false,
         interactive: config.interactive ?? true,
         frameRate: config.frameRate,
+        colorScheme: config.colorScheme,
         userAgent: config.userAgent,
         maxCrashRetries: config.maxCrashRetries,
         // Host-bridge views are always engine-composited via pullFrame —
@@ -321,13 +356,16 @@ function buildHost(backend: WebUiBackend, initOpts: WebUiGlobalInitOpts = {}): W
     onMessage: (id, cb) => subs(cbs.message, id, cb),
     onConsole: (id, cb) => subs(cbs.console, id, cb),
     onCursor: (id, cb) => subs(cbs.cursor, id, cb),
+    onNav: (id, cb) => subs(cbs.nav, id, cb),
     onStatus: (id, cb) => subs(cbs.status, id, cb),
+    setColorScheme: (id, scheme) => { views.get(id)?.setColorScheme(scheme); },
 
     sendInputEvent: (id: string, ev: WebUiInputEvent): void => {
       const view = views.get(id);
       if (!view) return;
       switch (ev.type) {
         case "mouseMove": view.pointerMove(ev.x, ev.y); break;
+        case "mouseLeave": view.pointerLeave(ev.x, ev.y); break;
         case "mouseDown": view.pointerDown(ev.x, ev.y, ev.button); break;
         case "mouseUp": view.pointerUp(ev.x, ev.y, ev.button); break;
         case "mouseWheel": view.wheel(ev.x, ev.y, ev.deltaX ?? 0, ev.deltaY ?? 0); break;
@@ -375,6 +413,7 @@ function buildHost(backend: WebUiBackend, initOpts: WebUiGlobalInitOpts = {}): W
       views.clear();
       evalPending.forEach((p) => p.reject(new Error("host disposed")));
       evalPending.clear();
+      webUiGlobalShutdown(backend);
       hosts.delete(backend);
     },
   };

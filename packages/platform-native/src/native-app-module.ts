@@ -60,6 +60,12 @@ export interface RunNativeAppModuleOptions {
   /** Per-app application identifier — REQUIRED: scopes the userData dir
    *  (saves, import cache, localStorage) and enables the bridge. */
   appId: string;
+  /** Desktop-entry identity applied to the window (Linux Wayland app_id and
+   *  X11 WM_CLASS). Defaults to `appId` for compatibility. Set this to the
+   *  packaged desktop-file id (e.g. `com.example.app`) when the storage id
+   *  intentionally differs — desktop ids and storage roots have different
+   *  naming/migration constraints. */
+  desktopAppId?: string;
   /** Window size (default 1280x720). */
   width?: number;
   height?: number;
@@ -80,15 +86,21 @@ export interface RunNativeAppModuleOptions {
    *  hide under explicit). Runs before the policy default; an app-side
    *  `closerequest` listener with its own preventDefault still wins. */
   onCloseRequest?: (win: AppWindow) => boolean | Promise<boolean>;
+  /** Opt into one OS process per appId. Default false — ordinary games and
+   *  tools are independent per launch. When true, later launches forward
+   *  `{argv,cwd}` to the primary and exit. For dev-shell early-boot accuracy
+   *  also set `native.singleInstance` in downdraft.config.json. */
+  singleInstance?: boolean;
   /** Raise + focus the primary window when a second instance forwards its
-   *  launch context (default true). Set false for apps that handle
-   *  `downdraft.onSecondInstance` differently (e.g. only show a
-   *  notification). */
+   *  launch context (default true, only meaningful with singleInstance).
+   *  Set false for apps that handle `downdraft.onSecondInstance`
+   *  differently (e.g. only show a notification). */
   focusOnSecondInstance?: boolean;
   /** Engine/app version stamped into saves + the feature log. */
   engineVersion?: string;
   /** Path to an image decoded as the window icon (_NET_WM_ICON on X11,
-   *  taskbar icon on Windows; Wayland resolves icons via appId instead). */
+   *  taskbar icon on Windows, xdg-toplevel-icon-v1 on supporting Wayland
+   *  compositors; other Wayland compositors resolve icons via appId). */
   iconPath?: string;
   /** MCP server options, or `false` to disable (default: ephemeral port). */
   mcp?: boolean | NativeMcpOptions;
@@ -142,10 +154,11 @@ export async function runNativeAppModule<Sim extends SimWorker, R extends AppRen
         focused: opts.focused ?? isPackaged(),
         // Desktop identity — without it every dev-run window maps with no
         // app_id/WM_CLASS and the WM groups all apps under one taskbar entry.
-        appId: opts.appId,
+        appId: opts.desktopAppId ?? opts.appId,
         iconPath: opts.iconPath,
       },
       appId: opts.appId,
+      singleInstance: opts.singleInstance === true,
       engineVersion: opts.engineVersion,
       mcp: opts.mcp,
       ...opts.host,
@@ -271,7 +284,7 @@ export async function runNativeAppModule<Sim extends SimWorker, R extends AppRen
     };
 
     await startApp(wrapped);
-    log.info("native-app-module", `AppModule started (${opts.title})`);
+    log.debug("native-app-module", `AppModule started (${opts.title})`);
     // The session is booted — any pending hot-reload restore state has been
     // consumed by the boot sims. Under the dev shell this is the real
     // "boot done" moment: the supervisor's finishSessionBoot fires after
@@ -332,6 +345,13 @@ export async function runNativeAppModule<Sim extends SimWorker, R extends AppRen
       for (let i = queue.length - 1; i >= 0; i--) {
         try { await queue[i](); } catch { /* best-effort */ }
       }
+      // Renderer modules own worker-backed resources (html-ui's GPU-direct
+      // worker is the important one). Destroying the renderer sends their
+      // graceful gpuDetach messages while retireAllSharedDevices above is
+      // still waiting; without this the worker stays attached, device
+      // teardown intentionally leaks handles, and the packaged process
+      // remains alive after its window closes.
+      try { (appCtx?.renderer as { destroy?: () => void } | undefined)?.destroy?.(); } catch { /* teardown is best-effort */ }
       // Outside the dev shell nothing stops the sim — an unstopped worker's
       // tick loop pins the runtime after the window closes and the process
       // never exits. No-op when the session teardown already stopped it.

@@ -20,21 +20,28 @@
 //!   - a null handle parameter is a no-op returning the error/zero value, same
 //!     as the C shims.
 
+#![deny(clippy::print_stdout, clippy::print_stderr)]
 /// ABI version — bump whenever the exported symbol surface changes in a
 /// breaking way (symbol renames, signature changes, event wire-format
-/// changes). The JS side asserts this at dlopen time
+/// changes) or the JS layer begins requiring a newly added export. The JS side asserts this at dlopen time
 /// (packages/platform-native/src/ffi/abi.ts) so a stale .so fails loudly at
 /// load instead of producing blank windows or corrupt calls.
 /// v2: the Vulkan ICD filter defers llvmpipe (lvp) to a dedicated software-
 /// tier instance — pre-v2 JS requests the fallback adapter on the primary
 /// instance and silently fails when lvp isn't enumerated there.
-pub const DD_ABI_VERSION: u32 = 2;
+/// v3: the required JS FFI surface gained clipboard-file/image, precise
+/// monitor, and vello-encoding exports; v2 artifacts may lack them.
+/// v4: the queued native-log drain export dd_native_log_next is required so
+/// Rust diagnostics cannot bypass the standard logger on stderr.
+pub const DD_ABI_VERSION: u32 = 4;
 
-/// ABI handshake export — the only symbol whose name must never change.
+/// ABI handshake export — this symbol's name must never change.
 #[no_mangle]
 pub extern "C" fn dd_abi_version() -> u32 {
     DD_ABI_VERSION
 }
+
+downdraft_native_log::dd_native_log_export!();
 
 #[macro_use]
 mod ffi;
@@ -53,3 +60,5 @@ mod window;
 /// returns. See window/android.rs.
 #[cfg(target_os = "android")]
 pub use window::android::run_app as downdraft_platform_run_android_app;
+#[cfg(target_os = "android")]
+pub use window::android::{inject_ime_key, inject_ime_text};

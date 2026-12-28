@@ -1,29 +1,58 @@
 import { AppRenderer } from "@downdraft/engine";
 import type { AppModule } from "@downdraft/engine/app/main";
+import { installShapeRenderer } from "./shape-renderer";
 import { SimHost } from "./sim-host";
 
 // ============================================================================
-// Physics template — ECS sim worker + AppRenderer
+// Physics template — ECS sim worker + instanced WebGPU rendering
 //
-// The sim runs in sim-worker.ts (a Web Worker): an ECS World with gravity and
-// integration systems that spawns falling shapes. The SAME module drives
-// both entry points:
-//   src/native-entry.ts — Bun + SDL + wgpu-native (draft dev, the default)
+// The sim runs in sim-worker.ts (a Web Worker): a readable rigid-body
+// integration example using the engine's physics component data. A render-
+// prep system publishes shape transforms/colors into the standard sim SAB;
+// shape-renderer.ts reads that buffer with a seqlock and draws the entities
+// as instanced meshes. The module is booted by src/native-entry.ts on the
+// native runtime — winit + wgpu under Bun, Node, or Deno.
 // ============================================================================
 
-export const appModule: AppModule = {
+let disposeShapeRenderer: (() => void) | undefined;
+
+export const appModule: AppModule<SimHost, AppRenderer> = {
   // ── Renderer + Sim ──
-  renderer: (canvas) => new AppRenderer(canvas),
+  renderer: (surface) => new AppRenderer(surface),
   sim: () => new SimHost(),
   simConfig: { seed: 12345 },
 
   // ── Post-init wiring ──
   onReady: (ctx) => {
-    console.log("[app] ready", { simSAB: ctx.simSAB, inputSAB: ctx.inputSAB });
+    if (!ctx.simSAB) throw new Error("sim SAB unavailable");
+    disposeShapeRenderer = installShapeRenderer(ctx.renderer, ctx.simSAB);
+
+    ctx.renderer.setCallbacks({
+      onViewport: () => {
+        const width = Math.max(1, ctx.surface.width);
+        const height = Math.max(1, ctx.surface.height);
+        return {
+          camera: {
+            position: [12, 9, 14],
+            target: [0, 2.5, 0],
+            up: [0, 1, 0],
+            fov: 55,
+            near: 0.1,
+            far: 120,
+            aspect: width / height,
+          },
+          viewport: { x: 0, y: 0, w: width, h: height },
+        };
+      },
+    });
+
+    console.log("[app] ready — shapes are streamed from the sim worker over the SAB");
   },
 
   // ── Cleanup ──
   onDispose: () => {
+    disposeShapeRenderer?.();
+    disposeShapeRenderer = undefined;
     console.log("[app] disposed");
   },
 };

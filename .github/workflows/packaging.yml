@@ -6,7 +6,7 @@ on:
   pull_request:
     branches: [main, master]
 
-# Builds the tracked packaging fixture (examples/packaging-smoke — real apps
+# Builds the tracked packaging fixture (dev/apps/packaging-smoke — real apps
 # are separate repos and gitignored, so the fixture stands in for "a app")
 # through the full linux matrix: (dir, deb, appimage, flatpak, rpm) x (bun,
 # node, deno). Every artifact is launched headless — the fixture prints DD_SMOKE_OK
@@ -22,11 +22,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
-          bun-version: "1.4.0"
+          bun-version: "1.5.0"
       - uses: denoland/setup-deno@22d081ff2d3a40755e97629de92e3bcbfa7cf2ed # v2.0.5
         with:
           deno-version: "v2.x"
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
 
@@ -46,7 +46,7 @@ jobs:
           for rt in bun node deno; do
             bun packages/cli/scripts/package-desktop.mjs \
               --runtime=$rt --format=dir,deb,appimage,flatpak,rpm --mode=prod \
-              examples/packaging-smoke/src/native-entry.ts "release-smoke/$rt"
+              dev/apps/packaging-smoke/src/native-entry.ts "release-smoke/$rt"
           done
           find release-smoke -type f \( -name "*.deb" -o -name "*.AppImage" -o -name "*.flatpak" -o -name "*.rpm" \)
 

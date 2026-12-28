@@ -1,6 +1,7 @@
 // Copyright 2025 the Vello Authors
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 
+use crate::RasterizerSettings;
 use crate::coarse::CommandBucketer;
 use crate::coarse::depth::DepthBuffer;
 use crate::dispatch::Dispatcher;
@@ -10,14 +11,15 @@ use crate::kurbo::{Affine, BezPath, Rect, Stroke};
 use crate::peniko::{BlendMode, Fill};
 use crate::record::RecordedFill;
 use crate::region::Regions;
-use crate::{CompositeMode, RasterizerSettings};
 use core::cell::RefCell;
+use vello_common::TargetInit;
+use vello_common::color::AlphaColor;
 use vello_common::encode::EncodedPaint;
 use vello_common::fearless_simd::{Level, Simd};
 use vello_common::filter::FilterData;
 use vello_common::geometry::RectU16;
 use vello_common::mask::Mask;
-use vello_common::paint::{ImageResolver, Paint};
+use vello_common::paint::{ImageResolver, Paint, PremulColor};
 use vello_common::pixmap::{Pixmap, PixmapMut};
 use vello_common::record::{
     CommandRecorder, LayerClip, LayerProps, Node, PoppedLayer, RecordedLayerKind,
@@ -109,7 +111,7 @@ impl SingleThreadedDispatcher {
         image_resolver: &dyn ImageResolver,
     ) {
         let filters = self.rasterize_filter_layers::<S, F>(simd, encoded_paints, image_resolver);
-        let use_src_over = settings.composite_mode == CompositeMode::SrcOver;
+        let target_init = settings.target_init.map(PremulColor::from_alpha_color);
         let params = FineRenderParams {
             scene_size: (scene_width, scene_height),
             target_offset: settings.offset,
@@ -122,7 +124,8 @@ impl SingleThreadedDispatcher {
             &filters,
             target,
             params,
-            use_src_over,
+            target_init,
+            self.recorder.root_is_blend_target,
             encoded_paints,
             image_resolver,
         );
@@ -136,7 +139,8 @@ impl SingleThreadedDispatcher {
         filter_ctx: &FilterContext,
         mut target: PixmapMut<'_>,
         params: FineRenderParams,
-        use_src_over: bool,
+        target_init: TargetInit<PremulColor>,
+        root_is_blend_target: bool,
         encoded_paints: &[EncodedPaint],
         image_resolver: &dyn ImageResolver,
     ) {
@@ -164,7 +168,14 @@ impl SingleThreadedDispatcher {
             params.target_offset,
             bucketer.rows().len(),
         );
-        Self::rasterize_target::<S, F>(simd, &bucketer, resources, &mut regions, use_src_over);
+        Self::rasterize_target::<S, F>(
+            simd,
+            &bucketer,
+            resources,
+            &mut regions,
+            target_init,
+            root_is_blend_target,
+        );
     }
 
     fn rasterize_target<S: Simd, F: FineKernel<S>>(
@@ -172,7 +183,8 @@ impl SingleThreadedDispatcher {
         bucketer: &CommandBucketer,
         resources: FineResources<'_>,
         regions: &mut Regions<'_>,
-        use_src_over: bool,
+        target_init: TargetInit<PremulColor>,
+        root_is_blend_target: bool,
     ) {
         // TODO: Reuse fine and depth buffer across targets?
         let mut fine = Fine::<S, F>::new(simd, bucketer.width());
@@ -184,7 +196,8 @@ impl SingleThreadedDispatcher {
                 region,
                 bucketer,
                 resources,
-                use_src_over,
+                target_init,
+                root_is_blend_target,
             );
         });
     }
@@ -224,7 +237,7 @@ impl SingleThreadedDispatcher {
             else {
                 unreachable!("filter_layers only contains filter layers");
             };
-            let pixmap_bbox = placement.pixmap_bbox;
+            let pixmap_bbox = placement.pixmap_bbox();
             if pixmap_bbox.is_empty() {
                 continue;
             }
@@ -246,6 +259,7 @@ impl SingleThreadedDispatcher {
                 &filter_ctx,
                 (&mut pixmap).into(),
                 params,
+                TargetInit::Clear(PremulColor::from_alpha_color(AlphaColor::TRANSPARENT)),
                 false,
                 encoded_paints,
                 image_resolver,
@@ -294,7 +308,7 @@ impl Dispatcher for SingleThreadedDispatcher {
                     transform,
                     aliasing_threshold,
                     strip_storage,
-                    clip_path,
+                    clip_path.map(|clip| clip.path),
                 );
             });
         self.record_fill(strip_start, paint, blend_mode, mask);
@@ -320,7 +334,7 @@ impl Dispatcher for SingleThreadedDispatcher {
                     transform,
                     aliasing_threshold,
                     strip_storage,
-                    clip_path,
+                    clip_path.map(|clip| clip.path),
                 );
             });
         self.record_fill(strip_start, paint, blend_mode, mask);
@@ -368,7 +382,7 @@ impl Dispatcher for SingleThreadedDispatcher {
                         clip_transform,
                         aliasing_threshold,
                         strip_storage,
-                        existing_clip,
+                        existing_clip.map(|clip| clip.path),
                     );
 
                     let strip_range = strip_start..strip_storage.strips.len();
@@ -497,10 +511,14 @@ impl Dispatcher for SingleThreadedDispatcher {
         aliasing_threshold: Option<u8>,
     ) {
         self.viewport
-            .push_clip(path, fill_rule, transform, aliasing_threshold);
+            .push_clip_path(path, fill_rule, transform, aliasing_threshold);
     }
 
-    fn pop_clip_path(&mut self) {
+    fn push_clip_rect(&mut self, rect: &Rect) {
+        self.viewport.push_clip_rect(rect);
+    }
+
+    fn pop_clip(&mut self) {
         self.viewport.pop_clip();
     }
 
@@ -519,7 +537,7 @@ impl Dispatcher for SingleThreadedDispatcher {
 fn save_filtered_layer_debug(pixmap: &Pixmap, layer_id: usize) {
     use std::path::PathBuf;
 
-    let diffs_path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../vello_sparse_tests/diffs");
+    let diffs_path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../vello_tests/diffs");
     let _ = std::fs::create_dir_all(&diffs_path);
     let filename = diffs_path.join(alloc::format!("filtered_layer_{layer_id}.png"));
 

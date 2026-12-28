@@ -11,10 +11,14 @@
 // ============================================================================
 
 import { findPackageRoot } from "@downdraft/engine/platform/pkg-root";
+import { createLogger } from "@downdraft/engine/util/logger";
+import { assertNativeAbi, EXPECTED_OSR_ABI, formatNativeLibraryError } from "@downdraft/platform-native/ffi/abi";
 import { dlopen, ptr, readMappedRange, type CFunction } from "@downdraft/platform-native/ffi/ffi-adapter";
 import { resolveNativeLibrary } from "@downdraft/platform-native/ffi/lib-paths";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+
+const log = createLogger("info");
 
 const _dirname =
   typeof (globalThis as any).__dirname !== "undefined"
@@ -55,6 +59,7 @@ const OSR_SPEC: Record<string, CFunction> = {
   dd_osr_buf_needed: { args: ["ptr"], returns: "usize" },
   dd_osr_bind_frame_buf: { args: ["ptr", "ptr", "usize"], returns: "i32" },
   dd_osr_frame_into: { args: ["ptr"], returns: "i32" },
+  dd_osr_frame_bands: { args: ["ptr"], returns: "ptr" },
   dd_osr_refresh_into: { args: ["ptr"], returns: "i32" },
   // ── Per-frame instrumentation ──
   dd_osr_last_stats: { args: ["ptr"], returns: "ptr" },
@@ -170,15 +175,29 @@ export function registerOsrResource(url: string, bytes: Uint8Array | ArrayBuffer
   ) as number) === 0;
 }
 
-let cached: { symbols: OsrSymbols; append: OsrAppendSymbols | null; caret: OsrCaretSymbols | null; vello: OsrVelloSymbols | null; path: string } | null = null;
+type LoadedOsrLib = { symbols: OsrSymbols; append: OsrAppendSymbols | null; caret: OsrCaretSymbols | null; vello: OsrVelloSymbols | null; path: string };
+
+let cached: LoadedOsrLib | null = null;
+let loadFailed = false;
+let loadError: string | null = null;
+
+/** Diagnostic for the last artifact load failure, or null when absent/loaded. */
+export function osrLoadError(): string | null {
+  return loadError;
+}
 
 /** dlopen the Blitz OSR cdylib. Returns null when the artifact is absent
- *  (not built / not staged) so hosts can disable OSR instead of crashing. */
-export function loadOsrLib(): { symbols: OsrSymbols; append: OsrAppendSymbols | null; caret: OsrCaretSymbols | null; vello: OsrVelloSymbols | null; path: string } | null {
+ *  (not built / not staged) or incompatible so hosts can disable OSR instead
+ *  of crashing. ABI/spec failures warn once with the exact stale-artifact
+ *  diagnosis — silently swallowing them turns every later document create
+ *  into an unexplained null. */
+export function loadOsrLib(): LoadedOsrLib | null {
   if (cached) return cached;
+  if (loadFailed) return null;
   const path = findOsrLibrary();
   if (!path) return null;
   try {
+    assertNativeAbi(path, "downdraft_blitz_osr", EXPECTED_OSR_ABI);
     const symbols = dlopen(path, OSR_SPEC).symbols as OsrSymbols;
     let append: OsrAppendSymbols | null = null;
     try {
@@ -194,7 +213,10 @@ export function loadOsrLib(): { symbols: OsrSymbols; append: OsrAppendSymbols | 
     } catch { /* older cdylib — CPU raster only */ }
     cached = { symbols, append, caret, vello, path };
     return cached;
-  } catch {
+  } catch (e) {
+    loadError = formatNativeLibraryError(path, "downdraft_blitz_osr", e);
+    loadFailed = true;
+    log.warn("blitz-osr", loadError);
     return null;
   }
 }
@@ -500,12 +522,33 @@ export class OsrDoc {
     return this.lib.dd_osr_refresh_into(this.handle) as number;
   }
 
+  /**
+   * Horizontal band split of the last frameInto write — a sparse diff (a
+   * top readout + a bottom status line ticking together) otherwise uploads
+   * the whole union bbox. Null when the cdylib predates banding or the last
+   * write was a single dense rect.
+   */
+  frameBands(): { x: number; y: number; w: number; h: number }[] | null {
+    if (!this.lib.dd_osr_frame_bands) return null;
+    const p = this.lib.dd_osr_frame_bands(this.handle) as number | bigint;
+    if (!p) return null;
+    const bytes = readMappedRange(p, 4 + 8 * 16);
+    const flat = new Uint32Array(bytes.buffer, bytes.byteOffset, 1 + 8 * 4);
+    const n = flat[0];
+    if (!n || n > 8) return null;
+    const out: { x: number; y: number; w: number; h: number }[] = [];
+    for (let i = 0; i < n; i++) {
+      out.push({ x: flat[1 + i * 4], y: flat[2 + i * 4], w: flat[3 + i * 4], h: flat[4 + i * 4] });
+    }
+    return out;
+  }
+
   // ── GPU raster path ──
 
-  /** ABI handshake for the Encoding pointer frameVello returns —
-   *  `size_of<<8 | align_of` computed inside the cdylib. The platform
-   *  shim's wgpu_shim_vello_render compares it against its own layout and
-   *  refuses on mismatch. 0 when the cdylib lacks the vello exports. */
+  /** ABI handshake for the Encoding pointer frameVello returns — a nested
+   *  repr(Rust) layout fingerprint computed inside the cdylib. The platform
+   *  shim's wgpu_shim_vello_render compares it against its own fingerprint
+   *  and refuses on mismatch. 0 when the cdylib lacks the vello exports. */
   velloEncAbi(): bigint {
     return BigInt(this.velloLib?.dd_osr_vello_enc_abi() ?? 0);
   }

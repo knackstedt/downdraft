@@ -7,14 +7,14 @@
 //! [`GlyphRenderer`](glifo::GlyphRenderer) implementation for [`RenderContext`] that
 //! rasterises glyphs into CPU-accessible pixel buffers.
 //!
-//! The key difference from the hybrid backend is that atlas pages are owned as
+//! The key difference from the GPU backend is that atlas pages are owned as
 //! [`Arc<Pixmap>`]s here, so the CPU renderer can read pixels directly without
 //! any GPU upload step.
 
 use crate::render::ATLAS_IMAGE_ID_BASE;
 use crate::{
-    CompositeMode, Image, ImageSource, PaintType, Pixmap, RasterizerSettings, RenderContext,
-    RenderMode, RenderSettings, Resources, color, kurbo, peniko,
+    Image, ImageSource, PaintType, Pixmap, RasterizerSettings, RenderContext, RenderMode,
+    RenderSettings, Resources, TargetInit, color, kurbo, peniko,
 };
 use alloc::boxed::Box;
 use alloc::sync::Arc;
@@ -32,6 +32,7 @@ use peniko::BlendMode;
 use peniko::color::{AlphaColor, Srgb};
 use vello_common::fearless_simd::Level;
 use vello_common::paint::ImageId;
+use vello_common::pixmap::PixelMetadata;
 
 fn atlas_page_image_id(page_index: u32) -> ImageId {
     ImageId::new(ATLAS_IMAGE_ID_BASE + page_index)
@@ -71,7 +72,7 @@ impl GlyphAtlasResources {
                 // Vendored: the slot allocator must agree with the page
                 // pixmap size or glyphs land outside the (possibly shrunk)
                 // page and render as dropped runs.
-                atlas_size: (u32::from(page_width), u32::from(page_height)),
+                atlas_size: (page_width, page_height),
                 ..AtlasConfig::default()
             }),
             glyph_renderer: Box::new(RenderContext::new_with(
@@ -101,7 +102,14 @@ fn ensure_page(
     page_index: usize,
 ) {
     while pixmaps.len() <= page_index {
-        pixmaps.push(Arc::new(Pixmap::new(page_width, page_height)));
+        let len = usize::from(page_width) * usize::from(page_height) * 4;
+        let data = bytemuck::allocation::zeroed_vec(len);
+        pixmaps.push(Arc::new(Pixmap::from_parts(
+            data,
+            page_width,
+            page_height,
+            PixelMetadata::default(),
+        )));
     }
 }
 
@@ -188,11 +196,14 @@ impl Resources {
                     &mut Self::default(),
                     RasterizerSettings {
                         render_mode,
-                        composite_mode: CompositeMode::SrcOver,
+                        target_init: TargetInit::SrcOver,
                         ..Default::default()
                     },
                 );
-            });
+
+                Ok::<(), core::convert::Infallible>(())
+            })
+            .unwrap_or_else(|error| match error {});
 
         for (page_index, pixmap) in glyph_resources.pixmaps.iter().enumerate() {
             self.image_registry
@@ -222,12 +233,13 @@ pub struct CpuGlyphRunBackend<'a> {
 }
 
 impl<'a> CpuGlyphRunBackend<'a> {
-    fn render_glyphs<Glyphs>(
+    fn render_glyphs<Glyphs, R>(
         self,
         run: glifo::GlyphRun<'a>,
         glyphs: Glyphs,
-        render: impl FnOnce(&mut glifo::GlyphRunRenderer<'a, 'a, Glyphs>, &mut RenderContext),
-    ) where
+        render: impl FnOnce(&mut glifo::GlyphRunRenderer<'a, 'a, Glyphs>, &mut RenderContext) -> R,
+    ) -> R
+    where
         Glyphs: Iterator<Item = Glyph> + Clone,
     {
         let atlas_cacher = if self.atlas_cache_enabled {
@@ -251,7 +263,7 @@ impl<'a> CpuGlyphRunBackend<'a> {
             self.resources.glyph_prep_cache.as_mut(),
             atlas_cacher,
         );
-        render(&mut glyph_run, self.ctx);
+        render(&mut glyph_run, self.ctx)
     }
 }
 
@@ -261,14 +273,22 @@ impl<'a> GlyphRunBackend<'a> for CpuGlyphRunBackend<'a> {
         self
     }
 
-    fn fill_glyphs<Glyphs>(self, run: glifo::GlyphRun<'a>, glyphs: Glyphs)
+    fn fill_glyphs<Glyphs>(
+        self,
+        run: glifo::GlyphRun<'a>,
+        glyphs: Glyphs,
+    ) -> Result<(), glifo::GlyphRenderError>
     where
         Glyphs: Iterator<Item = Glyph> + Clone,
     {
-        self.render_glyphs(run, glyphs, |glyph_run, ctx| glyph_run.fill_glyphs(ctx));
+        self.render_glyphs(run, glyphs, |glyph_run, ctx| glyph_run.fill_glyphs(ctx))
     }
 
-    fn stroke_glyphs<Glyphs>(self, run: glifo::GlyphRun<'a>, glyphs: Glyphs)
+    fn stroke_glyphs<Glyphs>(
+        self,
+        run: glifo::GlyphRun<'a>,
+        glyphs: Glyphs,
+    ) -> Result<(), glifo::GlyphRenderError>
     where
         Glyphs: Iterator<Item = Glyph> + Clone,
     {
@@ -276,9 +296,10 @@ impl<'a> GlyphRunBackend<'a> for CpuGlyphRunBackend<'a> {
             let stroke_adjustment = glyph_run.stroke_adjustment();
             let original_width = ctx.stroke().width;
             ctx.stroke_mut().width *= stroke_adjustment;
-            glyph_run.stroke_glyphs(ctx);
+            let result = glyph_run.stroke_glyphs(ctx);
             ctx.stroke_mut().width = original_width;
-        });
+            result
+        })
     }
 
     fn render_decoration<Glyphs>(
@@ -383,6 +404,11 @@ impl DrawSink for RenderContext {
     }
 
     #[inline]
+    fn push_clip_rect(&mut self, clip: &Rect) {
+        Self::push_clip_rect(self, clip);
+    }
+
+    #[inline]
     fn push_blend_layer(&mut self, blend_mode: BlendMode) {
         Self::push_blend_layer(self, blend_mode);
     }
@@ -394,7 +420,7 @@ impl DrawSink for RenderContext {
 
     #[inline]
     fn pop_clip_path(&mut self) {
-        Self::pop_clip_path(self);
+        Self::pop_clip(self);
     }
 
     #[inline]

@@ -31,21 +31,24 @@
 //! observed in dev (node) runs and recovers on retry.
 
 #![allow(non_snake_case)]
-
+#![deny(clippy::print_stdout, clippy::print_stderr)]
 #[path = "bridge.rs"]
 pub mod bridge;
+
+downdraft_native_log::dd_native_log_export!();
 
 use cef::args::Args;
 use cef::rc::Rc as _;
 use cef::{
-    api_hash, browser_host_create_browser, execute_process, initialize, process_message_create,
-    shutdown, sys, wrap_app, wrap_client, wrap_context_menu_handler, wrap_dialog_handler,
-    wrap_display_handler, wrap_jsdialog_handler, wrap_life_span_handler, wrap_load_handler,
-    wrap_permission_handler, wrap_render_handler, wrap_request_handler, App, Browser,
-    BrowserSettings, CefString, CefStringList, CefStringUserfree, Client, CommandLine,
-    ContextMenuHandler, ContextMenuParams, CursorInfo, CursorType, DialogHandler, DisplayHandler,
-    FileDialogCallback, FileDialogMode, ImplApp, ImplBrowser, ImplBrowserHost, ImplClient,
-    ImplCommandLine, ImplContextMenuHandler, ImplDialogHandler, ImplDisplayHandler,
+    api_hash, browser_host_create_browser, dictionary_value_create, execute_process, initialize,
+    list_value_create, process_message_create, shutdown, sys, wrap_app, wrap_client,
+    wrap_context_menu_handler, wrap_dialog_handler, wrap_display_handler, wrap_jsdialog_handler,
+    wrap_life_span_handler, wrap_load_handler, wrap_permission_handler, wrap_render_handler,
+    wrap_request_handler, App, Browser, BrowserSettings, CefString, CefStringList,
+    CefStringUserfree, Client, CommandLine, ContextMenuHandler, ContextMenuParams, CursorHandle,
+    CursorInfo, CursorType, DialogHandler, DisplayHandler, FileDialogCallback, FileDialogMode,
+    Frame, ImplApp, ImplBrowser, ImplBrowserHost, ImplClient, ImplCommandLine,
+    ImplContextMenuHandler, ImplDialogHandler, ImplDictionaryValue, ImplDisplayHandler,
     ImplFileDialogCallback, ImplFrame, ImplJsdialogHandler, ImplLifeSpanHandler, ImplListValue,
     ImplLoadHandler, ImplMediaAccessCallback, ImplMenuModel, ImplPermissionHandler,
     ImplPermissionPromptCallback, ImplProcessMessage, ImplRenderHandler, ImplRequestHandler,
@@ -99,6 +102,94 @@ fn cef_str(s: &str) -> CefString {
 
 fn userfree_to_string(s: CefStringUserfree) -> String {
     CefString::from(&s).to_string()
+}
+
+/// ABI color-scheme encoding: 0 clears the emulation override (browser
+/// default/system), 1 forces light, 2 forces dark.
+fn color_scheme_code(scheme: Option<String>) -> u32 {
+    match scheme.as_deref() {
+        Some("light") => 1,
+        Some("dark") => 2,
+        _ => 0,
+    }
+}
+
+/// Apply prefers-color-scheme through the DevTools protocol. Unlike a
+/// command-line switch this is per-browser and survives navigations; passing
+/// an empty features list clears the emulation override. CDP media emulation
+/// is implemented inside Chromium's renderer host, so OSR embedding gets the
+/// same behavior as Chrome DevTools.
+fn apply_color_scheme(shared: &ViewShared, browser: &Browser) {
+    let scheme = shared.color_scheme.load(Ordering::Relaxed);
+    let Some(host) = browser.host() else { return };
+    let Some(mut params) = dictionary_value_create() else {
+        return;
+    };
+    let Some(mut features) = list_value_create() else {
+        return;
+    };
+    if scheme != 0 {
+        features.set_size(1);
+        if let Some(mut feature) = dictionary_value_create() {
+            feature.set_string(
+                Some(&cef_str("name")),
+                Some(&cef_str("prefers-color-scheme")),
+            );
+            feature.set_string(
+                Some(&cef_str("value")),
+                Some(&cef_str(if scheme == 2 { "dark" } else { "light" })),
+            );
+            features.set_dictionary(0, Some(&mut feature));
+        }
+    } else {
+        features.set_size(0);
+    }
+    params.set_list(Some(&cef_str("features")), Some(&mut features));
+    host.execute_dev_tools_method(
+        0,
+        Some(&cef_str("Emulation.setEmulatedMedia")),
+        Some(&mut params),
+    );
+}
+
+fn default_cache_dir() -> PathBuf {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(xdg) = std::env::var("XDG_CACHE_HOME") {
+            if !xdg.is_empty() {
+                return PathBuf::from(xdg).join("downdraft").join("webui-cef");
+            }
+        }
+        if let Ok(home) = std::env::var("HOME") {
+            if !home.is_empty() {
+                return PathBuf::from(home)
+                    .join(".cache")
+                    .join("downdraft")
+                    .join("webui-cef");
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(home) = std::env::var("HOME") {
+            if !home.is_empty() {
+                return PathBuf::from(home)
+                    .join("Library")
+                    .join("Caches")
+                    .join("downdraft")
+                    .join("webui-cef");
+            }
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(local) = std::env::var("LOCALAPPDATA") {
+            if !local.is_empty() {
+                return PathBuf::from(local).join("downdraft").join("webui-cef");
+            }
+        }
+    }
+    std::env::temp_dir().join("downdraft-webui-cef")
 }
 
 // ---------------------------------------------------------------------------
@@ -156,9 +247,21 @@ fn opt_bool(json: &str, key: &str) -> Option<bool> {
 
 static INITIALIZED: AtomicBool = AtomicBool::new(false);
 
-/// Where libcef.so + resources live at runtime. Resolution order:
-/// opts.cefDir → DD_CEF_RUNTIME_DIR (build-time vendored prefix) → the
-/// directory containing this cdylib (packaged/staged layout).
+#[cfg(target_os = "windows")]
+const CEF_RUNTIME_FILE: &str = "libcef.dll";
+#[cfg(not(target_os = "windows"))]
+const CEF_RUNTIME_FILE: &str = "libcef.so";
+
+#[cfg(target_os = "windows")]
+const HELPER_FILE: &str = "downdraft_cef_helper.exe";
+#[cfg(not(target_os = "windows"))]
+const HELPER_FILE: &str = "downdraft_cef_helper";
+
+/// Where libcef + resources live at runtime. Resolution order:
+/// opts.cefDir → DD_CEF_RUNTIME_DIR → a complete runtime beside this cdylib
+/// (packaged/staged layout) → the build-time vendored prefix. The sibling
+/// wins over the compiled-in developer path so a packaged artifact cannot
+/// silently pick up a stale checkout-local CEF tree.
 fn resolve_cef_dir(opts: &str) -> PathBuf {
     if let Some(d) = opt_str(opts, "cefDir") {
         if !d.is_empty() {
@@ -170,16 +273,23 @@ fn resolve_cef_dir(opts: &str) -> PathBuf {
             return PathBuf::from(d);
         }
     }
+    // Sibling of the loaded cdylib — platform-native module lookup below.
+    let sibling = self_dir();
+    if let Some(dir) = sibling.as_ref() {
+        if dir.join(CEF_RUNTIME_FILE).exists() {
+            return dir.clone();
+        }
+    }
     let built = env!("DD_CEF_RUNTIME_DIR");
     if !built.is_empty() && PathBuf::from(built).exists() {
         return PathBuf::from(built);
     }
-    // Sibling of the loaded cdylib — find our own path via /proc/self/maps.
-    self_dir().unwrap_or_else(|| PathBuf::from("."))
+    sibling.unwrap_or_else(|| PathBuf::from("."))
 }
 
-/// Directory containing this .so — the layout build-native.mjs and the
+/// Directory containing this cdylib — the layout build-native.mjs and the
 /// desktop packager produce (runtime files staged next to the lib).
+#[cfg(target_os = "linux")]
 fn self_dir() -> Option<PathBuf> {
     let maps = std::fs::read_to_string("/proc/self/maps").ok()?;
     maps.lines()
@@ -188,6 +298,75 @@ fn self_dir() -> Option<PathBuf> {
         .and_then(|p| PathBuf::from(p).parent().map(|d| d.to_path_buf()))
 }
 
+#[cfg(target_os = "windows")]
+fn self_dir() -> Option<PathBuf> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::System::LibraryLoader::{
+        GetModuleFileNameW, GetModuleHandleExW, GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+        GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+    };
+
+    unsafe {
+        let mut module = ptr::null_mut();
+        if GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            self_dir as *const () as usize as _,
+            &mut module,
+        ) == 0
+        {
+            return None;
+        }
+        // Long UNC paths can exceed MAX_PATH; 32767 is the wide-API limit.
+        let mut buf = vec![0u16; 32768];
+        let len = GetModuleFileNameW(module, buf.as_mut_ptr(), buf.len() as u32) as usize;
+        if len == 0 || len >= buf.len() {
+            return None;
+        }
+        PathBuf::from(OsString::from_wide(&buf[..len]))
+            .parent()
+            .map(|d| d.to_path_buf())
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+fn self_dir() -> Option<PathBuf> {
+    None
+}
+
+/// Windows has no $ORIGIN equivalent. The cdylib links libcef.dll as a
+/// delay-load import (see build.rs); preloading it by absolute path with the
+/// altered search path makes both libcef and its sibling dependencies
+/// (chrome_elf.dll, ANGLE/D3D DLLs) resolve from the staged runtime dir even
+/// when the host executable is bun.exe/node.exe somewhere else.
+#[cfg(target_os = "windows")]
+fn preload_cef_runtime(cef_dir: &std::path::Path) {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::System::LibraryLoader::{
+        LoadLibraryExW, LOAD_WITH_ALTERED_SEARCH_PATH,
+    };
+
+    let path = cef_dir.join(CEF_RUNTIME_FILE);
+    if !path.exists() {
+        return;
+    }
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe {
+        LoadLibraryExW(
+            wide.as_ptr(),
+            ptr::null_mut(),
+            LOAD_WITH_ALTERED_SEARCH_PATH,
+        );
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn preload_cef_runtime(_cef_dir: &std::path::Path) {}
+
 fn helper_path(opts: &str, cef_dir: &std::path::Path) -> PathBuf {
     if let Some(p) = opt_str(opts, "helperPath") {
         if !p.is_empty() {
@@ -195,11 +374,11 @@ fn helper_path(opts: &str, cef_dir: &std::path::Path) -> PathBuf {
         }
     }
     let sibling = self_dir().unwrap_or_else(|| cef_dir.to_path_buf());
-    let p = sibling.join("downdraft_cef_helper");
+    let p = sibling.join(HELPER_FILE);
     if p.exists() {
         return p;
     }
-    cef_dir.join("downdraft_cef_helper")
+    cef_dir.join(HELPER_FILE)
 }
 
 // ---------------------------------------------------------------------------
@@ -217,6 +396,9 @@ struct ViewShared {
     /// unusable from a non-UI thread.
     browser: Mutex<Option<Browser>>,
     created: Condvar,
+    /// 0=system/no override, 1=light, 2=dark. Applied through CDP
+    /// Emulation.setEmulatedMedia both after creation and on runtime changes.
+    color_scheme: AtomicU32,
 }
 
 impl ViewShared {
@@ -392,10 +574,34 @@ wrap_display_handler! {
             1 // handled — keep CEF's own console spew off stderr
         }
 
+        fn on_address_change(
+            &self,
+            browser: Option<&mut Browser>,
+            frame: Option<&mut Frame>,
+            url: Option<&CefString>,
+        ) {
+            // Same-document history navigations (pushState/replaceState/hash
+            // changes) never raise on_loading_state_change, but they are still
+            // user-visible navigations the embedder's address bar must follow.
+            // Subframe address changes are not app-level navigation state.
+            if frame.map(|f| f.is_main() == 0).unwrap_or(true) {
+                return;
+            }
+            let Some(browser) = browser else { return };
+            let url = url.map(|u| u.to_string()).unwrap_or_default();
+            self.shared.lock().events.push(format!(
+                "{{\"t\":\"nav\",\"url\":\"{}\",\"canBack\":{},\"canFwd\":{},\"loading\":{}}}",
+                json_escape(&url),
+                browser.can_go_back() != 0,
+                browser.can_go_forward() != 0,
+                browser.is_loading() != 0,
+            ));
+        }
+
         fn on_cursor_change(
             &self,
             _browser: Option<&mut Browser>,
-            _cursor: ::std::os::raw::c_ulong,
+            _cursor: CursorHandle,
             type_: CursorType,
             _custom_cursor_info: Option<&CursorInfo>,
         ) -> ::std::os::raw::c_int {
@@ -421,6 +627,12 @@ wrap_life_span_handler! {
                     .browser
                     .lock()
                     .unwrap_or_else(|e| e.into_inner()) = Some(b.clone());
+                self.shared.created.notify_all();
+                // Apply before the first meaningful paint where possible —
+                // doing it only after CreateBrowser's async wait returns can
+                // leave one light-painted frame visible on dark-mode pages.
+                apply_color_scheme(&self.shared, b);
+                return;
             }
             self.shared.created.notify_all();
         }
@@ -664,6 +876,19 @@ wrap_client! {
                     self.shared.lock().events.push(ev_message(&arg(0)));
                     1
                 }
+                bridge::MSG_LOG => {
+                    let level = arg(0);
+                    let message = arg(1);
+                    match level.as_str() {
+                        "trace" => downdraft_native_log::dd_log!(trace, "webui-helper", "{message}"),
+                        "debug" => downdraft_native_log::dd_log!(debug, "webui-helper", "{message}"),
+                        "info" => downdraft_native_log::dd_log!(info, "webui-helper", "{message}"),
+                        "warn" => downdraft_native_log::dd_log!(warn, "webui-helper", "{message}"),
+                        "fatal" => downdraft_native_log::dd_log!(fatal, "webui-helper", "{message}"),
+                        _ => downdraft_native_log::dd_log!(error, "webui-helper", "{message}"),
+                    }
+                    1
+                }
                 _ => 0,
             }
         }
@@ -673,6 +898,28 @@ wrap_client! {
 // ---------------------------------------------------------------------------
 // App — browser-process role: command-line hygiene for software OSR.
 // ---------------------------------------------------------------------------
+
+#[cfg(target_os = "linux")]
+fn prefer_x11_ozone(cmd: &mut CommandLine) {
+    // Chromium's default headless ozone/Vulkan path asks NVIDIA for
+    // VK_EXT_headless_surface, which consumer NVIDIA Vulkan drivers do not
+    // expose; ANGLE initialization then fails inside the in-process GPU
+    // service and can take the embedder down with it. Linux desktops almost
+    // always have Xwayland available even in a Wayland session, and CEF OSR
+    // only needs the display for GL/Vulkan object backing — it never shows
+    // a Chromium window. Prefer x11 when DISPLAY exists. An explicit
+    // embedder/user choice always wins.
+    if std::env::var_os("DISPLAY").is_none() {
+        return;
+    }
+    let name = cef_str("ozone-platform");
+    if cmd.has_switch(Some(&name)) == 0 {
+        cmd.append_switch_with_value(Some(&name), Some(&cef_str("x11")));
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn prefer_x11_ozone(_cmd: &mut CommandLine) {}
 
 wrap_app! {
     struct BrowserApp {}
@@ -686,6 +933,7 @@ wrap_app! {
             // Software OSR — no GPU process, CPU OnPaint buffers. These
             // apply to browser + subprocess launches alike.
             let Some(cmd) = command_line else { return };
+            prefer_x11_ozone(cmd);
             for sw in [
                 "disable-gpu",
                 "disable-gpu-compositing",
@@ -696,10 +944,21 @@ wrap_app! {
                 "disable-features=AudioServiceOutOfProcess",
                 // Software WebGL — OSR has no GPU process, but pages still
                 // want canvas3d (maps, players). SwiftShader covers it.
+                // Use SwiftShader for every GL implementation, not merely
+                // the WebGL fallback: the "swiftshader-webgl" mode still
+                // initializes the host NVIDIA GL stack for compositing/copy
+                // paths, and NVIDIA 595.x's shader compiler can crash inside
+                // Chromium GPU worker threads on complex pages.
                 "enable-unsafe-swiftshader",
             ] {
                 cmd.append_switch(Some(&cef_str(sw)));
             }
+            // Valued switches must go through append_switch_with_value —
+            // append_switch("use-angle=…") stores the "=" form as the key
+            // and Chromium never recognizes it. Do not set use-gl here:
+            // modern Chromium requires ANGLE and treats an explicit use-gl
+            // override as a graphics-stack configuration escape hatch.
+            cmd.append_switch_with_value(Some(&cef_str("use-angle")), Some(&cef_str("swiftshader")));
         }
     }
 }
@@ -711,6 +970,9 @@ wrap_app! {
 struct View {
     /// Registry busy flag (FFI claims).
     busy: AtomicBool,
+    /// Currently pressed CEF mouse-button flags. Chromium needs these on
+    /// mouse-move events to turn a left-button drag into text selection.
+    mouse_buttons: AtomicU32,
     shared: Arc<ViewShared>,
     /// Recreate params for recover().
     url: Mutex<String>,
@@ -774,7 +1036,10 @@ fn spawn_browser(v: &View, url: &str) -> bool {
     };
     let browser_settings = BrowserSettings {
         windowless_frame_rate: v.frame_rate,
-        background_color: if v.transparent { 0 } else { 0xFF00_0000 },
+        // CEF colors are 0xAARRGGBB — opaque white matches the default
+        // document canvas of a real browser. Black here is what made
+        // backgroundless pages look like a transparent-embedding defect.
+        background_color: if v.transparent { 0 } else { 0xFFFF_FFFF },
         ..Default::default()
     };
     let url = cef_str(url);
@@ -927,6 +1192,8 @@ fn dd_webui_global_init_impl(opts_json: *const c_char) -> c_int {
             return 0; // already up
         }
         let opts = unsafe { cstr(opts_json) }.unwrap_or("{}").to_string();
+        let cef_dir = resolve_cef_dir(&opts);
+        preload_cef_runtime(&cef_dir);
 
         let _ = api_hash(sys::CEF_API_VERSION_LAST, 0);
         let args = Args::new();
@@ -943,11 +1210,10 @@ fn dd_webui_global_init_impl(opts_json: *const c_char) -> c_int {
             return -2;
         }
 
-        let cef_dir = resolve_cef_dir(&opts);
         let helper = helper_path(&opts, &cef_dir);
         let cache = opt_str(&opts, "cachePath")
             .map(PathBuf::from)
-            .unwrap_or_else(|| std::env::temp_dir().join("downdraft-webui-cef"));
+            .unwrap_or_else(default_cache_dir);
         let _ = std::fs::create_dir_all(&cache);
         let locales = cef_dir.join("locales");
 
@@ -964,7 +1230,12 @@ fn dd_webui_global_init_impl(opts_json: *const c_char) -> c_int {
             browser_subprocess_path: cef_str(&helper.to_string_lossy()),
             resources_dir_path: cef_str(&cef_dir.to_string_lossy()),
             locales_dir_path: cef_str(&locales.to_string_lossy()),
+            cache_path: cef_str(&cache.to_string_lossy()),
             root_cache_path: cef_str(&cache.to_string_lossy()),
+            // Browser-style session persistence — without this, login cookies
+            // that omit Max-Age/Expires vanish on every app restart even when
+            // the profile itself is disk-backed.
+            persist_session_cookies: 1,
             log_severity: match opt_i64(&opts, "logLevel") {
                 Some(0) => LogSeverity::VERBOSE,
                 Some(1) => LogSeverity::INFO,
@@ -1069,7 +1340,10 @@ fn dd_webui_create_impl(
             (lw as f32 * scale).round().max(1.0) as u32,
             (lh as f32 * scale).round().max(1.0) as u32,
         );
-        let transparent = opt_bool(opts, "transparent").unwrap_or(true);
+        // Browser panels are opaque by default — embedding as a browser means
+        // pages must paint their own document background (Cloudflare challenge
+        // pages included). Overlay-style consumers opt into transparency.
+        let transparent = opt_bool(opts, "transparent").unwrap_or(false);
         let url = opt_str(opts, "url")
             .or_else(|| opt_str(opts, "html").map(|h| data_url(&h)))
             .unwrap_or_else(|| "about:blank".to_string());
@@ -1082,6 +1356,7 @@ fn dd_webui_create_impl(
             scale_bits: AtomicU32::new(scale.to_bits()),
             browser: Mutex::new(None),
             created: Condvar::new(),
+            color_scheme: AtomicU32::new(color_scheme_code(opt_str(opts, "colorScheme"))),
         });
         if let Some(b) = opt_bool(opts, "interactive") {
             shared.lock().interactive = b;
@@ -1092,6 +1367,7 @@ fn dd_webui_create_impl(
 
         let view = Box::new(View {
             busy: AtomicBool::new(false),
+            mouse_buttons: AtomicU32::new(0),
             shared,
             url: Mutex::new(url.clone()),
             frame_rate,
@@ -1307,6 +1583,35 @@ fn dd_webui_set_interactive_impl(h: *mut c_void, on: c_int) {
     }));
 }
 
+/// scheme: 0=system/no emulation override, 1=light, 2=dark. Optional
+/// extension export — older backend artifacts simply lack it.
+#[no_mangle]
+pub extern "C" fn dd_webui_set_color_scheme(h: *mut c_void, scheme: c_int) -> c_int {
+    let hp = h as usize;
+    ui_run(move || {
+        let h = hp as *mut c_void;
+        dd_webui_set_color_scheme_impl(h, scheme)
+    })
+    .unwrap_or(0)
+}
+
+fn dd_webui_set_color_scheme_impl(h: *mut c_void, scheme: c_int) -> c_int {
+    ftry!(0, {
+        if !(0..=2).contains(&scheme) {
+            return 0;
+        }
+        with_view!(h, 0, |v| {
+            v.shared
+                .color_scheme
+                .store(scheme as u32, Ordering::Relaxed);
+            if let Some(b) = browser_of(v) {
+                apply_color_scheme(&v.shared, &b);
+            }
+            1
+        })
+    })
+}
+
 // ---------------------------------------------------------------------------
 // ABI — JS bridge
 // ---------------------------------------------------------------------------
@@ -1417,16 +1722,16 @@ fn cef_mods(mods: c_int) -> u32 {
     // our mask: 1=shift 2=ctrl 4=alt 8=meta → CEF event flags
     let mut m = 0u32;
     if mods & 1 != 0 {
-        m |= sys::cef_event_flags_t::EVENTFLAG_SHIFT_DOWN.0;
+        m |= sys::cef_event_flags_t::EVENTFLAG_SHIFT_DOWN.0 as u32;
     }
     if mods & 2 != 0 {
-        m |= sys::cef_event_flags_t::EVENTFLAG_CONTROL_DOWN.0;
+        m |= sys::cef_event_flags_t::EVENTFLAG_CONTROL_DOWN.0 as u32;
     }
     if mods & 4 != 0 {
-        m |= sys::cef_event_flags_t::EVENTFLAG_ALT_DOWN.0;
+        m |= sys::cef_event_flags_t::EVENTFLAG_ALT_DOWN.0 as u32;
     }
     if mods & 8 != 0 {
-        m |= sys::cef_event_flags_t::EVENTFLAG_COMMAND_DOWN.0;
+        m |= sys::cef_event_flags_t::EVENTFLAG_COMMAND_DOWN.0 as u32;
     }
     m
 }
@@ -1449,27 +1754,46 @@ pub extern "C" fn dd_webui_input_pointer(h: *mut c_void, t: c_int, x: f32, y: f3
     });
 }
 
+fn pointer_button_flag(btn: c_int) -> u32 {
+    match btn {
+        1 => sys::cef_event_flags_t::EVENTFLAG_LEFT_MOUSE_BUTTON.0 as u32,
+        2 => sys::cef_event_flags_t::EVENTFLAG_MIDDLE_MOUSE_BUTTON.0 as u32,
+        3 => sys::cef_event_flags_t::EVENTFLAG_RIGHT_MOUSE_BUTTON.0 as u32,
+        _ => 0,
+    }
+}
+
 fn dd_webui_input_pointer_impl(h: *mut c_void, t: c_int, x: f32, y: f32, btn: c_int) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
         with_view!(h, (), |v| {
             let Some(host) = browser_of(v).and_then(|b| b.host()) else {
                 return;
             };
-            let mut modifiers = 0u32;
-            match btn {
-                1 => modifiers |= sys::cef_event_flags_t::EVENTFLAG_LEFT_MOUSE_BUTTON.0,
-                2 => modifiers |= sys::cef_event_flags_t::EVENTFLAG_MIDDLE_MOUSE_BUTTON.0,
-                3 => modifiers |= sys::cef_event_flags_t::EVENTFLAG_RIGHT_MOUSE_BUTTON.0,
-                _ => {}
+            let bit = pointer_button_flag(btn);
+            let mut buttons = v.mouse_buttons.load(Ordering::Relaxed);
+            if t == 1 {
+                buttons |= bit;
+                v.mouse_buttons.store(buttons, Ordering::Relaxed);
+            } else if t == 3 {
+                buttons = 0;
+                v.mouse_buttons.store(0, Ordering::Relaxed);
             }
+            // Chromium derives selection dragging from the button state on
+            // mouse-MOVE events, not from the preceding click. The previous
+            // implementation passed btn=0 for moves, so drags were plain
+            // hover and mouse text selection never started.
             let me = MouseEvent {
                 x: x as i32,
                 y: y as i32,
-                modifiers,
+                modifiers: buttons,
             };
             match t {
                 1 => host.send_mouse_click_event(Some(&me), mouse_button(btn), 0, 1),
-                2 => host.send_mouse_click_event(Some(&me), mouse_button(btn), 1, 1),
+                2 => {
+                    host.send_mouse_click_event(Some(&me), mouse_button(btn), 1, 1);
+                    buttons &= !bit;
+                    v.mouse_buttons.store(buttons, Ordering::Relaxed);
+                }
                 _ => host.send_mouse_move_event(Some(&me), (t == 3) as c_int),
             }
             pump();
@@ -2094,4 +2418,16 @@ pub extern "C" fn dd_webui_pump_ms(t_ms: u64) {
 
 fn dd_webui_pump_ms_impl(_t_ms: u64) {
     let _ = catch_unwind(AssertUnwindSafe(|| pump()));
+}
+
+/// ABI version — bump whenever this cdylib's exported symbol surface or wire
+/// layout changes in a way the JS FFI layer cannot safely consume. The JS side
+/// binds `dd_abi_version` before the full spec so stale fetched/dev artifacts
+/// fail loudly instead of missing symbols or corrupting calls.
+pub const DD_WEBUI_ABI_VERSION: u32 = 2;
+
+/// ABI handshake export — this symbol's name must never change.
+#[no_mangle]
+pub extern "C" fn dd_abi_version() -> u32 {
+    DD_WEBUI_ABI_VERSION
 }

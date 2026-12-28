@@ -86,3 +86,45 @@ describe("inspectable_* tools", () => {
         expect(JSON.parse(missing.content[0].text).error).toContain("Unknown inspectable path");
     });
 });
+
+
+describe("input and clipboard automation tools", () => {
+    it("registers textinput, realistic typing, drag, and clipboard tools", () => {
+        const tools = createStandardAutomationTools({
+            surface: () => null,
+            clipboard: { read: () => ({ text: "x", html: "" }), write: () => undefined },
+        });
+        const names = new Set(tools.map((t) => t.def.name));
+        ["dispatch_textinput", "dispatch_type", "dispatch_drag", "clipboard_read", "clipboard_write"].forEach((n) => expect(names.has(n)).toBe(true));
+    });
+
+    it("omits clipboard tools without a clipboard bridge", () => {
+        const names = new Set(createStandardAutomationTools({ surface: () => null }).map((t) => t.def.name));
+        expect(names.has("clipboard_read")).toBe(false);
+        expect(names.has("clipboard_write")).toBe(false);
+    });
+
+    it("dispatches synthetic textinput with the native-window `text` alias", async () => {
+        const tools = createStandardAutomationTools({ surface: () => null });
+        const dispatched: Event[] = [];
+        const mockWindow = {
+            dispatchEvent(ev: Event) { dispatched.push(ev); return true; },
+        };
+        Object.defineProperty(globalThis, "window", { value: mockWindow, configurable: true, writable: true });
+        try {
+            await tools.find((t) => t.def.name === "dispatch_textinput")!.handler({ text: "hé" });
+        } finally {
+            delete (globalThis as { window?: unknown }).window;
+        }
+        expect(dispatched).toHaveLength(1);
+        expect((dispatched[0] as unknown as { text?: string }).text).toBe("hé");
+        expect((dispatched[0] as unknown as { data?: string }).data).toBe("hé");
+    });
+
+    it("exposes modifier and click-count schema on dispatch_click", () => {
+        const tools = createStandardAutomationTools({ surface: () => null });
+        const click = tools.find((t) => t.def.name === "dispatch_click")!;
+        const props = (click.def.inputSchema.properties ?? {}) as Record<string, unknown>;
+        ["ctrlKey", "shiftKey", "altKey", "metaKey", "clicks", "detail", "deltaMode"].forEach((n) => expect(n in props).toBe(true));
+    });
+});

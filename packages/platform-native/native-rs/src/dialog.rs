@@ -386,7 +386,7 @@ pub extern "C" fn dd_notify(opts_json: *const c_char) -> c_int {
         match n.show() {
             Ok(_) => 0,
             Err(e) => {
-                eprintln!("[dd] notify failed: {e}");
+                downdraft_native_log::dd_log!(warn, "dialog", "notify failed: {e}");
                 -1
             }
         }

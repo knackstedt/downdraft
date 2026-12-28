@@ -4,9 +4,9 @@
 //
 // The CLI runs in two layouts:
 //
-//   1. Monorepo — the workspace `draft` bin, apps at <root>/apps/<name>.
+//   1. Monorepo — the workspace `draft` bin, tracked development apps at <root>/dev/apps/<name>.
 //   2. Standalone — @downdraft/cli installed as an app repo devDep; the app
-//      directory IS the project root (no apps/ level).
+//      directory IS the project root (no dev/apps/ level).
 //
 // Resolution rules:
 //   - The monorepo root is detected by walking up looking for a package.json
@@ -14,7 +14,7 @@
 //     so `draft --app <x>` still works when invoked from outside the repo).
 //   - An app directory is identified by `downdraft.config.json`, falling back
 //     to `src/native-entry.ts` (un-migrated apps). Inside the monorepo,
-//     `apps/<name>` resolves by name; standalone apps are found by walking
+//     `dev/apps/<name>` resolves by name; standalone apps are found by walking
 //     up from cwd.
 
 import { existsSync, readFileSync } from "node:fs";
@@ -72,7 +72,7 @@ export function findMonorepoRoot(start: string = process.cwd()): string | null {
 
 /**
  * Walk up from `start` looking for an app directory — `downdraft.config.json`
- * or `src/native-entry.ts`. Works for both `apps/<name>` inside the monorepo
+ * or `src/native-entry.ts`. Works for both `dev/apps/<name>` inside the monorepo
  * and standalone app repos.
  */
 export function findAppDirUpward(start: string = process.cwd()): string | null {
@@ -87,7 +87,7 @@ export function findAppDirUpward(start: string = process.cwd()): string | null {
 
 /**
  * Resolve an app's directory.
- *  - `name` given + monorepo → `<root>/apps/<name>` (must exist).
+ *  - `name` given + monorepo → `<root>/dev/apps/<name>` (must exist).
  *  - `name` given + standalone → cwd's app dir, if its basename matches.
  *  - no name → walk up from cwd for the nearest app dir.
  * Returns null when nothing resolves.
@@ -100,9 +100,9 @@ export function resolveAppDir(name?: string): string | null {
   if (upward && basename(upward) === name) return upward;
   const root = findMonorepoRoot();
   if (root) {
-    // apps/ holds tracked in-repo apps; games/ holds local project clones
-    // (gitignored); examples/ holds tracked fixtures (e.g. packaging-smoke).
-    for (const base of ["apps", "games", "examples"].values()) {
+    // dev/apps/ holds tracked in-repo development apps/fixtures; games/
+    // holds local project clones (gitignored).
+    for (const base of ["dev/apps", "games"].values()) {
       const dir = join(root, base, name);
       if (existsSync(dir)) return dir;
     }

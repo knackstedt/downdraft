@@ -48,9 +48,11 @@ jobs:
           NATIVE_REL="native-v$(node -p "require('./packages/platform-native/package.json').version")"
           NM_REL="node-mobile-v$(tr -d '[:space:]' < packages/node-mobile/node-version.txt)-$(grep -oP 'NODE_MOBILE_REVISION \K\d+' packages/node-mobile/overlay/src/node_mobile_version.h)"
           have() { gh release view "$1" --json assets --jq '.assets[].name' 2>/dev/null | grep -c "^$2" || true; }
-          n=$(have "$NATIVE_REL" "downdraft-native-.*\.tar\.gz$"); m=$(have "$NM_REL" "downdraft-node-mobile-.*\.tar\.gz$")
-          echo "$NATIVE_REL: $n/5 bundles | $NM_REL: $m/2 bundles"
-          echo "needs_native=$([ "$n" -lt 5 ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+          corepkgs=$(find packages -maxdepth 1 -type d -name 'native-*' ! -name 'native-mobile-*' ! -name 'native-webui-*' | wc -l)
+          cefpkgs=$(find packages -maxdepth 1 -type d -name 'native-webui-cef-*' | wc -l)
+          n=$(have "$NATIVE_REL" "downdraft-native-.*\.tar\.gz$"); c=$(have "$NATIVE_REL" "downdraft-webui-cef-.*\.tar\.gz$"); m=$(have "$NM_REL" "downdraft-node-mobile-.*\.tar\.gz$")
+          echo "$NATIVE_REL: $n/$corepkgs core + $c/$cefpkgs webui-cef bundles | $NM_REL: $m/2 bundles"
+          echo "needs_native=$([ "$n" -lt "$corepkgs" ] || [ "$c" -lt "$cefpkgs" ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
           echo "needs_node_mobile=$([ "$m" -lt 2 ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
 
   # Called workflows check out the caller's ref (this tag) and upload their
@@ -108,7 +110,7 @@ jobs:
               }
             }
           '
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
           registry-url: "https://registry.npmjs.org"
@@ -119,6 +121,8 @@ jobs:
       # scripts/build-dist.mjs (run by publish-packages.mjs) requires the
       # workspace's typescript — install deps before publishing.
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: "1.5.0"
       - name: Install dependencies
         run: bun install --frozen-lockfile
       # Populate packages/native-*/lib/ from the native-v<version> release
@@ -130,8 +134,8 @@ jobs:
         run: |
           VER=$(node -p "require('./packages/platform-native/package.json').version")
           mkdir -p /tmp/native-bundles
-          gh release download "native-v${VER}" --pattern 'downdraft-native-*.tar.gz' --pattern '*.sha256' --dir /tmp/native-bundles
-          (cd /tmp/native-bundles && sha256sum -c downdraft-native-*.tar.gz.sha256)
+          gh release download "native-v${VER}" --pattern 'downdraft-native-*.tar.gz' --pattern 'downdraft-webui-cef-*.tar.gz' --pattern '*.sha256' --dir /tmp/native-bundles
+          (cd /tmp/native-bundles && sha256sum -c downdraft-*.tar.gz.sha256)
           node scripts/stage-native-packages.mjs /tmp/native-bundles
       # Populate packages/native-mobile-android-*/{lib,include} from the
       # node-mobile-v<node version>-<revision> release (built by

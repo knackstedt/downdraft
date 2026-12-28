@@ -8,15 +8,18 @@
 // full DOM, JS, and web APIs. The renderer-side FFI lives in
 // `@downdraft/engine/libraries/webui`.
 //
-// Backend selection: createWebUi({ backend }) > DD_WEBUI_BACKEND >
-// downdraft.config.json webui.backend > --webui= flag > platform default
-// (cef on desktop, wpe on android). iOS is a future target — overlay-only
+// Backend selection: createWebUi({ backend }) > --webui= flag >
+// DD_WEBUI_BACKEND > downdraft.config.json webui.backend > platform default.
+// The dev shell forwards the first available CLI/env/config value as
+// DD_WEBUI_BACKEND, so the runtime itself only sees explicit opts + env.
+// Platform defaults: cef on desktop, wpe on android. iOS is a future target — overlay-only
 // WKWebView semantics, no composited texture path.
 // ============================================================================
 
 export { createWebUi } from "./create-web-ui";
 export type {
   WebUiContext,
+  WebUiNavState,
   WebUiOptions,
   WebUiPanelSpec,
   WebUiViewHandle,
@@ -24,6 +27,7 @@ export type {
 export { WebUiTextureSource } from "./texture-source";
 export type {
   WebUiBackend,
+  WebUiColorScheme,
   WebUiEvent,
   WebUiHostBridge,
   WebUiInputEvent,

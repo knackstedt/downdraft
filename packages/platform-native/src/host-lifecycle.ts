@@ -1,12 +1,12 @@
 // ============================================================================
 // host-lifecycle.ts — native host lifecycle features:
 //
-//   - single-instance lock (per-appId singleton.lock in userData)
+//   - optional single-instance lock (per-appId singleton.lock in userData)
 //   - window-state persistence (size/position restored across runs)
 //   - error dialogs (native message box + stderr/clipboard mirror)
 //
 // Wired into createNativeHost when appId is set; deterministic/test mode and
-// DOWNDRAFT_MULTI_INSTANCE=1 opt out of the single-instance lock so e2e and
+// DOWNDRAFT_MULTI_INSTANCE=1 opt out of the opt-in single-instance lock so e2e and
 // dev workflows can still run concurrent instances.
 // ============================================================================
 
@@ -15,9 +15,13 @@ import { condenseText, encodeFeatureLogLines, formatBytesShort, type FeatureLogD
 import { createLogger } from "@downdraft/engine/util/logger";
 import { spawn, spawnSync } from "node:child_process";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { resolveNativeUserDataDir } from "./bridge/user-data-dir";
+import { assertNativeAbi, EXPECTED_AUDIO_ABI } from "./ffi/abi";
+import { dlopen } from "./ffi/ffi-adapter";
+import { resolveNativeLibrary } from "./ffi/lib-paths";
 import { isPackaged } from "./packaged";
 import type { NativeWindow } from "./window/native-window";
 
@@ -27,6 +31,53 @@ const log = createLogger("info");
 // Lives in bridge/singleton-lock.ts — a slim module the dev shell's early
 // boot can pull without dragging this file's @downdraft/engine imports in.
 export { acquireSingleInstanceLock, onSecondInstance, releaseSingleInstanceLock, setSecondInstanceFocus } from "./bridge/singleton-lock";
+
+type AudioDestroyFn = () => number;
+
+let audioDestroyFn: AudioDestroyFn | null = null;
+let audioDestroyLookupDone = false;
+
+function resolveAudioDestroyFn(): AudioDestroyFn | null {
+  if (audioDestroyLookupDone) return audioDestroyFn;
+  audioDestroyLookupDone = true;
+  try {
+    let crateDir: string | undefined;
+    try {
+      const req = createRequire(import.meta.url);
+      crateDir = join(
+        dirname(req.resolve("@downdraft/engine/package.json")),
+        "libraries",
+        "audio-kira",
+        "native",
+      );
+    } catch {
+      crateDir = undefined;
+    }
+    const libPath = resolveNativeLibrary("downdraft_audio", {
+      envVars: ["AUDIO_NATIVE_PATH"],
+      ...(crateDir ? { crateDir } : {}),
+      optional: true,
+    });
+    if (!libPath) return null;
+    assertNativeAbi(libPath, "downdraft_audio", EXPECTED_AUDIO_ABI);
+    audioDestroyFn = dlopen(libPath, {
+      dd_audio_destroy: { args: [], returns: "i32" },
+    }).symbols.dd_audio_destroy as AudioDestroyFn;
+  } catch {
+    audioDestroyFn = null;
+  }
+  return audioDestroyFn;
+}
+
+export function shutdownNativeAudioStream(): void {
+  const destroy = resolveAudioDestroyFn();
+  if (!destroy) return;
+  try { destroy(); } catch (e) { log.debug("host-lifecycle", `native audio shutdown failed: ${e}`); }
+}
+
+export function installAudioStreamShutdown(window: NativeWindow): void {
+  window.addEventListener("close", () => shutdownNativeAudioStream(), { capture: true });
+}
 
 // ── Window-state persistence ─────────────────────────────────────────────────
 
@@ -42,13 +93,25 @@ export interface NativeWindowState {
 }
 
 function statePath(appId: string): string {
-  return join(resolveNativeUserDataDir(appId), "window-state.json");
+  return join(process.env.DOWNDRAFT_USER_DATA ?? resolveNativeUserDataDir(appId), "window-state.json");
 }
+
+// Positive-but-degenerate sizes are almost always damage from a resize storm
+// (minimized/monitors-torn-down windows can report 1×1 or single-digit px),
+// not a bounds the user meant to persist. Ignore them rather than reseeding
+// the collapse on every launch. This is deliberately lower than the visibility
+// threshold below — small utility windows are legitimate and must persist.
+const MIN_PERSISTED_WINDOW_DIM = 8;
+// A restored position has to leave a meaningful slice on an attached monitor.
+// Smaller overlaps are usually output-teardown debris, not deliberate placement.
+const MIN_VISIBLE_SLICE_DIM = 64;
 
 export function loadWindowState(appId: string): NativeWindowState | null {
   try {
     const s = JSON.parse(readFileSync(statePath(appId), "utf-8")) as NativeWindowState;
-    if (typeof s.width === "number" && s.width > 0 && typeof s.height === "number" && s.height > 0) return s;
+    if (Number.isFinite(s.x) && Number.isFinite(s.y)
+      && Number.isFinite(s.width) && s.width >= MIN_PERSISTED_WINDOW_DIM
+      && Number.isFinite(s.height) && s.height >= MIN_PERSISTED_WINDOW_DIM) return s;
   } catch { /* no saved state */ }
   return null;
 }
@@ -60,7 +123,8 @@ function saveWindowState(appId: string, window: NativeWindow): void {
     const pos = window.getWindowPos();
     const size = window.getWindowSize();
     const maximized = window.isMaximized();
-    if (size.width <= 0 || size.height <= 0) return;
+    if (!Number.isFinite(pos.x) || !Number.isFinite(pos.y)
+      || size.width < MIN_PERSISTED_WINDOW_DIM || size.height < MIN_PERSISTED_WINDOW_DIM) return;
     // Maximized bounds are the monitor's — persisting them would grow the
     // normal-mode restore on every run. Keep the last saved normal bounds
     // and only flip the flag; the first run maximized falls back to the
@@ -69,18 +133,73 @@ function saveWindowState(appId: string, window: NativeWindow): void {
     const state: NativeWindowState = maximized
       ? { ...(prev ?? { x: pos.x, y: pos.y, width: size.width, height: size.height }), maximized: true }
       : { x: pos.x, y: pos.y, width: size.width, height: size.height, maximized: false };
-    mkdirSync(resolveNativeUserDataDir(appId), { recursive: true });
+    mkdirSync(dirname(statePath(appId)), { recursive: true });
     writeFileSync(statePath(appId), JSON.stringify(state));
   } catch { /* best-effort — window may be gone during teardown */ }
 }
 
+interface Rect { x: number; y: number; width: number; height: number }
+
+function overlap(a: Rect, b: Rect): { width: number; height: number } {
+  const width = Math.max(0, Math.min(a.x + a.width, b.x + b.width) - Math.max(a.x, b.x));
+  const height = Math.max(0, Math.min(a.y + a.height, b.y + b.height) - Math.max(a.y, b.y));
+  return { width, height };
+}
+
+/** Clamp/discard persisted geometry against the monitors attached NOW.
+ *  Saved state commonly survives output teardown, VM reconfiguration, and
+ *  fractional-scale changes. A size is still useful when its position is
+ *  gone, so the two are validated independently; position only has to keep
+ *  a meaningful slice visible on some monitor. */
+export function sanitizeWindowState(saved: NativeWindowState, window: NativeWindow): { state: NativeWindowState; restorePosition: boolean } | null {
+  const monitors = window.getMonitorBounds();
+  let width = Math.floor(saved.width);
+  let height = Math.floor(saved.height);
+  if (width < MIN_PERSISTED_WINDOW_DIM || height < MIN_PERSISTED_WINDOW_DIM) return null;
+  let restorePosition = true;
+
+  if (monitors.length > 0) {
+    const maxWidth = Math.max(...monitors.map((m) => m.width));
+    const maxHeight = Math.max(...monitors.map((m) => m.height));
+    width = Math.min(width, maxWidth);
+    height = Math.min(height, maxHeight);
+    const rect = { x: Math.round(saved.x), y: Math.round(saved.y), width, height };
+    // A straddling multi-monitor position is fine; a position with no
+    // meaningful visible slice is output-teardown debris and must not be
+    // restored (the WM's default centering is safer). Small windows only
+    // need their own full extent visible — a fixed 64×64 requirement would
+    // make every legitimate sub-64px utility window unrestorable.
+    restorePosition = monitors.some((m) => {
+      const o = overlap(rect, m);
+      return o.width >= Math.min(MIN_VISIBLE_SLICE_DIM, width)
+        && o.height >= Math.min(MIN_VISIBLE_SLICE_DIM, height);
+    });
+  }
+
+  return {
+    state: {
+      x: Math.round(saved.x),
+      y: Math.round(saved.y),
+      width,
+      height,
+      maximized: saved.maximized,
+    },
+    restorePosition,
+  };
+}
+
 /** Restore saved bounds and persist them (debounced) on move/resize/close. */
 export function installWindowStatePersistence(appId: string, window: NativeWindow): void {
-  const saved = loadWindowState(appId);
+  const loaded = loadWindowState(appId);
+  const restored = loaded ? sanitizeWindowState(loaded, window) : null;
+  const saved = restored?.state ?? null;
   if (saved) {
     // Stale local shim builds may predate dd_window_set_size.
     try {
-      window.setWindowSize(saved.width, saved.height);
+      const current = window.getWindowSize();
+      if (current.width !== saved.width || current.height !== saved.height) {
+        window.setWindowSize(saved.width, saved.height);
+      }
     } catch { /* best-effort */ }
 
     // Position restore must wait until the WM has framed the window: an
@@ -100,7 +219,9 @@ export function installWindowStatePersistence(appId: string, window: NativeWindo
       applied = true;
       clearInterval(poll);
       clearTimeout(fallback);
-      try { window.setWindowPos(saved.x, saved.y); } catch { /* best-effort */ }
+      if (restored?.restorePosition) {
+        try { window.setWindowPos(saved.x, saved.y); } catch { /* best-effort */ }
+      }
       // Re-maximize after the normal-mode bounds land — unmaximize then
       // returns to the remembered size/position instead of a default.
       if (saved.maximized) {

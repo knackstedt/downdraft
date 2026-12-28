@@ -48,7 +48,7 @@ export function resolveAppDirs(appId: string): AppPaths {
 
 /**
  * Resolve the per-app userData directory — the legacy single-dir contract
- * (saves, import cache, window state, singleton lock). Equivalent to
+ * (saves, import cache, window state, optional singleton lock). Equivalent to
  * `resolveAppDirs(appId).configDir`; new code should consume `downdraft.paths`
  * and pick the right directory per artifact.
  */

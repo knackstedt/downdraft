@@ -1,13 +1,26 @@
+#![deny(clippy::print_stdout, clippy::print_stderr)]
+mod direct_backend;
 mod engine;
 mod mixer;
 mod source;
 
+downdraft_native_log::dd_native_log_export!();
+
 use engine::AudioEngine;
-use std::os::raw::{c_float, c_int};
+use std::os::raw::{c_double, c_float, c_int};
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
 
 static AUDIO_STATE: Mutex<Option<AudioEngine>> = Mutex::new(None);
+
+/// Lock the process-global engine state, recovering from poisoning. Poisoning
+/// must never make audio destruction impossible — a decode/play panic on one
+/// thread cannot be allowed to strand a live output stream.
+fn lock_audio_state() -> MutexGuard<'static, Option<AudioEngine>> {
+    AUDIO_STATE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
 
 /// Run an FFI body with panic isolation — a Rust panic must never unwind
 /// across the FFI boundary. Returns -2 on panic.
@@ -19,13 +32,13 @@ where
 }
 
 #[no_mangle]
-pub extern "C" fn dd_audio_init(sample_rate: c_int, _buffer_size: c_int) -> c_int {
+pub extern "C" fn dd_audio_init(sample_rate: c_int, buffer_size: c_int) -> c_int {
     ffi(|| {
-        let mut state = AUDIO_STATE.lock().unwrap();
+        let mut state = lock_audio_state();
         if state.is_some() {
             return 0;
         }
-        match AudioEngine::new(sample_rate as u32) {
+        match AudioEngine::new(sample_rate.max(0) as u32, buffer_size.max(0) as u32) {
             Ok(s) => {
                 *state = Some(s);
                 0
@@ -38,8 +51,31 @@ pub extern "C" fn dd_audio_init(sample_rate: c_int, _buffer_size: c_int) -> c_in
 #[no_mangle]
 pub extern "C" fn dd_audio_destroy() -> c_int {
     ffi(|| {
-        let mut state = AUDIO_STATE.lock().unwrap();
-        *state = None;
+        // Take ownership before stopping/dropping. In particular, cpal stream
+        // teardown must not run while AUDIO_STATE is held: backend threads and
+        // shutdown paths otherwise have a mutex-ordering deadlock risk.
+        let engine = {
+            let mut state = lock_audio_state();
+            state.take()
+        };
+        if let Some(mut engine) = engine {
+            let immediate = kira::Tween {
+                duration: std::time::Duration::ZERO,
+                ..Default::default()
+            };
+            // Silence the master track before stream teardown, then stop all
+            // app handles. Dropping the manager synchronously joins the cpal
+            // stream worker in the direct backend, so returning from this FFI
+            // means the OS audio stream has actually closed.
+            engine
+                .manager
+                .main_track()
+                .set_volume(kira::Decibels::SILENCE, immediate);
+            for sound in engine.sounds.values_mut() {
+                sound.stop(immediate);
+            }
+            drop(engine);
+        }
         0
     })
 }
@@ -54,26 +90,32 @@ pub unsafe extern "C" fn dd_audio_load_buffer(
     format: c_int,
 ) -> c_int {
     ffi(|| {
-        let mut state = AUDIO_STATE.lock().unwrap();
-        let state = match state.as_mut() {
-            Some(s) => s,
-            None => return -1,
-        };
-
         if data_ptr.is_null() || data_len == 0 {
             return -1;
         }
 
-        let data = unsafe { std::slice::from_raw_parts(data_ptr, data_len) };
+        // Copy and decode BEFORE touching the process-global mutex. Decode is
+        // unbounded (and malformed input can panic); neither cost nor panic
+        // may poison/block close-time audio destruction.
+        let data = unsafe { std::slice::from_raw_parts(data_ptr, data_len) }.to_vec();
+        let decoded = match source::decode_buffer(&data, format) {
+            Some(d) => d,
+            None => return -1,
+        };
 
-        source::load_buffer(state, data, format)
+        let mut state = lock_audio_state();
+        let state = match state.as_mut() {
+            Some(s) => s,
+            None => return -1,
+        };
+        source::insert_buffer(state, decoded)
     })
 }
 
 #[no_mangle]
 pub extern "C" fn dd_audio_unload_buffer(buffer_id: c_int) -> c_int {
     ffi(|| {
-        let mut state = AUDIO_STATE.lock().unwrap();
+        let mut state = lock_audio_state();
         let state = match state.as_mut() {
             Some(s) => s,
             None => return -1,
@@ -86,7 +128,7 @@ pub extern "C" fn dd_audio_unload_buffer(buffer_id: c_int) -> c_int {
 #[no_mangle]
 pub extern "C" fn dd_audio_play(buffer_id: c_int, loop_sound: c_int, volume: c_float) -> c_int {
     ffi(|| {
-        let mut state = AUDIO_STATE.lock().unwrap();
+        let mut state = lock_audio_state();
         let state = match state.as_mut() {
             Some(s) => s,
             None => return -1,
@@ -98,7 +140,7 @@ pub extern "C" fn dd_audio_play(buffer_id: c_int, loop_sound: c_int, volume: c_f
 #[no_mangle]
 pub extern "C" fn dd_audio_stop(sound_id: c_int) -> c_int {
     ffi(|| {
-        let mut state = AUDIO_STATE.lock().unwrap();
+        let mut state = lock_audio_state();
         let state = match state.as_mut() {
             Some(s) => s,
             None => return -1,
@@ -111,7 +153,7 @@ pub extern "C" fn dd_audio_stop(sound_id: c_int) -> c_int {
 #[no_mangle]
 pub extern "C" fn dd_audio_pause(sound_id: c_int) -> c_int {
     ffi(|| {
-        let mut state = AUDIO_STATE.lock().unwrap();
+        let mut state = lock_audio_state();
         let state = match state.as_mut() {
             Some(s) => s,
             None => return -1,
@@ -124,7 +166,7 @@ pub extern "C" fn dd_audio_pause(sound_id: c_int) -> c_int {
 #[no_mangle]
 pub extern "C" fn dd_audio_resume(sound_id: c_int) -> c_int {
     ffi(|| {
-        let mut state = AUDIO_STATE.lock().unwrap();
+        let mut state = lock_audio_state();
         let state = match state.as_mut() {
             Some(s) => s,
             None => return -1,
@@ -137,7 +179,7 @@ pub extern "C" fn dd_audio_resume(sound_id: c_int) -> c_int {
 #[no_mangle]
 pub extern "C" fn dd_audio_set_volume(sound_id: c_int, volume: c_float) -> c_int {
     ffi(|| {
-        let mut state = AUDIO_STATE.lock().unwrap();
+        let mut state = lock_audio_state();
         let state = match state.as_mut() {
             Some(s) => s,
             None => return -1,
@@ -148,9 +190,35 @@ pub extern "C" fn dd_audio_set_volume(sound_id: c_int, volume: c_float) -> c_int
 }
 
 #[no_mangle]
+pub extern "C" fn dd_audio_set_playback_rate(sound_id: c_int, rate: c_double) -> c_int {
+    ffi(|| {
+        let mut state = lock_audio_state();
+        let state = match state.as_mut() {
+            Some(s) => s,
+            None => return -1,
+        };
+        source::set_playback_rate(state, sound_id, rate);
+        0
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn dd_audio_set_panning(sound_id: c_int, pan: c_float) -> c_int {
+    ffi(|| {
+        let mut state = lock_audio_state();
+        let state = match state.as_mut() {
+            Some(s) => s,
+            None => return -1,
+        };
+        source::set_panning(state, sound_id, pan);
+        0
+    })
+}
+
+#[no_mangle]
 pub extern "C" fn dd_audio_set_master_volume(volume: c_float) -> c_int {
     ffi(|| {
-        let mut state = AUDIO_STATE.lock().unwrap();
+        let mut state = lock_audio_state();
         let state = match state.as_mut() {
             Some(s) => s,
             None => return -1,
@@ -168,7 +236,7 @@ pub extern "C" fn dd_audio_update() -> c_int {
 #[no_mangle]
 pub extern "C" fn dd_audio_is_playing(sound_id: c_int) -> c_int {
     ffi(|| {
-        let state = AUDIO_STATE.lock().unwrap();
+        let state = lock_audio_state();
         let state = match state.as_ref() {
             Some(s) => s,
             None => return -1,
@@ -179,4 +247,16 @@ pub extern "C" fn dd_audio_is_playing(sound_id: c_int) -> c_int {
             0
         }
     })
+}
+
+/// ABI version — bump whenever this cdylib's exported symbol surface or wire
+/// layout changes in a way the JS FFI layer cannot safely consume. The JS side
+/// binds `dd_abi_version` before the full spec so stale fetched/dev artifacts
+/// fail loudly instead of missing symbols or corrupting calls.
+pub const DD_AUDIO_ABI_VERSION: u32 = 2;
+
+/// ABI handshake export — this symbol's name must never change.
+#[no_mangle]
+pub extern "C" fn dd_abi_version() -> u32 {
+    DD_AUDIO_ABI_VERSION
 }

@@ -15,7 +15,7 @@
 //!   __ddSend(json)        → "dd:msg" [json] to the browser process.
 
 #![allow(non_snake_case)]
-
+#![deny(clippy::print_stdout, clippy::print_stderr)]
 #[path = "../bridge.rs"]
 mod bridge;
 
@@ -39,6 +39,23 @@ fn cef_str(s: &str) -> CefString {
 fn uf(s: CefStringUserfree) -> String {
     CefString::from(&s).to_string()
 }
+
+#[cfg(target_os = "linux")]
+fn prefer_x11_ozone(cmd: &mut CommandLine) {
+    // Subprocesses inherit the browser command line, but CEF may construct
+    // utility-process command lines before the browser app's hook has run.
+    // Mirror the embedder-side Linux workaround here; see lib.rs for why.
+    if std::env::var_os("DISPLAY").is_none() {
+        return;
+    }
+    let name = cef_str("ozone-platform");
+    if cmd.has_switch(Some(&name)) == 0 {
+        cmd.append_switch_with_value(Some(&name), Some(&cef_str("x11")));
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn prefer_x11_ozone(_cmd: &mut CommandLine) {}
 
 // ---------------------------------------------------------------------------
 // __ddSend — the V8 function page code calls (shim: downdraft.postMessage).
@@ -141,6 +158,19 @@ fn send_res(frame: &mut Frame, req: &str, ok: bool, payload: &str) {
     frame.send_process_message(ProcessId::BROWSER, Some(&mut msg));
 }
 
+fn send_log(frame: &mut Frame, level: &str, message: &str) {
+    let mut msg = match process_message_create(Some(&cef_str(bridge::MSG_LOG))) {
+        Some(m) => m,
+        None => return,
+    };
+    if let Some(args) = msg.argument_list() {
+        args.set_size(2);
+        args.set_string(0, Some(&cef_str(level)));
+        args.set_string(1, Some(&cef_str(message)));
+    }
+    frame.send_process_message(ProcessId::BROWSER, Some(&mut msg));
+}
+
 // ---------------------------------------------------------------------------
 // RenderProcessHandler — context setup + browser→render message dispatch
 // ---------------------------------------------------------------------------
@@ -153,7 +183,7 @@ wrap_render_process_handler! {
         fn on_context_created(
             &self,
             _browser: Option<&mut Browser>,
-            _frame: Option<&mut Frame>,
+            frame: Option<&mut Frame>,
             context: Option<&mut V8Context>,
         ) {
             let Some(ctx) = context else { return };
@@ -179,12 +209,12 @@ wrap_render_process_handler! {
                     Some(&mut exception),
                 );
                 if ok == 0 {
-                    eprintln!(
-                        "[dd-helper] shim eval failed: {}",
-                        exception
-                            .map(|e| uf(e.message()))
-                            .unwrap_or_else(|| "?".into())
-                    );
+                    let detail = exception
+                        .map(|e| uf(e.message()))
+                        .unwrap_or_else(|| "?".into());
+                    if let Some(frame) = frame {
+                        send_log(frame, "error", &format!("shim eval failed: {detail}"));
+                    }
                 }
             }
             ctx.exit();
@@ -250,9 +280,18 @@ wrap_app! {
             command_line: Option<&mut CommandLine>,
         ) {
             let Some(cmd) = command_line else { return };
-            for sw in ["disable-gpu", "disable-gpu-compositing", "mute-audio"] {
+            prefer_x11_ozone(cmd);
+            for sw in [
+                "disable-gpu",
+                "disable-gpu-compositing",
+                "mute-audio",
+            ] {
                 cmd.append_switch(Some(&cef_str(sw)));
             }
+            // Keep subprocesses off the host GL driver as well; see the
+            // browser-process comment in lib.rs. Valued switches need the
+            // valued append API or Chromium never recognizes them.
+            cmd.append_switch_with_value(Some(&cef_str("use-angle")), Some(&cef_str("swiftshader")));
         }
     }
 }

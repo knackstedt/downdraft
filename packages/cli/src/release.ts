@@ -6,7 +6,7 @@
 // `build-apps` commands with a single pipeline:
 //
 //   draft release [--app=<name>] [--target=<csv>]
-//                 (auto-detects the app from cwd or apps/ when --app is omitted)
+//                 (auto-detects the app from cwd or dev/apps/ when --app is omitted)
 //                 [--stage=<build|package|release>] [--apps=<csv>]
 //                 [--mode=<dev|debug|prod>] [--out=<dir>]
 //                 [--mcp] [--verbose]
@@ -26,7 +26,7 @@
 import { createLogger } from "@downdraft/engine";
 import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
-import { basename, resolve } from "node:path";
+import { basename, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs, print, renderHelp } from "./args";
 import { formatAppsList, listApps } from "./list-apps";
@@ -34,6 +34,11 @@ import { findAppDirUpward, findMonorepoRoot, readAppConfig, resolveAppDir } from
 import { getCommand } from "./usage";
 
 const log = createLogger();
+
+function packagingCwd(appDir: string): string {
+  const root = findMonorepoRoot(appDir);
+  return root && resolve(appDir).startsWith(resolve(root) + sep) ? root : appDir;
+}
 
 // ---------------------------------------------------------------------------
 // Types
@@ -49,12 +54,19 @@ interface ReleaseArgs {
   mode: string;
   abi: string;
   minSdk: string | null;
+  icon: string | null;
+  keystore: string | null;
+  keystorePass: string | null;
+  keystoreAlias: string | null;
+  keyPass: string | null;
   nodeFlavor: string | null;
   libs: string | null;
   excludeLibs: string | null;
   noStrip: boolean;
   out: string;
   retainMcp: boolean;
+  bytecode: boolean;
+  noBytecode: boolean;
   verbose: boolean;
   runtime: string | null;
   format: string | null;
@@ -95,12 +107,19 @@ function parseReleaseArgs(args: string[]): ReleaseArgs {
     mode: (parsed.flags.mode as string) || "prod",
     abi: (parsed.flags.abi as string) || "arm64-v8a",
     minSdk: (parsed.flags["min-sdk"] as string) || null,
+    icon: (parsed.flags.icon as string) || null,
+    keystore: (parsed.flags.keystore as string) || null,
+    keystorePass: (parsed.flags["keystore-pass"] as string) || null,
+    keystoreAlias: (parsed.flags["keystore-alias"] as string) || null,
+    keyPass: (parsed.flags["key-pass"] as string) || null,
     nodeFlavor: (parsed.flags["node-flavor"] as string) || null,
     libs: (parsed.flags.libs as string) || null,
     excludeLibs: (parsed.flags["exclude-libs"] as string) || null,
     noStrip: parsed.flags["no-strip"] as boolean,
     out: (parsed.flags.out as string) || "release",
     retainMcp: parsed.flags.mcp as boolean,
+    bytecode: parsed.flags.bytecode as boolean,
+    noBytecode: parsed.flags["no-bytecode"] as boolean,
     verbose: parsed.flags.verbose as boolean,
     runtime: (parsed.flags.runtime as string) || null,
     format: (parsed.flags.format as string) || null,
@@ -121,7 +140,7 @@ function parseReleaseArgs(args: string[]): ReleaseArgs {
  *     `downdraft.config.json` or `src/native-entry.ts`. Lets apps run
  *     `draft release` from their own directory (the scaffolded
  *     `package.json` sets `"release": "draft release"`).
- *  3. Single-app fallback — if `apps/` contains exactly one app, use it.
+ *  3. Single-app fallback — if `dev/apps/` contains exactly one app, use it.
  *
  * Returns the detected app name, or `null` if none could be determined.
  */
@@ -228,7 +247,7 @@ function packageNative(
   const scriptDesktop = fileURLToPath(new URL("../scripts/package-desktop.mjs", import.meta.url));
   // cwd is the relativization root for staged assets — the monorepo root
   // when present (engine sources relativize cleanly), else the app dir.
-  const cwd = findMonorepoRoot(appDir) ?? appDir;
+  const cwd = packagingCwd(appDir);
 
   // Runtime matrix: --runtime flag → build.runtime in package.json →
   // downdraft.config.json "runtime" → bun.
@@ -275,6 +294,8 @@ function packageNative(
           `--app-id=${info.appId}`,
           ...(opts.webui ? [`--webui=${opts.webui}`] : []),
           ...(opts.retainMcp ? ["--mcp"] : []),
+          ...(opts.bytecode ? ["--bytecode"] : []),
+          ...(opts.noBytecode ? ["--no-bytecode"] : []),
           entry,
           resolve(opts.out),
         ];
@@ -299,6 +320,8 @@ function packageNative(
         `--product-version=${info.version}`,
         ...(opts.webui ? [`--webui=${opts.webui}`] : []),
         ...(opts.retainMcp ? ["--mcp"] : []),
+        ...(opts.bytecode ? ["--bytecode"] : []),
+        ...(opts.noBytecode ? ["--no-bytecode"] : []),
         entry,
         outfile,
       ];
@@ -338,7 +361,7 @@ function packageAndroid(
     return false;
   }
   const script = fileURLToPath(new URL("../scripts/package-mobile.mjs", import.meta.url));
-  const cwd = findMonorepoRoot(appDir) ?? appDir;
+  const cwd = packagingCwd(appDir);
   const outfile = resolve(opts.out, `${app}-android.apk`);
   const argv = [
     script,
@@ -348,6 +371,11 @@ function packageAndroid(
     `--app-name=${info.productName}`,
     `--version=${info.version}`,
     ...(opts.minSdk ? [`--min-sdk=${opts.minSdk}`] : []),
+    ...(opts.icon ? [`--icon=${opts.icon}`] : []),
+    ...(opts.keystore ? [`--keystore=${opts.keystore}`] : []),
+    ...(opts.keystorePass ? [`--keystore-pass=${opts.keystorePass}`] : []),
+    ...(opts.keystoreAlias ? [`--keystore-alias=${opts.keystoreAlias}`] : []),
+    ...(opts.keyPass ? [`--key-pass=${opts.keyPass}`] : []),
     ...(opts.nodeFlavor ? [`--node-flavor=${opts.nodeFlavor}`] : []),
     ...(opts.libs ? [`--libs=${opts.libs}`] : []),
     ...(opts.excludeLibs ? [`--exclude-libs=${opts.excludeLibs}`] : []),
@@ -411,7 +439,7 @@ export async function release(args: string[]): Promise<void> {
   let fail = 0;
 
   for (let _i = 0, _it = apps, _n = _it.length; _i < _n; _i++) { const app = _it[_i];
-    const appDir = resolveAppDir(app) ?? resolve(monorepoRoot ?? process.cwd(), "apps", app);
+    const appDir = resolveAppDir(app) ?? resolve(monorepoRoot ?? process.cwd(), "dev", "apps", app);
     const info = getAppInfo(appDir, app);
     log.info("release", `App: ${app} | Product: "${info.productName}" | AppId: ${info.appId} | v${info.version}`);
     log.info("release", "");

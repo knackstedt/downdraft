@@ -697,8 +697,8 @@ async function rebindRunner() {
 
 async function main() {
   const wgslRegistryPath = resolveWgslRegistryPath(appDir);
-  // Watch the engine tree — NOT the whole repo root. games/, apps/,
-  // examples/, test-beds/ hold sibling app clones (the app under dev is
+  // Watch the engine tree — NOT the whole repo root. games/ and dev/apps/
+  // hold sibling app clones (the app under dev is
   // already covered by vite's root watch). Watching repoRoot let one app's
   // edits classify in another app's session: a sibling's
   // downdraft.config.json forced a Tier-5 respawn, a sibling's src/sim/*
@@ -789,7 +789,9 @@ async function main() {
           focused: n.focused,
         },
         appId: n.appId,
+        desktopAppId: n.desktopAppId,
         splash: n.splash,
+        singleInstance: n.singleInstance === true,
       })).catch((e) => {
         logErr(`early host boot failed (entry will create its own): ${e?.message ?? e}`);
         return null;

@@ -6,7 +6,7 @@ import { describe, expect, it } from "bun:test";
 
 // Since linkifyMessage is not exported, we test through the public ConsoleLogger
 // and inspect the raw ANSI output by intercepting stdout.
-import { createLogger } from "./logger.ts";
+import { createLogger } from "./logger";
 
 describe("linkifyMessage — no nested OSC 8", () => {
     it("does not produce nested OSC 8 sequences for URLs containing file paths", () => {

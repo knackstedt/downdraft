@@ -19,6 +19,7 @@ export { createNativeBridge, type NativeBridgeOptions } from "./bridge/native-br
 export { createNativeMvBridge, type NativeFsTreeEntry, type NativeMvBridge, type NativeMvBridgeOptions } from "./bridge/native-fs-bridge";
 export { resolveNativeUserDataDir } from "./bridge/user-data-dir";
 export { VirtualCanvas, VirtualCanvasContext } from "./compat/virtual-canvas-context";
+export { assertNativeAbi, assertPlatformAbi, EXPECTED_AUDIO_ABI, EXPECTED_CONTROLLER_ABI, EXPECTED_OSR_ABI, EXPECTED_PHYSICS_ABI, EXPECTED_PLATFORM_ABI, EXPECTED_SECRETS_ABI, EXPECTED_WEBUI_ABI, formatNativeLibraryError, isNativeAbiError, NativeAbiError, probeNativeAbi, type NativeAbiProbe, type NativeAbiStatus } from "./ffi/abi";
 export { dlopen, ptr, readMappedRange, type CFunction } from "./ffi/ffi-adapter";
 export { findShimLibrary, libFileName, PLATFORM_DIR, resolveNativeLibrary, resolvePlatformLibrary, resolveShimLibrary, RUST_TRIPLE } from "./ffi/lib-paths";
 export { acquireAdapterAndDevice, type AcquiredGpu, type AcquireGpuOptions } from "./gpu/adapter-boot";

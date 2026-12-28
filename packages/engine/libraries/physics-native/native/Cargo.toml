@@ -9,4 +9,5 @@ name = "downdraft_physics"
 crate-type = ["cdylib"]
 
 [dependencies]
+downdraft-native-log = { path = "../../../../../native-shared/logging" }
 rapier3d = "0.36"

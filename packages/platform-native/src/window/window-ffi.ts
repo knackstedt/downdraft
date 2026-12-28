@@ -86,6 +86,109 @@ export interface WindowExtSymbols {
   dd_window_set_icon_file: (path: string) => number;
 }
 
+// Clipboard image/file symbols are a separate optional probe group: adding
+// them must not make older libs lose the already-supported app-name/icon ext.
+const WINDOW_CLIPBOARD_SPEC: Record<string, CFunction> = {
+  dd_window_set_clipboard_image_rgba: { args: ["i32", "i32", "ptr", "i32"], returns: "i32" },
+  dd_window_set_clipboard_file: { args: ["cstring"], returns: "i32" },
+};
+
+let _clipboardExt: Partial<WindowClipboardExtSymbols> | null = null;
+
+function loadWindowClipboardExt(): Partial<WindowClipboardExtSymbols> {
+  if (_clipboardExt) return _clipboardExt;
+  try {
+    const libPath = windowLibPath();
+    const { symbols } = dlopen(libPath, WINDOW_CLIPBOARD_SPEC);
+    _clipboardExt = symbols as unknown as Partial<WindowClipboardExtSymbols>;
+  } catch {
+    _clipboardExt = {};
+  }
+  return _clipboardExt;
+}
+
+/** Optional binary clipboard symbols — absent on libs predating them. */
+export const winClipboardExt: Partial<WindowClipboardExtSymbols> = new Proxy({} as Partial<WindowClipboardExtSymbols>, {
+  get(_target, prop: string) {
+    return (loadWindowClipboardExt() as any)[prop];
+  },
+});
+
+export interface WindowClipboardExtSymbols {
+  dd_window_set_clipboard_image_rgba: (width: number, height: number, data: ptr, len: number) => number;
+  dd_window_set_clipboard_file: (path: string) => number;
+}
+
+// Drop-file payload pulls (0.15.8+): DD_EVENT_DROP_FILE carries a payload id
+// in slot 14; the full path is pulled out-of-band. Kept optional so a slightly
+// older lib still delivers the legacy short inline preview.
+const WINDOW_DROP_SPEC: Record<string, CFunction> = {
+  dd_window_drop_path: { args: ["i32", "ptr", "u32"], returns: "i32" },
+};
+
+let _dropExt: Partial<WindowDropSymbols> | null = null;
+
+function loadWindowDropExt(): Partial<WindowDropSymbols> {
+  if (_dropExt) return _dropExt;
+  try {
+    const libPath = windowLibPath();
+    const { symbols } = dlopen(libPath, WINDOW_DROP_SPEC);
+    _dropExt = symbols as unknown as Partial<WindowDropSymbols>;
+  } catch {
+    _dropExt = {};
+  }
+  return _dropExt;
+}
+
+/** Optional drop-payload symbols — absent on libs predating them. */
+export const winDrop: Partial<WindowDropSymbols> = new Proxy({} as Partial<WindowDropSymbols>, {
+  get(_target, prop: string) {
+    return (loadWindowDropExt() as any)[prop];
+  },
+});
+
+export interface WindowDropSymbols {
+  /** snprintf semantics — out=null/0 sizes without consuming; a copying pull
+   *  consumes the payload and returns the required byte count including NUL. */
+  dd_window_drop_path: (id: number, out: ptr, maxLen: number) => number;
+}
+
+// Precision display/monitor-introspection symbols. Kept as their own probe
+// group: missing monitor APIs must not disable clipboard or multi-window
+// support on older native libraries.
+const WINDOW_DISPLAY_SPEC: Record<string, CFunction> = {
+  dd_window_get_display_info_precise: { args: ["ptr", "ptr"], returns: "void" },
+  dd_window_get_monitor_count: { args: [], returns: "i32" },
+  dd_window_get_monitor_bounds: { args: ["i32", "ptr", "ptr", "ptr", "ptr"], returns: "i32" },
+};
+
+let _displayExt: Partial<WindowDisplayExtSymbols> | null = null;
+
+function loadWindowDisplayExt(): Partial<WindowDisplayExtSymbols> {
+  if (_displayExt) return _displayExt;
+  try {
+    const libPath = windowLibPath();
+    const { symbols } = dlopen(libPath, WINDOW_DISPLAY_SPEC);
+    _displayExt = symbols as unknown as Partial<WindowDisplayExtSymbols>;
+  } catch {
+    _displayExt = {};
+  }
+  return _displayExt;
+}
+
+/** Optional precision display/monitor symbols — absent on older libs. */
+export const winDisplayExt: Partial<WindowDisplayExtSymbols> = new Proxy({} as Partial<WindowDisplayExtSymbols>, {
+  get(_target, prop: string) {
+    return (loadWindowDisplayExt() as any)[prop];
+  },
+});
+
+export interface WindowDisplayExtSymbols {
+  dd_window_get_display_info_precise: (refreshMillihertzOut: ptr, scaleOut: ptr) => void;
+  dd_window_get_monitor_count: () => number;
+  dd_window_get_monitor_bounds: (index: number, xOut: ptr, yOut: ptr, widthOut: ptr, heightOut: ptr) => number;
+}
+
 // Multi-window symbols (0.4.5+): secondary windows for overlays/splitscreen.
 // Separate probe group so a lib predating them still satisfies the core spec.
 const WINDOW_MULTI_SPEC: Record<string, CFunction> = {
@@ -211,6 +314,42 @@ export const winDesktop: Partial<WindowDesktopSymbols> = new Proxy(
     },
   },
 );
+
+// Cursor-shape control is deliberately its own probe group: adding it must
+// not make an older platform lib lose the whole desktop-control group.
+const WINDOW_CURSOR_SPEC: Record<string, CFunction> = {
+  dd_window_secondary_set_cursor: { args: ["i32", "cstring"], returns: "i32" },
+};
+
+let _winCursor: Partial<WindowCursorSymbols> | null = null;
+
+function loadWindowCursor(): Partial<WindowCursorSymbols> {
+  if (_winCursor) return _winCursor;
+  try {
+    const libPath = windowLibPath();
+    const { symbols } = dlopen(libPath, WINDOW_CURSOR_SPEC);
+    _winCursor = symbols as unknown as Partial<WindowCursorSymbols>;
+  } catch {
+    _winCursor = {};
+  }
+  return _winCursor;
+}
+
+/** Optional CSS-cursor symbols — absent on libs predating them. */
+export const winCursor: Partial<WindowCursorSymbols> = new Proxy(
+  {} as Partial<WindowCursorSymbols>,
+  {
+    get(_target, prop: string) {
+      return (loadWindowCursor() as any)[prop];
+    },
+  },
+);
+
+export interface WindowCursorSymbols {
+  /** Apply a standard CSS cursor name ("default", "text", "pointer", …) to
+   *  a window. 1 applied / 0 unknown cursor, missing window, or old lib. */
+  dd_window_secondary_set_cursor: (handle: number, name: string) => number;
+}
 
 export interface WindowDesktopSymbols {
   /** Pre-create options for the NEXT dd_window_create (primary window) —

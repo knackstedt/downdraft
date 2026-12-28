@@ -2,10 +2,17 @@
 // package-native.mjs — compile an app's native entry into a standalone Bun
 // binary plus a staged runtime tree:
 //
-//   bun packages/cli/scripts/package-native.mjs apps/mining-rpg/src/native-entry.ts /tmp/out/mining
+//   bun packages/cli/scripts/package-native.mjs games/mining-rpg/src/native-entry.ts /tmp/out/mining
 //   bun scripts/package-native.mjs --mcp <entry> <outfile>   # retain the MCP endpoint
 //   --target=win|linux|mac   cross-compile (default: host)
 //   --mode=dev|debug|prod    prod minifies (default: prod)
+//   --no-bytecode            opt out of pre-compiled bytecode embedding
+//                            (on by default — faster startup, slightly larger)
+//   --aot                    EXPERIMENTAL ahead-of-time machine-code compile
+//                            (no JIT) — host platform only; on Linux the
+//                            runtime's PR_SET_MDWE hardening breaks software
+//                            Vulkan (llvmpipe) — hardware-GPU-only, see
+//                            oven-sh/bun#51324
 //   --product-name=<name>    PE/branding product name (win target)
 //   --product-version=<v>    PE/branding version (win target)
 //   --icon=<path>            .ico/.png icon to stamp (win target)
@@ -38,16 +45,22 @@
 //     /$bunfs/root/<repo-rel> path so glob/worker resolution behaves like
 //     dev. (In compiled binaries every module reports import.meta.dir as
 //     /$bunfs/root — the source directory must be baked in per module.)
+//
+// Injected glue is AOT-safe: `bun compile` (ahead-of-time) type-checks each
+// module under its own module system, so the prelude avoids `import`
+// statements entirely (process.getBuiltinModule works in both ESM and CJS)
+// and module-type-sensitive pieces (the createGlob binding, virtual-module
+// exports) emit ESM or CJS syntax per the target file's module type.
 // ============================================================================
 
 import { createHash } from "node:crypto";
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
+import { copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { engineConditions } from "./engine-source.mjs";
-import { resolvePlatLibDir } from "./native-lib-fetch.mjs";
+import { platformLibCandidates, resolveNpmLibDir, resolvePlatLibDir } from "./native-lib-fetch.mjs";
 
 // CRATES is shared with the repo's scripts/native-crates.mjs when this file
 // runs inside the monorepo. In a published @downdraft/cli install the repo
@@ -72,6 +85,44 @@ const retainMcp = argv.includes("--mcp");
 const targetArg = argv.find((a) => a.startsWith("--target="))?.split("=")[1];
 // --mode=<dev|debug|prod> — prod minifies; dev/debug leave the bundle readable.
 const modeArg = argv.find((a) => a.startsWith("--mode="))?.split("=")[1] ?? "prod";
+// --bytecode (the default) embeds pre-compiled JavaScriptCore bytecode into
+// the binary — the runtime skips parsing entirely at startup. Orthogonal to
+// the JIT: hot code still tiers up, and there is no module-system strictness.
+// Cross-compiled bytecode caches are portable since bun 1.5.0
+// (oven-sh/bun#40270). --no-bytecode opts out (smaller binary, slower cold
+// start) — the escape hatch if a future bun regression breaks the cache.
+// --aot compiles to machine code ahead of time (bun compile). Experimental:
+// host platform only, and on Linux the AOT runtime enables PR_SET_MDWE
+// hardening that refuses new executable memory — in-process GPU driver JITs
+// break under it (Mesa llvmpipe crashes outright; NVIDIA falls back with
+// nonfatal "JIT session error" warnings). Treat AOT output as
+// hardware-GPU-only until upstream provides an MDWE opt-out
+// (oven-sh/bun#51324). The compiler first shipped in bun 1.5.0 — the version
+// verified end-to-end here (the earlier segfault attribution to AOT,
+// oven-sh/bun#51201, was withdrawn: that crash was a downstream native
+// cdylib ABI mismatch, not a bun defect).
+const AOT_MIN_BUN = "1.5.0";
+const useAot = argv.includes("--aot");
+// AOT emits machine code — there is no bytecode to cache, so it wins over
+// the default bytecode embedding.
+const useBytecode = !useAot && !argv.includes("--no-bytecode");
+function semverLt(a, b) {
+  const pa = a.split(".").map(Number), pb = b.split(".").map(Number);
+  for (let i = 0; i < 3; i++) {
+    if ((pa[i] || 0) !== (pb[i] || 0)) return (pa[i] || 0) < (pb[i] || 0);
+  }
+  return false;
+}
+if (useAot && semverLt(Bun.version, AOT_MIN_BUN)) {
+  console.error(`--aot requires bun >= ${AOT_MIN_BUN} (running ${Bun.version}) — the ahead-of-time compiler first shipped in ${AOT_MIN_BUN}.`);
+  process.exit(1);
+}
+if (useAot) {
+  console.warn("warning: --aot is experimental — host-platform-only, and on Linux the binary's PR_SET_MDWE hardening breaks in-process GPU driver JITs (llvmpipe software rendering crashes, NVIDIA logs nonfatal 'JIT session error' warnings). Treat the output as hardware-GPU-only until oven-sh/bun#51324 is resolved.");
+}
+if (useAot && argv.includes("--bytecode")) {
+  console.warn("warning: --bytecode is ignored under --aot — AOT emits machine code, there is no bytecode to cache");
+}
 // Branding flags — value may itself contain '=' so split on the first only.
 const flagValue = (name) => argv.find((a) => a.startsWith(`--${name}=`))?.slice(name.length + 3);
 const productNameFlag = flagValue("product-name");
@@ -80,7 +131,7 @@ const iconFlag = flagValue("icon");
 const positional = argv.filter((a) => !a.startsWith("--"));
 const [entry, outfileArg] = positional;
 if (!entry || !outfileArg) {
-  console.error("usage: bun package-native.mjs [--mcp] [--target=win|linux|mac] [--mode=dev|debug|prod] <entry.ts> <outfile>");
+  console.error("usage: bun package-native.mjs [--mcp] [--no-bytecode] [--aot] [--target=win|linux|mac] [--mode=dev|debug|prod] <entry.ts> <outfile>");
   process.exit(1);
 }
 
@@ -98,6 +149,12 @@ if (targetArg && !TARGETS[targetArg]) {
   process.exit(1);
 }
 const target = targetArg ? TARGETS[targetArg] : { plat: hostKey, bun: undefined, exe: process.platform === "win32" };
+// AOT has no cross-compile: the machine code is emitted for the host. Cross
+// targets must stay on the JIT (drop --aot) or be built on native runners.
+if (useAot && target.plat !== hostKey) {
+  console.error("--aot cannot cross-compile — build on the target platform itself, or drop --aot for the JIT compile");
+  process.exit(1);
+}
 // Compiled-binary module FS mount differs by platform: POSIX targets report
 // /$bunfs/root, Windows reports B:\~BUN\root — POSIX /$bunfs specifiers get
 // drive-letter-normalized (Z:\$bunfs under wine, C:\$bunfs on real Windows)
@@ -108,7 +165,7 @@ if (target.exe && !outfile.endsWith(".exe")) outfile += ".exe";
 
 const repoRoot = process.cwd();
 // Bun embeds compile-mode modules keyed relative to the common ancestor of
-// all ENTRYPOINT paths — which is NOT necessarily cwd (an app inside apps/
+// all ENTRYPOINT paths — which is NOT necessarily cwd (an app inside dev/apps/
 // whose deps resolve under its own dir gets app-dir keys even when this
 // script runs from the monorepo root). Baked $bunfs specifiers must be
 // relative to that same root or workers/dynamic imports miss the embedded FS.
@@ -208,6 +265,41 @@ function walkDir(dir, results = []) {
   return results;
 }
 
+// Module-system detection for emitted glue. Under `bun compile` (AOT) the
+// compiler checks each module under its own module system — an ESM `import`
+// statement injected into a CommonJS file (or `export default` emitted for a
+// CJS virtual module) fails the build (TS100106). JIT bundling interops
+// either way, so only AOT is sensitive — but correct detection is harmless
+// there too. Mirrors the evidence from Bun's own errors ("This file is
+// CommonJS because 'exports' was used"): syntax sniffing first, then the
+// nearest package.json "type" field.
+const pkgTypeCache = new Map();
+function nearestPkgType(absPath) {
+  const start = dirname(absPath);
+  if (pkgTypeCache.has(start)) return pkgTypeCache.get(start);
+  let result = null;
+  for (let dir = start, up; ; dir = up) {
+    const pj = join(dir, "package.json");
+    if (existsSync(pj)) {
+      try { result = JSON.parse(readFileSync(pj, "utf-8")).type ?? null; } catch { /* unreadable */ }
+      break;
+    }
+    up = dirname(dir);
+    if (up === dir) break;
+  }
+  pkgTypeCache.set(start, result);
+  return result;
+}
+function isCjsModule(absPath, src) {
+  if (/\.c[jt]s$/i.test(absPath)) return true;
+  if (/\.(m[jt]s|tsx?|jsx)$/i.test(absPath)) return false;
+  if (!/\.js$/i.test(absPath)) return false; // non-JS assets — virtual modules emit ESM
+  // Plain .js — ESM syntax wins, then CJS markers, then package.json type.
+  if (/^\s*import\s+[\w*{]|^\s*export\s+(default\b|\*|const\b|let\b|var\b|function\b|class\b|\{)/m.test(src)) return false;
+  if (/\bmodule\.exports\b|\bexports\.[A-Za-z_$]/.test(src)) return true;
+  return nearestPkgType(absPath) === "commonjs";
+}
+
 const makePlugin = (collectWorkers) => ({
   name: "downdraft-native-build",
   setup(build) {
@@ -242,17 +334,24 @@ const makePlugin = (collectWorkers) => ({
     }));
     // ?url → file:// URL into the staged dd-assets tree (packaged) or the
     // absolute path (scan pass — keeps dev-mode parity for non-compiled use).
+    // The generated module inherits the module type of the underlying file's
+    // path (AOT type-checks it as such) — a CJS .js asset (e.g. zstd-wasm's
+    // index.node.js) must get module.exports, and no `import` statements may
+    // appear either way: process.getBuiltinModule is valid in both systems.
     build.onLoad({ filter: /.*/, namespace: "dd-url" }, (args) => {
       assetFiles.add(args.path);
       if (collectWorkers) {
         return { contents: `export default ${JSON.stringify(args.path)};`, loader: "js" };
       }
       const rel = assetRel(args.path);
+      const expr =
+        `process.getBuiltinModule("node:url").pathToFileURL(` +
+        `process.getBuiltinModule("node:path").dirname(process.execPath) + "/dd-assets/" + ${JSON.stringify(rel)}).href`;
+      // Detection only consults the source for plain .js files — skip the
+      // read for binary/extension-decided assets entirely.
+      const cjs = isCjsModule(args.path, /\.js$/i.test(args.path) ? readFileSync(args.path, "utf-8") : "");
       return {
-        contents:
-          `import { dirname as __ddDirname } from "node:path";` +
-          `import { pathToFileURL as __ddP2F } from "node:url";` +
-          `export default __ddP2F(__ddDirname(process.execPath) + "/dd-assets/" + ${JSON.stringify(rel)}).href;`,
+        contents: cjs ? `module.exports = ${expr};` : `export default ${expr};`,
         loader: "js",
       };
     });
@@ -400,23 +499,32 @@ const makePlugin = (collectWorkers) => ({
         .replace(META_DIR_RE, "__ddModDir")
         .replace(META_URL_RE, "__ddModUrl")
         .replace(/(?<![.\w$])__dirname\b/g, "__ddModDir");
+      const loader = { ts: "ts", tsx: "tsx", js: "js", jsx: "jsx", mts: "ts", mjs: "js" }[args.path.split(".").pop()] || "ts";
       if (metaOut !== out || needsGlob) {
+        // The prelude must parse in whatever module system the file itself
+        // uses — under `bun compile` (AOT) a type error here stops the whole
+        // build. node: builtins come from process.getBuiltinModule (valid in
+        // both systems, keeps correct pathToFileURL percent-encoding); only
+        // the createGlob binding is module-type sensitive. TS files need
+        // typed params (TS7006 fails the AOT build); JS files are never
+        // type-checked, and annotations would be a syntax error there.
+        const cjs = isCjsModule(args.path, src);
+        const tsLoader = loader === "ts" || loader === "tsx";
         out =
-          `import { dirname as __ddDirname } from "node:path";\n` +
-          `import { pathToFileURL as __ddP2F } from "node:url";\n` +
-          `const __ddModDir = __ddDirname(process.execPath) + "/dd-assets/" + ${JSON.stringify(stagedDir === "." ? "" : stagedDir + "/")}.replace(/\\/$/, "");\n` +
-          `const __ddModUrl = __ddP2F(__ddModDir + "/" + ${JSON.stringify(modBase)}).href;\n` +
+          `const __ddModDir = process.getBuiltinModule("node:path").dirname(process.execPath) + "/dd-assets/" + ${JSON.stringify(stagedDir === "." ? "" : stagedDir + "/")}.replace(/\\/$/, "");\n` +
+          `const __ddModUrl = process.getBuiltinModule("node:url").pathToFileURL(__ddModDir + "/" + ${JSON.stringify(modBase)}).href;\n` +
           (needsGlob
-            ? `import { createGlob as __ddCreateGlob } from "@downdraft/engine/platform/glob-polyfill";\n` +
+            ? (cjs
+              ? `const { createGlob: __ddCreateGlob } = require("@downdraft/engine/platform/glob-polyfill");\n`
+              : `import { createGlob as __ddCreateGlob } from "@downdraft/engine/platform/glob-polyfill";\n`) +
               // Lazy — eager construction runs at module-init time and can
               // hit a TDZ on consts declared later in the same module
               // (glob-polyfill.ts itself matches REQUIRE_GLOB_RE via a
               // comment).
-              `const __ddGlob = (p, o) => __ddCreateGlob(__ddModDir)(p, o);\n`
+              `const __ddGlob = (${tsLoader ? "p: string, o?: any" : "p, o"}) => __ddCreateGlob(__ddModDir)(p, o);\n`
             : "") +
           metaOut;
       }
-      const loader = { ts: "ts", tsx: "tsx", js: "js", jsx: "jsx", mts: "ts", mjs: "js" }[args.path.split(".").pop()] || "ts";
       return out === src ? undefined : { contents: out, loader };
     });
   },
@@ -466,13 +574,29 @@ if (workerEntries.size) {
 
 const result = await Bun.build({
   entrypoints,
-  compile: { outfile: resolve(outfile), ...(target.bun ? { target: target.bun } : {}) },
+  compile: {
+    outfile: resolve(outfile),
+    ...(target.bun ? { target: target.bun } : {}),
+    ...(useAot ? { aot: true } : {}),
+    // Native apps own a real winit window; a console-subsystem executable
+    // would otherwise open a blank conhost window beside/above it when the
+    // user double-clicks the exe. hideConsole is the one Windows compile
+    // option Bun supports while cross-compiling.
+    ...(target.plat.startsWith("win32-") ? { windows: { hideConsole: true } } : {}),
+  },
   target: "bun",
   conditions: engineConds,
   plugins: [makePlugin(false)],
   splitting: false,
   sourcemap: "none",
   minify: modeArg === "prod",
+  // bytecode: skip source parsing at startup (JIT compile only — useBytecode
+  // is already false under --aot, which emits machine code instead).
+  // Bytecode defaults to the cjs output format, which rejects top-level
+  // await (ffi-adapter's runtime-gated koffi import) — esm is the documented
+  // combination with --compile and matches how compile mode already treats
+  // the module graph.
+  ...(useBytecode ? { bytecode: true, format: "esm" } : {}),
   // Strip the MCP endpoint from distributed binaries unless --mcp was passed.
   define: retainMcp ? {} : { __DD_MCP_STRIP__: "true" },
   // koffi is the Node-only FFI fallback (dead under Bun); its native addon
@@ -606,21 +730,65 @@ function pkgRoot(name) {
   catch { return null; }
 }
 
+async function stageOptionalCefRuntime() {
+  if (!platKey.startsWith("linux-") && !platKey.startsWith("win32-")) return false;
+  const implName = `@downdraft/native-webui-cef-${platKey}`;
+  const implRoot = pkgRoot(implName);
+  const webuiRoot = pkgRoot("@downdraft/webui-cef");
+  if (!implRoot && !webuiRoot) return false;
+
+  // Foreign-platform optional deps aren't installed on this host — a Linux
+  // packaging machine has native-webui-cef-linux-x64 but not the win32 impl,
+  // for example. Fetch the target package tarball by lockstep version just
+  // like the core native cdylib bundle.
+  const webuiVersion = webuiRoot &&
+    JSON.parse(readFileSync(join(webuiRoot, "package.json"), "utf8")).version;
+  const runtimeDir = await resolveNpmLibDir(
+    implName,
+    `webui-cef-${platKey}`,
+    implRoot ? [join(implRoot, "lib")] : [],
+    join(appDir, "node_modules", ".cache"),
+    webuiVersion ?? platPkgVersion ?? null,
+  );
+  if (!runtimeDir) {
+    console.warn(`warning: @downdraft/webui-cef is installed but ${implName} did not resolve — packaged CEF webviews will be unavailable`);
+    return false;
+  }
+  const cefLib = join(runtimeDir, libFileName("downdraft_webui_cef", platKey));
+  const chromiumLib = join(runtimeDir, platKey.startsWith("win32-") ? "libcef.dll" : "libcef.so");
+  const helper = join(runtimeDir, platKey.startsWith("win32-") ? "downdraft_cef_helper.exe" : "downdraft_cef_helper");
+  if (!existsSync(cefLib) || !existsSync(chromiumLib) || !existsSync(helper)) {
+    console.warn(`warning: ${implName} resolved without a complete CEF runtime — packaged CEF webviews will be unavailable`);
+    return false;
+  }
+  cpSync(runtimeDir, nativeDir, { recursive: true });
+  // wgpu dynamically loads vulkan-1.dll by name. Put the loader beside the
+  // executable (the first Windows DLL search dir) so the bundled SwiftShader
+  // software-Vulkan path is available even on systems with no Vulkan driver.
+  if (platKey.startsWith("win32-")) {
+    const vulkanLoader = join(nativeDir, "vulkan-1.dll");
+    if (existsSync(vulkanLoader)) copyFileSync(vulkanLoader, join(outdir, "vulkan-1.dll"));
+  }
+  console.log(`staged optional CEF runtime (${implName})`);
+  return true;
+}
+
 // Platform lib — the unified libdowndraft_platform (Rust, statically links
 // wgpu — no external deps) stages under native/<platform>-<arch>/. Probe
-// order: monorepo dev staging, the installed platform-native package, the
-// per-target @downdraft/native-<plat>-<arch> package. The npm platform
-// package's lib/ holds the FULL cdylib set, while <platPkg>/<platKey> is
-// fetch-native's postinstall dest and only ever contains
-// libdowndraft_platform — it must probe last or it shadows the bundle and
-// packaged apps ship without the engine cdylibs (OSR, audio, ...).
+// order: monorepo dev staging, then the per-target
+// @downdraft/native-<plat>-<arch> package. The npm platform package's lib/
+// holds the FULL cdylib set, while <platPkg>/native/<platKey> is
+// fetch-native's postinstall dest and only contains the platform sidecars
+// (platform/controller/secrets) — it must probe after the bundle or it
+// shadows it and packaged apps ship without the engine cdylibs (OSR, audio,
+// ...).
 const platPkg = pkgRoot("@downdraft/platform-native");
-const platLibCandidates = [...new Set([
-  join(monorepoRoot, "packages/platform-native/native", platKey),
-  platPkg && join(platPkg, "native", platKey),
-  pkgRoot(`@downdraft/native-${platKey}`) && join(pkgRoot(`@downdraft/native-${platKey}`), "lib"),
-  platPkg && join(platPkg, platKey),
-].filter(Boolean))];
+const platLibCandidates = platformLibCandidates(
+  platKey,
+  monorepoRoot,
+  platPkg,
+  pkgRoot(`@downdraft/native-${platKey}`),
+);
 // Foreign-platform optional deps aren't installed on this host — fetch the
 // @downdraft/native-<plat>-<arch> tarball from npm into a cache instead.
 const platPkgVersion = platPkg &&
@@ -639,7 +807,7 @@ for (const f of readdirSync(platStageDir)) {
 // dist/ layouts (build-native.mjs), the installed @downdraft/engine package
 // (standalone apps), plus the legacy standalone-crate target/ + crate-dir
 // layouts.
-const engineCrates = CRATES.filter((c) => c.pkg !== "downdraft-platform");
+const engineCrates = CRATES.filter((c) => !["downdraft-platform", "downdraft-webui-cef"].includes(c.pkg));
 const engineRoot = pkgRoot("@downdraft/engine");
 const staged = new Set();
 engineCrates.forEach((crate) => {
@@ -666,6 +834,8 @@ engineCrates.forEach((crate) => {
     }
   }
 });
+
+await stageOptionalCefRuntime();
 
 // App-native libs — convention: <app>/native/dist/<platform>-<arch>/ holds
 // artifacts the app built itself (cdylib .so/.dll/.dylib loaded via the FFI

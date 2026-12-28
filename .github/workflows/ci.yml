@@ -17,7 +17,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
-          bun-version: "1.4.0"
+          bun-version: "1.5.0"
       - name: Cache bun install
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -38,7 +38,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
-          bun-version: "1.4.0"
+          bun-version: "1.5.0"
       - name: Cache bun install
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -57,7 +57,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
-          bun-version: "1.4.0"
+          bun-version: "1.5.0"
       - name: Cache bun install
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -79,14 +79,14 @@ jobs:
       - name: Check engine exports map is in sync
         run: node scripts/gen-engine-exports.mjs --check
 
-  plugin-tests:
-    name: Plugin Tests
+  integration-tests:
+    name: Integration Tests
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
-          bun-version: "1.4.0"
+          bun-version: "1.5.0"
       - name: Cache bun install
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -95,10 +95,10 @@ jobs:
           restore-keys: bun-${{ runner.os }}-
       - name: Install dependencies
         run: bun ci
-      - name: Run plugin-tester specs
+      - name: Run integration specs
         # downdraft-source: @downdraft/* resolves to src/ — dist/ is absent
         # in a fresh checkout (it only exists after a publish-time build).
-        run: bun test --conditions=downdraft-source examples/plugin-tester/src/*.spec.ts
+        run: bun test --conditions=downdraft-source tests/integration/
 
   cross-platform-smoke:
     name: Cross-Platform Smoke (win/mac)
@@ -114,7 +114,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
-          bun-version: "1.4.0"
+          bun-version: "1.5.0"
       - name: Cache bun install
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -137,7 +137,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: EmbarkStudios/cargo-deny-action@3c6349835b2b7b196a839186cb8b78e02f7b5f25 # v2
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2
         with:
           command: check licenses advisories
 
@@ -148,7 +148,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
-          bun-version: "1.4.0"
+          bun-version: "1.5.0"
       - name: Cache bun install
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -178,7 +178,7 @@ jobs:
         run: |
           rustup toolchain install --profile minimal
           rustup component add rustfmt clippy
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: cargo fmt
         run: cargo fmt --all -- --check
       - name: cargo clippy
@@ -196,9 +196,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
-          bun-version: "1.4.0"
-      # postinstall (fetch-native.mjs) pulls the published native bundle —
-      # the cdylib these specs dlopen.
+          bun-version: "1.5.0"
       - name: Cache bun install
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -207,8 +205,16 @@ jobs:
           restore-keys: bun-${{ runner.os }}-
       - name: Install dependencies
         run: bun ci
-      - name: Install software Vulkan driver
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq mesa-vulkan-drivers
+      # Build the cdylib under test from this commit. Fetching the published
+      # artifact for the package's own version is inherently racy on release
+      # commits — the tag pipeline creates that artifact only after CI starts.
+      - name: Install Linux system dependencies
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq python3 libasound2-dev libudev-dev libwayland-dev libxkbcommon-dev libdbus-1-dev libfontconfig-dev mesa-vulkan-drivers
+      - name: Install Rust toolchain (pinned by rust-toolchain.toml)
+        run: rustup toolchain install --profile minimal
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Build native platform library
+        run: node scripts/build-native.mjs --pkg=downdraft-platform
       - name: Run GPU smoke specs
         # DOWNDRAFT_GPU=swiftshader forces wgpu's fallback adapter (lavapipe).
         # DD_REQUIRE_GPU turns the adapter-absent skip in these specs into a
@@ -216,6 +222,7 @@ jobs:
         env:
           DOWNDRAFT_GPU: swiftshader
           DD_REQUIRE_GPU: "1"
+          VK_DRIVER_FILES: /usr/share/vulkan/icd.d/lvp_icd.json
         run: >
           bun test --isolate --conditions=downdraft-source
           packages/platform-native/src/gpu/render-smoke.spec.ts
@@ -230,6 +237,7 @@ jobs:
         # these tables give regression visibility via artifacts.
         env:
           DOWNDRAFT_GPU: swiftshader
+          VK_DRIVER_FILES: /usr/share/vulkan/icd.d/lvp_icd.json
         run: |
           mkdir -p bench-results
           for f in packages/engine/bench/*.ts; do

@@ -53,7 +53,7 @@ export function createWorkerBackend(worker: Worker): DocBackend {
 
 // ── Shared doc core — used by both the worker script and the local backend ──
 
-import { OsrDoc, registerOsrResource } from "@downdraft/engine/libraries/blitz-ui/native-osr-ffi";
+import { OsrDoc, osrLoadError, registerOsrResource } from "@downdraft/engine/libraries/blitz-ui/native-osr-ffi";
 
 /** Appended to doc HTML when the cdylib exports caret geometry — the host
  *  draws an animated caret overlay instead, so the in-raster caret is made
@@ -63,6 +63,18 @@ function withCaretCss(html: string): string {
   if (!OsrDoc.caps.caretRect) return html;
   const i = html.lastIndexOf("</body>");
   return i >= 0 ? html.slice(0, i) + HIDE_CARET_CSS + html.slice(i) : html + HIDE_CARET_CSS;
+}
+
+interface DocGpuTextureBinding {
+  /** Worker-owned alias handle — also the texPtr correlation value sent to
+   *  the host. This is never the host's boxed texture handle. */
+  ptr: number | bigint;
+  /** Host-issued bind serial — raw handle values can be reused after free. */
+  bind: number;
+  /** Owning wrapper for the alias; destroy() releases only the worker's box. */
+  tex: { destroy?: () => void };
+  w: number;
+  h: number;
 }
 
 interface DocState {
@@ -77,13 +89,13 @@ interface DocState {
   sab: SharedArrayBuffer | null;
   sabU32: Int32Array | null;
   sabDisabled: boolean;
-  /** GPU-direct upload target — a non-owning wrap of the host-owned panel
-   *  texture (see texBind), with the dims the host bound it at. Present ⇒
+  /** GPU-direct upload target — an owning wrap of the worker-owned texture
+   *  alias sent in texBind, with the dims the host bound it at. Present ⇒
    *  emitFrame uploads straight to the GPU; absent ⇒ SAB/legacy emit.
    *  Dropped on view loss, write failure, or raster-dims mismatch (resize
-   *  in flight) — each drop re-arms the SAB channel so the host resumes
-   *  its own uploads until the next texBind lands. */
-  gpuTex: { ptr: number | bigint; tex: unknown; w: number; h: number } | null;
+   *  in flight) — each drop destroys the alias and re-arms the SAB channel
+   *  so the host resumes its own uploads until the next texBind lands. */
+  gpuTex: DocGpuTextureBinding | null;
   stats: { frames: number; resolveMs: number; paintMs: number; diffMs: number; bytes: number };
   statsLast: number;
   /** smoothWheel (PanelSpec): wheel deltas accumulate here and drain as
@@ -106,6 +118,12 @@ interface DocState {
   watchSels: string[];
   /** JSON snapshot of the last-emitted watched rects (dedupe). */
   watchLast: string;
+  /** Caret geometry last synchronized to the host — frames and caret
+   *  messages both update it. "" means no active caret. */
+  caretLast: string;
+  /** Set after input/mutations that may have moved the caret; the pump
+   *  emits a caret-only message when no frame carried the new geometry. */
+  caretCheck: boolean;
 }
 
 // Bound-buffer header (u32 indices) — mirrors BoundBuf layout in lib.rs.
@@ -148,8 +166,11 @@ export interface DocGpuHooks {
     cells: SharedArrayBuffer,
   ): Promise<{
     view: DocGpuView;
-    borrowTexture(ptr: number | bigint, meta: { width: number; height: number; format: GPUTextureFormat; usage?: number }): unknown;
-    /** Present when the platform lib exports wgpu_shim_vello_render. */
+    /** Wrap a worker-owned texture alias sent by the host. The returned
+     *  object owns the alias handle and may destroy it when the bind drops. */
+    importTexture(ptr: number | bigint, meta: { width: number; height: number; format: GPUTextureFormat; usage?: number }): { destroy?: () => void } | null;
+    /** Present when the platform lib exports the fingerprinted
+     *  wgpu_shim_vello_render handoff (both render + encoding_abi symbols). */
     velloRender?: DocVelloRender;
   } | null>;
 }
@@ -163,18 +184,45 @@ export function createDocCore(emit: (m: WorkerToUi) => void, gpuHooks?: DocGpuHo
 
   // ── GPU-direct upload state ──
   // The shared-device view lives once per worker (all docs share it); each
-  // doc borrows its own host-owned texture via texBind. platform-native is
-  // an optional peer — attach lazily so non-native hosts never resolve it.
+  // doc owns the texture alias the host minted for it via texBind. platform-
+  // native is an optional peer — attach lazily so non-native hosts never
+  // resolve it.
   let gpuView: DocGpuView | null = null;
   let gpuDevicePtr: number | bigint = 0;
-  let borrowGpuTexture:
-    | ((ptr: number | bigint, meta: { width: number; height: number; format: GPUTextureFormat; usage?: number }) => unknown)
+  let importGpuTexture:
+    | ((ptr: number | bigint, meta: { width: number; height: number; format: GPUTextureFormat; usage?: number }) => { destroy?: () => void } | null)
     | null = null;
   /** wgpu_shim_vello_render bound at attach — GPU rasterization of the
    *  doc's encoded vello scene straight into the bound panel texture.
    *  Cleared permanently on the first non-zero render result: ABI drift
    *  and init failures don't heal within a session. */
   let velloRender: DocVelloRender | null = null;
+
+  /** Drop a bound texture alias. The host's texture lifetime is independent,
+   *  so texAck is purely bookkeeping that lets it repost a bind — destroy
+   *  first, then ack, so the ack never precedes the last possible alias use. */
+  function dropGpuTexture(id: string, s: DocState, ack = true): void {
+    const g = s.gpuTex;
+    if (!g) return;
+    s.gpuTex = null;
+    try { g.tex.destroy?.(); } catch { /* teardown best-effort */ }
+    if (ack) emit({ type: "texAck", id, texPtr: g.ptr, bind: g.bind });
+  }
+
+  /** Release a transferred alias the worker can't use. The host has already
+   *  given up ownership, so ignoring texBind without destroying it would leak
+   *  the texture reference even though the host texture itself stays safe. */
+  function discardTexBind(
+    id: string,
+    m: { texPtr: number | bigint; bind: number; w: number; h: number; format: string },
+  ): void {
+    try {
+      importGpuTexture?.(m.texPtr, {
+        width: m.w, height: m.h, format: m.format as GPUTextureFormat,
+      })?.destroy?.();
+    } catch { /* a failed import has no wrapper to destroy */ }
+    emit({ type: "texAck", id, texPtr: m.texPtr, bind: m.bind });
+  }
 
   /** Allocate + bind the doc's SAB frame channel; emits a bind message.
    *  The SAB doubles as the worker-local raster scratch in GPU-direct mode,
@@ -211,15 +259,57 @@ export function createDocCore(emit: (m: WorkerToUi) => void, gpuHooks?: DocGpuHo
     emit({ type: "watched", id, rects });
   }
 
-  /** Emit a frame message describing what frame_into()/refresh_into() wrote. */
+  function caretKey(c: { x: number; y: number; w: number; h: number } | null): string {
+    return c ? `${c.x},${c.y},${c.w},${c.h}` : "";
+  }
+
+  /** Read caret geometry for a raster frame and mark it synchronized. */
+  function syncCaret(s: DocState): { x: number; y: number; w: number; h: number } | undefined {
+    const c = s.doc.caretRect();
+    s.caretLast = caretKey(c);
+    return c ?? undefined;
+  }
+
+  /** Caret-only movement produces no pixel damage when the in-raster caret
+   *  is transparent, so no frame is emitted for plain/word caret navigation.
+   *  After input or smooth-wheel scrolling, mirror the geometry over its
+   *  own channel — unless a frame in this same pump already carried it. */
+  function emitCaretIfChanged(id: string, s: DocState): void {
+    if (!s.caretCheck) return;
+    s.caretCheck = false;
+    const c = s.doc.caretRect();
+    const key = caretKey(c);
+    if (key === s.caretLast) return;
+    s.caretLast = key;
+    emit({ type: "caret", id, caret: c });
+  }
+
+  /** Emit a frame message describing what frame_into()/refresh_into() wrote.
+   *  Banded writes emit one message per band — the union bbox of sparse
+   *  changes (top readout + bottom status line) is nearly the whole doc,
+   *  and the host uploads whatever the message rect says. */
   function emitSabFrame(id: string, s: DocState): void {
     const u = s.sabU32!;
+    const seq = Atomics.load(u, H_SEQ);
+    const bands = s.doc.frameBands?.() ?? null;
+    if (bands && bands.length > 1) {
+      bands.forEach((b) => {
+        emit({
+          type: "frame", id, seq,
+          x: b.x, y: b.y, w: b.w, h: b.h,
+          pw: u[H_PW], ph: u[H_PH], stride: u[H_STRIDE],
+          caret: syncCaret(s),
+        });
+      });
+      emitWatchedRects(id, s);
+      return;
+    }
     emit({
       type: "frame", id,
-      seq: Atomics.load(u, H_SEQ),
+      seq,
       x: u[H_X], y: u[H_Y], w: u[H_W], h: u[H_H],
       pw: u[H_PW], ph: u[H_PH], stride: u[H_STRIDE],
-      caret: s.doc.caretRect() ?? undefined,
+      caret: syncCaret(s),
     });
     emitWatchedRects(id, s);
   }
@@ -228,26 +318,33 @@ export function createDocCore(emit: (m: WorkerToUi) => void, gpuHooks?: DocGpuHo
    * Emit one raster — GPU-direct when this doc has a bound texture, the view
    * is live, and the raster dims still match the bound texture (a resize
    * resizes the doc before its texBind lands — writing would overrun and
-   * wgpu drops the call silently). Anything else drops the borrow and
+   * wgpu drops the call silently). Anything else drops the alias and
    * re-arms the SAB channel so the host resumes its own uploads; the next
    * texBind restores GPU-direct.
    */
   function emitFrame(id: string, s: DocState): void {
     if (!s.sabU32) return;
     const g = s.gpuTex;
-    if (g && gpuView) {
+    const view = gpuView;
+    if (g && view) {
       const u = s.sabU32;
       const x = u[H_X], y = u[H_Y], w = u[H_W], h = u[H_H];
       const pw = u[H_PW], ph = u[H_PH], stride = u[H_STRIDE];
-      if (gpuView.isValid() && pw === g.w && ph === g.h) {
+      if (view.isValid() && pw === g.w && ph === g.h) {
         try {
-          gpuView.queue.writeTexture(
-            { texture: g.tex, origin: [x, y, 0] },
-            s.sab!,
-            { offset: 64 + y * stride + x * 4, bytesPerRow: stride, rowsPerImage: h },
-            { width: w, height: h, depthOrArrayLayers: 1 },
-          );
-          emit({ type: "frame", id, x, y, w, h, pw, ph, gpu: true, texPtr: g.ptr, caret: s.doc.caretRect() ?? undefined });
+          const bands = s.doc.frameBands?.() ?? null;
+          const rects = bands && bands.length > 1 ? bands : [{ x, y, w, h }];
+          rects.forEach((b) => {
+            view.queue.writeTexture(
+              { texture: g.tex, origin: [b.x, b.y, 0] },
+              s.sab!,
+              { offset: 64 + b.y * stride + b.x * 4, bytesPerRow: stride, rowsPerImage: b.h },
+              { width: b.w, height: b.h, depthOrArrayLayers: 1 },
+            );
+          });
+          rects.forEach((b) => {
+            emit({ type: "frame", id, x: b.x, y: b.y, w: b.w, h: b.h, pw, ph, gpu: true, texPtr: g.ptr, bind: g.bind, caret: syncCaret(s) });
+          });
           emitWatchedRects(id, s);
           return;
         } catch {
@@ -256,9 +353,8 @@ export function createDocCore(emit: (m: WorkerToUi) => void, gpuHooks?: DocGpuHo
         }
       }
       // Dead view, failed write, or the raster no longer matches the bound
-      // texture — drop the borrow and re-arm SAB delivery.
-      emit({ type: "texAck", id, texPtr: g.ptr });
-      s.gpuTex = null;
+      // texture — drop the alias and re-arm SAB delivery.
+      dropGpuTexture(id, s);
       if (s.sab) emit({ type: "bind", id, buf: s.sab, gpuFallback: true });
     }
     emitSabFrame(id, s);
@@ -310,14 +406,21 @@ export function createDocCore(emit: (m: WorkerToUi) => void, gpuHooks?: DocGpuHo
     s.doc.wheel(s.wheelX * k, s.wheelY * k, dx * k, dy * k, s.wheelMods);
   }
 
+  const trimIdleMs = Number(process.env.DD_OSR_TRIM_IDLE_MS ?? 30_000);
+  let lastTrim = 0;
   function pump() {
     const now = performance.now();
+    let anyPending = false;
     for (const [id, s] of docs.entries()) {
-      if (s.smoothWheel && (s.wheelRx !== 0 || s.wheelRy !== 0)) stepWheel(s, now);
+      if (s.smoothWheel && (s.wheelRx !== 0 || s.wheelRy !== 0)) {
+        stepWheel(s, now);
+        s.caretCheck = true;
+      }
       const events = s.doc.pollEvents();
       if (events.length) emit({ type: "events", id, events });
-      if (!s.doc.pending()) continue;
-      if (s.maxFps > 0 && now - s.lastFrame < 1000 / s.maxFps) continue;
+      if (!s.doc.pending()) { emitCaretIfChanged(id, s); continue; }
+      anyPending = true;
+      if (s.maxFps > 0 && now - s.lastFrame < 1000 / s.maxFps) { emitCaretIfChanged(id, s); continue; }
       if (s.sabU32) {
         // GPU raster — encode the doc into a vello scene and shade it on
         // the shared device, straight into the bound panel texture. This
@@ -343,10 +446,11 @@ export function createDocCore(emit: (m: WorkerToUi) => void, gpuHooks?: DocGpuHo
               emit({
                 type: "frame", id,
                 x: r?.x ?? 0, y: r?.y ?? 0, w: r?.w ?? g.w, h: r?.h ?? g.h,
-                pw: g.w, ph: g.h, gpu: true, texPtr: g.ptr,
-                caret: s.doc.caretRect() ?? undefined,
+                pw: g.w, ph: g.h, gpu: true, texPtr: g.ptr, bind: g.bind,
+                caret: syncCaret(s),
               });
               emitWatchedRects(id, s);
+              emitCaretIfChanged(id, s);
               continue;
             }
             // Render failed — disable vello for the session and deliver
@@ -355,8 +459,10 @@ export function createDocCore(emit: (m: WorkerToUi) => void, gpuHooks?: DocGpuHo
             // re-rasters (full) and republishes the buffer.
             velloRender = null;
             if (s.doc.refreshInto() === 1) emitFrame(id, s);
+            emitCaretIfChanged(id, s);
             continue;
           }
+          emitCaretIfChanged(id, s);
           continue; // clean
         }
         const rc = s.doc.frameInto();
@@ -383,10 +489,10 @@ export function createDocCore(emit: (m: WorkerToUi) => void, gpuHooks?: DocGpuHo
           s.sab = null;
           s.sabU32 = null;
         }
-        if (rc !== -3) continue;
+        if (rc !== -3) { emitCaretIfChanged(id, s); continue; }
       }
       const pixels = s.doc.frame();
-      if (!pixels) continue;
+      if (!pixels) { emitCaretIfChanged(id, s); continue; }
       s.lastFrame = now;
       const rect = s.doc.frameRect();
       const pw = s.doc.width;
@@ -399,14 +505,19 @@ export function createDocCore(emit: (m: WorkerToUi) => void, gpuHooks?: DocGpuHo
           const src = (rect.y + r) * pw * 4 + rect.x * 4;
           tight.set(pixels.subarray(src, src + rect.w * 4), r * rect.w * 4);
         }
-        emit({ type: "frame", id, x: rect.x, y: rect.y, w: rect.w, h: rect.h, pw, ph, pixels: tight.buffer, caret: s.doc.caretRect() ?? undefined });
+        emit({ type: "frame", id, x: rect.x, y: rect.y, w: rect.w, h: rect.h, pw, ph, pixels: tight.buffer, caret: syncCaret(s) });
         emitWatchedRects(id, s);
       } else {
         collectStats(s, pw * ph * 4);
         const copy = pixels.slice();
-        emit({ type: "frame", id, x: 0, y: 0, w: pw, h: ph, pw, ph, pixels: copy.buffer as ArrayBuffer, caret: s.doc.caretRect() ?? undefined });
+        emit({ type: "frame", id, x: 0, y: 0, w: pw, h: ph, pw, ph, pixels: copy.buffer as ArrayBuffer, caret: syncCaret(s) });
         emitWatchedRects(id, s);
       }
+      emitCaretIfChanged(id, s);
+    }
+    if (!anyPending && trimIdleMs > 0 && now - lastTrim >= trimIdleMs) {
+      lastTrim = now;
+      OsrDoc.trimMemory();
     }
     emitStats(now);
   }
@@ -417,11 +528,11 @@ export function createDocCore(emit: (m: WorkerToUi) => void, gpuHooks?: DocGpuHo
       switch (m.type) {
         case "create": {
           const old = docs.get(m.id);
-          if (old?.gpuTex) emit({ type: "texAck", id: m.id, texPtr: old.gpuTex.ptr });
+          if (old) dropGpuTexture(m.id, old);
           old?.doc.destroy();
           if (/float\s*:/.test(m.html)) emit({ type: "error", id: m.id, message: "CSS float hangs Blitz layout — use flex instead" });
           const doc = OsrDoc.create(m.cssW * m.scale, m.cssH * m.scale, m.scale, withCaretCss(m.html));
-          if (!doc) { emit({ type: "error", id: m.id, message: "OsrDoc.create failed" }); return; }
+          if (!doc) { emit({ type: "error", id: m.id, message: osrLoadError() ?? "OsrDoc.create failed" }); return; }
           const s: DocState = {
             doc, scale: m.scale, cssW: m.cssW, cssH: m.cssH,
             maxFps: m.maxFps ?? 0, lastFrame: -1e9,
@@ -429,6 +540,7 @@ export function createDocCore(emit: (m: WorkerToUi) => void, gpuHooks?: DocGpuHo
             smoothWheel: m.smoothWheel === true,
             wheelRx: 0, wheelRy: 0, wheelX: 0, wheelY: 0, wheelT: 0,
             watchSels: [], watchLast: "",
+            caretLast: "", caretCheck: true,
             stats: freshStats(), statsLast: 0,
           };
           docs.set(m.id, s);
@@ -482,7 +594,7 @@ export function createDocCore(emit: (m: WorkerToUi) => void, gpuHooks?: DocGpuHo
               return view
                 ? {
                     view: view as unknown as DocGpuView,
-                    borrowTexture: br.borrowGpuTexture,
+                    importTexture: br.importGpuTexture,
                     velloRender: vello
                       ? (
                           devicePtr: number | bigint,
@@ -503,8 +615,8 @@ export function createDocCore(emit: (m: WorkerToUi) => void, gpuHooks?: DocGpuHo
             .then(attach)
             .then((res) => {
               gpuView = res?.view ?? null;
-              gpuDevicePtr = m.gpu.devicePtr;
-              borrowGpuTexture = res?.borrowTexture ?? null;
+              gpuDevicePtr = res ? m.gpu.devicePtr : 0;
+              importGpuTexture = res?.importTexture ?? null;
               velloRender = res?.velloRender ?? null;
               emit({ type: "gpuReady", ok: !!res });
             })
@@ -512,38 +624,44 @@ export function createDocCore(emit: (m: WorkerToUi) => void, gpuHooks?: DocGpuHo
           break;
         }
         case "gpuDetach": {
-          for (const s of docs.values()) s.gpuTex = null;
+          for (const [id, s] of docs.entries()) dropGpuTexture(id, s);
           gpuView?.detach();
           gpuView = null;
+          importGpuTexture = null;
           velloRender = null;
           gpuDevicePtr = 0;
           emit({ type: "gpuDetached" });
           break;
         }
         case "texBind": {
-          // Bind this doc's host-owned upload target. The ack tells the host
-          // it may destroy the previous texture — the deferred-destroy
-          // window closes once our last write to it can't be in flight.
+          // Bind this doc's worker-owned texture alias. The host cloned its
+          // panel texture before posting, so accepting the bind is only a
+          // bookkeeping/ownership operation — no host handle lifetime race.
           const s = docs.get(m.id);
-          if (!s) break;
-          // No SAB scratch means frameInto can't raster — the doc only
-          // emits legacy pixels frames, so a borrow would never be used.
-          if (!s.sabU32) break;
-          if (!gpuView || !borrowGpuTexture) break;
+          if (!s) { discardTexBind(m.id, m); break; }
+          // A true duplicate reposts the same bind serial; it is already
+          // owned here and must not be destroyed as a stale replacement.
+          if (s.gpuTex && s.gpuTex.bind === m.bind) break;
+          // No SAB scratch means frameInto can't raster, and without the
+          // shared-device view the alias can never be written. Release the
+          // transferred ownership and tell the host the bind was rejected.
+          if (!s.sabU32 || !gpuView || !importGpuTexture) {
+            discardTexBind(m.id, m);
+            break;
+          }
           try {
-            if (s.gpuTex) emit({ type: "texAck", id: m.id, texPtr: s.gpuTex.ptr });
-            s.gpuTex = {
-              ptr: m.texPtr, w: m.w, h: m.h,
-              tex: borrowGpuTexture(m.texPtr, {
-                width: m.w, height: m.h, format: m.format as GPUTextureFormat,
-              }),
-            };
+            const tex = importGpuTexture(m.texPtr, {
+              width: m.w, height: m.h, format: m.format as GPUTextureFormat,
+            });
+            if (!tex) throw new Error("texture alias import returned null");
+            dropGpuTexture(m.id, s);
+            s.gpuTex = { ptr: m.texPtr, bind: m.bind, w: m.w, h: m.h, tex };
             // Push the retained pixels into the fresh texture so the panel
             // doesn't blank while waiting for the next repaint.
             if (s.sabU32 && s.doc.refreshInto() === 1) emitFrame(m.id, s);
           } catch {
-            s.gpuTex = null;
-            // Borrow failed — the host believes we're bound, so re-arm the
+            dropGpuTexture(m.id, s, false);
+            // Import failed — the host believes we're bound, so re-arm the
             // SAB channel or the panel goes black.
             if (s.sab) emit({ type: "bind", id: m.id, buf: s.sab, gpuFallback: true });
           }
@@ -562,7 +680,7 @@ export function createDocCore(emit: (m: WorkerToUi) => void, gpuHooks?: DocGpuHo
         }
         case "destroy": {
           const s = docs.get(m.id);
-          if (s?.gpuTex) emit({ type: "texAck", id: m.id, texPtr: s.gpuTex.ptr });
+          if (s) dropGpuTexture(m.id, s);
           s?.doc.destroy();
           docs.delete(m.id);
           break;
@@ -710,6 +828,10 @@ export function createDocCore(emit: (m: WorkerToUi) => void, gpuHooks?: DocGpuHo
     } catch (err) {
       emit({ type: "error", message: `${m.type}${"id" in m ? ` ${(m as { id?: string }).id}` : ""}: ${String(err)}` });
     }
+    if (m.type === "input" || m.type === "mutate" || m.type === "setHtml" || m.type === "resize" || m.type === "create") {
+      const s = docs.get(m.id);
+      if (s) s.caretCheck = true;
+    }
     pump();
   }
 
@@ -739,9 +861,12 @@ export function createDocCore(emit: (m: WorkerToUi) => void, gpuHooks?: DocGpuHo
       destroyed = true;
       clearInterval(timer);
       if (memStatsTimer) clearInterval(memStatsTimer);
+      for (const [id, s] of docs.entries()) {
+        dropGpuTexture(id, s, false);
+        s.doc.destroy();
+      }
       gpuView?.detach();
       gpuView = null;
-      for (const s of docs.values()) s.doc.destroy();
       docs.clear();
     },
   };

@@ -8,14 +8,18 @@
 //! platform side imports via `Encoding::append` and renders with its own
 //! `vello::Renderer` on the real device. Both sides pin `vello_encoding
 //! 0.11`, so the `Encoding` type resolves identically on each end of the raw
-//! pointer; `dd_osr_vello_enc_abi` exports its size/alignment so the platform
-//! side can refuse (and the JS side falls back to CPU raster) on any drift.
+//! pointer; `dd_osr_vello_enc_abi` exports a layout fingerprint so the
+//! platform side can refuse (and the JS side falls back to CPU raster) on any
+//! drift. Independently-built cdylibs are not ABI-compatible merely because
+//! they pin the same vello_encoding version — Rust may lay out nested
+//! repr(Rust) types differently while leaving the outer type's size/alignment
+//! unchanged.
 //!
 //! The painter is the anyrender_vello 0.14 `VelloScenePainter` retargeted at
 //! `vello 0.11` (identical Scene API), minus the custom-texture resource
 //! plumbing the OSR pipeline never uses.
 
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use anyrender::{Filter, NormalizedCoord, Paint, PaintRef, PaintScene, RenderContext};
 // Named via vello's re-exports so the impl signatures land on the exact
@@ -23,6 +27,13 @@ use anyrender::{Filter, NormalizedCoord, Paint, PaintRef, PaintScene, RenderCont
 // crates.io versions — cargo unifies them).
 use vello::kurbo::{Affine, Rect, Shape, Stroke};
 use vello::peniko::{BlendMode, BrushRef, Color, Fill, FontData, StyleRef};
+
+mod encoding_abi_probe {
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../../../../native-shared/vello_encoding_abi_probe.rs"
+    ));
+}
 
 /// anyrender 0.13 `PaintScene` impl that encodes into a `vello::Scene`.
 /// Custom/registered paint resources degrade to transparent — the OSR doc
@@ -40,6 +51,7 @@ impl PaintScene for VelloScenePainter<'_> {
 
     fn push_layer(
         &mut self,
+        fill: Fill,
         blend: impl Into<BlendMode>,
         alpha: f32,
         transform: Affine,
@@ -47,12 +59,11 @@ impl PaintScene for VelloScenePainter<'_> {
         _filter: Option<Arc<Filter>>,
         _backdrop_filter: Option<Arc<Filter>>,
     ) {
-        self.inner
-            .push_layer(Fill::NonZero, blend, alpha, transform, clip);
+        self.inner.push_layer(fill, blend, alpha, transform, clip);
     }
 
-    fn push_clip_layer(&mut self, transform: Affine, clip: &impl Shape) {
-        self.inner.push_clip_layer(Fill::NonZero, transform, clip);
+    fn push_clip_layer(&mut self, fill: Fill, transform: Affine, clip: &impl Shape) {
+        self.inner.push_clip_layer(fill, transform, clip);
     }
 
     fn pop_layer(&mut self) {
@@ -111,9 +122,9 @@ impl PaintScene for VelloScenePainter<'_> {
             .font_size(font_size)
             .hint(hint)
             .normalized_coords(normalized_coords)
-            .font_embolden(vello::FontEmbolden::new(
-                vello::kurbo::Diagonal2::new(embolden.x, embolden.y),
-            ))
+            .font_embolden(vello::FontEmbolden::new(vello::kurbo::Diagonal2::new(
+                embolden.x, embolden.y,
+            )))
             .brush(paint.into())
             .brush_alpha(brush_alpha)
             .transform(transform)
@@ -141,10 +152,12 @@ impl PaintScene for VelloScenePainter<'_> {
     }
 }
 
-/// `size_of<Encoding>() << 8 | align_of<Encoding>()` — the platform side
-/// compares this against its own `vello_encoding::Encoding` layout before
-/// dereferencing the pointer `dd_osr_frame_vello` hands out.
+/// Fingerprint of this cdylib's vello/peniko/rust-layout decisions. The
+/// platform side compares it against its own fingerprint before dereferencing
+/// the pointer `dd_osr_frame_vello` hands out.
+static VELLO_ENCODING_ABI: LazyLock<u64> =
+    LazyLock::new(encoding_abi_probe::vello_encoding_abi_fingerprint);
+
 pub(crate) fn enc_abi() -> u64 {
-    (std::mem::size_of::<vello_encoding::Encoding>() as u64) << 8
-        | (std::mem::align_of::<vello_encoding::Encoding>() as u64)
+    *VELLO_ENCODING_ABI
 }

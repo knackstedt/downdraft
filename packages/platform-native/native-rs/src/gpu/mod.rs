@@ -230,8 +230,8 @@ fn report_tick(insts: &[(usize, Instance)]) {
                 r.num_allocated, r.num_kept_from_user, r.num_released_from_user
             )
         };
-        eprintln!(
-            "[wgpu-report] surfaces={} textures={} views={} bindgroups={} cmdbuf={} buffers={} devices={} queues={}",
+        downdraft_native_log::dd_log!(debug, "gpu-report",
+            "surfaces={} textures={} views={} bindgroups={} cmdbuf={} buffers={} devices={} queues={}",
             f(&rep.surfaces), f(&h.textures), f(&h.texture_views), f(&h.bind_groups),
             f(&h.command_buffers), f(&h.buffers), f(&h.devices), f(&h.queues),
         );
@@ -258,12 +258,18 @@ fn block_on_gpu<F: Future>(fut: F) -> Option<F::Output> {
         let elapsed = start.elapsed();
         if !warned && elapsed > std::time::Duration::from_secs(2) {
             warned = true;
-            eprintln!(
-                "[wgpu_shim] GPU future not resolving after 2s — device hung or callback dropped"
+            downdraft_native_log::dd_log!(
+                warn,
+                "gpu",
+                "GPU future not resolving after 2s — device hung or callback dropped"
             );
         }
         if elapsed > std::time::Duration::from_secs(15) {
-            eprintln!("[wgpu_shim] block_on_gpu timed out after 15s — returning failure to caller");
+            downdraft_native_log::dd_log!(
+                error,
+                "gpu",
+                "block_on_gpu timed out after 15s — returning failure to caller"
+            );
             return None;
         }
         // Same pacing as pump_until — spin fast for µs-scale resolves, then
@@ -293,10 +299,18 @@ fn pump_until<T>(rx: &std::sync::mpsc::Receiver<T>) -> Option<T> {
         let elapsed = start.elapsed();
         if !warned && elapsed > std::time::Duration::from_secs(2) {
             warned = true;
-            eprintln!("[wgpu_shim] GPU callback not delivered after 2s — device may be lost or the queue hung");
+            downdraft_native_log::dd_log!(
+                warn,
+                "gpu",
+                "GPU callback not delivered after 2s — device may be lost or the queue hung"
+            );
         }
         if elapsed > std::time::Duration::from_secs(15) {
-            eprintln!("[wgpu_shim] pump_until timed out after 15s — returning failure to caller");
+            downdraft_native_log::dd_log!(
+                error,
+                "gpu",
+                "pump_until timed out after 15s — returning failure to caller"
+            );
             return None;
         }
         // Spin fast at first (maps normally complete in µs), then fall back to
@@ -323,7 +337,7 @@ fn log_uncaptured(err: Error) {
         seen.clear();
     }
     if seen.insert(h) {
-        eprintln!("[wgpu] uncaptured error: {msg}");
+        downdraft_native_log::dd_log!(error, "gpu", "uncaptured error: {msg}");
     }
 }
 
@@ -340,6 +354,189 @@ fn backend_selector(id: i32) -> Option<Backends> {
         3 => Some(Backends::METAL),
         4 => Some(Backends::DX12),
         _ => None,
+    }
+}
+
+// ── Wayland output-GPU detection (Linux hybrid graphics) ──
+//
+// KWin and other Wayland compositors can fail to import dmabufs produced by
+// a GPU other than the one driving the session's outputs. wgpu's power
+// preference is only a device-class sort — it does not know which DRM card
+// owns the connected connectors — so on hybrid AMD/NVIDIA hosts a nominal
+// low-power (or badly ordered) pick can present once, poison the Wayland
+// connection with "importing the supplied dmabufs failed", and leave every
+// later surface capability query empty. sysfs tells us which PCI device
+// drives the connected outputs. The surface-aware adapter path below uses
+// that exact vendor/device pair for low-power/default requests, and for
+// high-performance requests when the output adapter is itself discrete;
+// dGPU rendering behind an iGPU compositor is valid PRIME offload and is
+// never downgraded by this override.
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DrmCardProbe {
+    vendor: u32,
+    device: u32,
+    connected_output: bool,
+}
+
+/// Pick the single unambiguous GPU model driving every connected output.
+/// Returns None when no output is connected, outputs span multiple cards, or
+/// another card of the same model exists (vendor+device can't disambiguate
+/// identical adapters in wgpu's AdapterInfo).
+#[cfg(target_os = "linux")]
+fn single_output_gpu_model(cards: &[DrmCardProbe]) -> Option<(u32, u32)> {
+    let outputs: Vec<DrmCardProbe> = cards
+        .iter()
+        .copied()
+        .filter(|c| c.connected_output)
+        .collect();
+    if outputs.len() != 1 {
+        return None;
+    }
+    let out = outputs[0];
+    let duplicate_model = cards
+        .iter()
+        .any(|c| !c.connected_output && c.vendor == out.vendor && c.device == out.device);
+    (!duplicate_model).then_some((out.vendor, out.device))
+}
+
+/// Whether the output-GPU override may win for this adapter. Low-power and
+/// unordered requests always follow the output (they would otherwise prefer
+/// the iGPU even on a dGPU-composited desktop). High-performance requests
+/// follow only another discrete GPU — never demote valid PRIME offload back
+/// onto an integrated output adapter.
+#[cfg(target_os = "linux")]
+fn follow_output_adapter(preference: PowerPreference, device_type: DeviceType) -> bool {
+    !matches!(preference, PowerPreference::HighPerformance)
+        || device_type == DeviceType::DiscreteGpu
+}
+
+#[cfg(target_os = "linux")]
+fn read_hex_id(path: &std::path::Path) -> Option<u32> {
+    let s = std::fs::read_to_string(path).ok()?;
+    u32::from_str_radix(s.trim().trim_start_matches("0x"), 16).ok()
+}
+
+/// Probe /sys/class/drm for PCI cards and whether at least one of their
+/// connectors is connected. Writeback connectors never report connected, so
+/// they naturally don't count as displays.
+#[cfg(target_os = "linux")]
+fn probe_drm_cards() -> Vec<DrmCardProbe> {
+    let mut out = Vec::new();
+    let Ok(entries) = std::fs::read_dir("/sys/class/drm") else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if !name.starts_with("card") || !name[4..].chars().all(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        let card = entry.path();
+        let device_dir = card.join("device");
+        let (Some(vendor), Some(device)) = (
+            read_hex_id(&device_dir.join("vendor")),
+            read_hex_id(&device_dir.join("device")),
+        ) else {
+            continue;
+        };
+        let connected_output = std::fs::read_dir(&card).is_ok_and(|connectors| {
+            connectors.flatten().any(|connector| {
+                std::fs::read_to_string(connector.path().join("status"))
+                    .is_ok_and(|status| status.trim() == "connected")
+            })
+        });
+        out.push(DrmCardProbe {
+            vendor,
+            device,
+            connected_output,
+        });
+    }
+    out
+}
+
+/// The compositor GPU model for a native Wayland session, when sysfs makes it
+/// unambiguous. An explicit X11 winit backend opt-out disables the override —
+/// the cross-GPU dmabuf import failure is specific to direct Wayland
+/// presentation.
+#[cfg(target_os = "linux")]
+fn wayland_output_gpu_model() -> Option<(u32, u32)> {
+    if std::env::var_os("WAYLAND_DISPLAY").is_none() {
+        return None;
+    }
+    if std::env::var("WINIT_UNIX_BACKEND").is_ok_and(|v| v.eq_ignore_ascii_case("x11")) {
+        return None;
+    }
+    single_output_gpu_model(&probe_drm_cards())
+}
+
+/// ICD base names for a PCI vendor id — the same names the sysfs filter
+/// below uses. Unknown vendors return None (never make a narrowing decision
+/// for hardware the filter doesn't understand).
+#[cfg(target_os = "linux")]
+fn icds_for_pci_vendor(vendor: u32) -> Option<&'static [&'static str]> {
+    Some(match vendor {
+        0x10de => &["nvidia_icd"],
+        0x1002 => &["radeon_icd"],
+        0x8086 => &["intel_icd", "intel_hasvk_icd"],
+        _ => return None,
+    })
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod output_gpu_tests {
+    use super::{follow_output_adapter, single_output_gpu_model, DrmCardProbe};
+    use wgpu::{DeviceType, PowerPreference};
+
+    fn card(vendor: u32, device: u32, connected_output: bool) -> DrmCardProbe {
+        DrmCardProbe {
+            vendor,
+            device,
+            connected_output,
+        }
+    }
+
+    #[test]
+    fn single_connected_output_card_wins() {
+        let cards = [card(0x1002, 0x13c0, false), card(0x10de, 0x2204, true)];
+        assert_eq!(single_output_gpu_model(&cards), Some((0x10de, 0x2204)));
+    }
+
+    #[test]
+    fn outputs_spanning_cards_are_ambiguous() {
+        let cards = [card(0x1002, 0x13c0, true), card(0x10de, 0x2204, true)];
+        assert_eq!(single_output_gpu_model(&cards), None);
+    }
+
+    #[test]
+    fn duplicate_output_model_is_ambiguous() {
+        let cards = [
+            card(0x10de, 0x2204, false),
+            card(0x10de, 0x2204, true),
+            card(0x1002, 0x13c0, false),
+        ];
+        assert_eq!(single_output_gpu_model(&cards), None);
+    }
+
+    #[test]
+    fn high_performance_never_downgrades_to_an_integrated_output_gpu() {
+        assert!(!follow_output_adapter(
+            PowerPreference::HighPerformance,
+            DeviceType::IntegratedGpu
+        ));
+        assert!(follow_output_adapter(
+            PowerPreference::HighPerformance,
+            DeviceType::DiscreteGpu
+        ));
+        assert!(follow_output_adapter(
+            PowerPreference::LowPower,
+            DeviceType::IntegratedGpu
+        ));
+        assert!(follow_output_adapter(
+            PowerPreference::None,
+            DeviceType::IntegratedGpu
+        ));
     }
 }
 
@@ -381,6 +578,52 @@ pub extern "C" fn wgpu_shim_set_icd_allowlist(ptr: *const u8, len: usize) {
     });
 }
 
+#[cfg(target_os = "linux")]
+static VULKAN_ICD_ENV_LOCK: Mutex<()> = Mutex::new(());
+
+/// Process-environment scope for the Vulkan ICD filter. The loader consults
+/// VK_DRIVER_FILES/VK_ICD_FILENAMES only while vkCreateInstance enumerates
+/// drivers, but the variables are process-global: leaving them installed
+/// leaks wgpu's hardware-specific narrowing into unrelated embedders in the
+/// same process (notably CEF/Chromium, which must remain free to select its
+/// bundled SwiftShader ICD). Serialize instance creation, snapshot the
+/// caller's environment, and restore it as soon as the instance exists.
+#[cfg(target_os = "linux")]
+struct ScopedVulkanIcdEnv {
+    _lock: std::sync::MutexGuard<'static, ()>,
+    driver_files: Option<std::ffi::OsString>,
+    icd_filenames: Option<std::ffi::OsString>,
+}
+
+#[cfg(target_os = "linux")]
+impl ScopedVulkanIcdEnv {
+    fn new(include_software: bool) -> Self {
+        let lock = VULKAN_ICD_ENV_LOCK.lock().unwrap();
+        let driver_files = std::env::var_os("VK_DRIVER_FILES");
+        let icd_filenames = std::env::var_os("VK_ICD_FILENAMES");
+        apply_vulkan_icd_filter(include_software);
+        Self {
+            _lock: lock,
+            driver_files,
+            icd_filenames,
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for ScopedVulkanIcdEnv {
+    fn drop(&mut self) {
+        match &self.driver_files {
+            Some(v) => std::env::set_var("VK_DRIVER_FILES", v),
+            None => std::env::remove_var("VK_DRIVER_FILES"),
+        }
+        match &self.icd_filenames {
+            Some(v) => std::env::set_var("VK_ICD_FILENAMES", v),
+            None => std::env::remove_var("VK_ICD_FILENAMES"),
+        }
+    }
+}
+
 /// Restrict the Vulkan loader's ICD set to drivers that can plausibly serve
 /// this machine. The loader enumerates every /usr/share/vulkan/icd.d entry at
 /// vkCreateInstance — on a typical distro that's 8-12 vendor drivers (radv,
@@ -408,14 +651,13 @@ pub extern "C" fn wgpu_shim_set_icd_allowlist(ptr: *const u8, len: usize) {
 fn apply_vulkan_icd_filter(include_software: bool) {
     use std::collections::BTreeSet;
 
-    // VK_DRIVER_FILES / VK_ICD_FILENAMES are set by this filter — a set env
-    // only blocks us when the USER set it (the software tier's second
-    // instance must be able to widen the list the primary instance wrote).
-    static ICD_ENV_OURS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    // A pre-existing loader configuration always wins. Because the scoped
+    // guard restores whatever this filter writes, any value visible here is
+    // the embedder's own configuration rather than a leak from an earlier
+    // downdraft instance.
     if std::env::var_os("VK_ADD_DRIVER_FILES").is_some()
-        || (!ICD_ENV_OURS.load(Ordering::Relaxed)
-            && (std::env::var_os("VK_DRIVER_FILES").is_some()
-                || std::env::var_os("VK_ICD_FILENAMES").is_some()))
+        || std::env::var_os("VK_DRIVER_FILES").is_some()
+        || std::env::var_os("VK_ICD_FILENAMES").is_some()
     {
         return;
     }
@@ -433,7 +675,6 @@ fn apply_vulkan_icd_filter(include_software: bool) {
         };
         std::env::set_var("VK_DRIVER_FILES", &list);
         std::env::set_var("VK_ICD_FILENAMES", &list); // pre-1.3.234 loaders
-        ICD_ENV_OURS.store(true, Ordering::Relaxed);
         return;
     }
 
@@ -485,16 +726,33 @@ fn apply_vulkan_icd_filter(include_software: bool) {
     }
     // Host-pinned narrowing: keep only the allowlisted ICDs, but never let
     // the pin empty the set — the pinned hardware may be gone, and full
-    // enumeration is the correct fallback, not "no adapters at all".
+    // enumeration is the correct fallback, not "no adapters at all". On
+    // Wayland the pin must also never hide the GPU driving the session's
+    // outputs: gpu-state.json records whichever adapter last reached
+    // requestDevice, and a pre-upgrade boot may have recorded the wrong
+    // hybrid-GPU half. Trusting that pin again would deterministically wedge
+    // every later boot behind the compositor's dmabuf import failure.
+    let output_icds =
+        wayland_output_gpu_model().and_then(|(vendor, _)| icds_for_pci_vendor(vendor));
     if let Ok(g) = ICD_ALLOWLIST.lock() {
         if let Some(allow) = g.as_ref() {
-            let kept: BTreeSet<&'static str> = want
-                .iter()
-                .filter(|icd| allow.iter().any(|a| a == *icd))
-                .copied()
-                .collect();
-            if !kept.is_empty() {
-                want = kept;
+            let hides_output_gpu = output_icds
+                .is_some_and(|icds| !icds.iter().any(|icd| allow.iter().any(|a| a == icd)));
+            if hides_output_gpu {
+                downdraft_native_log::dd_log!(
+                    warn,
+                    "gpu",
+                    "ignoring sticky ICD allowlist {allow:?} — it hides the Wayland output GPU"
+                );
+            } else {
+                let kept: BTreeSet<&'static str> = want
+                    .iter()
+                    .filter(|icd| allow.iter().any(|a| a == *icd))
+                    .copied()
+                    .collect();
+                if !kept.is_empty() {
+                    want = kept;
+                }
             }
         }
     }
@@ -522,7 +780,6 @@ fn apply_vulkan_icd_filter(include_software: bool) {
     let list = files.join(":");
     std::env::set_var("VK_DRIVER_FILES", &list);
     std::env::set_var("VK_ICD_FILENAMES", &list); // pre-1.3.234 loaders
-    ICD_ENV_OURS.store(true, Ordering::Relaxed);
 }
 
 /// backend_id flag bits for wgpu_shim_create_instance_ex (low byte is the
@@ -553,10 +810,11 @@ pub extern "C" fn wgpu_shim_create_instance_ex(backend_id: i32) -> Handle {
             // explicit _ex selector, so nothing needs GL on the primary path.
             desc.backends = Backends::PRIMARY;
         }
-        if desc.backends.contains(Backends::VULKAN) {
-            #[cfg(target_os = "linux")]
-            apply_vulkan_icd_filter(_include_software);
-        }
+        #[cfg(target_os = "linux")]
+        let _vulkan_icd_env = desc
+            .backends
+            .contains(Backends::VULKAN)
+            .then(|| ScopedVulkanIcdEnv::new(_include_software));
         // wgpu's GLES backend cannot present on Wayland without the
         // platform display handle (the EGL platform display comes from it).
         // GPU instances are created before the first window — the pump
@@ -577,7 +835,11 @@ pub extern "C" fn wgpu_shim_create_instance_ex(backend_id: i32) -> Handle {
             .unwrap()
             .push((handle as usize, instance));
         if G_INSTANCES.lock().unwrap().len() > 1 {
-            eprintln!("[wgpu_shim] WARNING: second wgpu instance created — instances share the process-global pump; release the first before creating another");
+            downdraft_native_log::dd_log!(
+                warn,
+                "gpu",
+                "second wgpu instance created — instances share the process-global pump; release the first before creating another"
+            );
         }
         handle
     })
@@ -608,11 +870,106 @@ fn do_request_adapter(instance: &Instance, power_preference: i32, force_fallback
     match block_on_gpu(instance.request_adapter(&options)) {
         Some(Ok(adapter)) => boxed(adapter),
         Some(Err(e)) => {
-            eprintln!("[wgpu_shim] adapter request failed: {e}");
+            downdraft_native_log::dd_log!(error, "gpu", "adapter request failed: {e}");
             ptr::null_mut()
         }
         None => {
-            eprintln!("[wgpu_shim] adapter request timed out");
+            downdraft_native_log::dd_log!(error, "gpu", "adapter request timed out");
+            ptr::null_mut()
+        }
+    }
+}
+
+/// Surface-aware adapter request used by host boots. Besides passing the
+/// surface into wgpu's compatibility filter (the raw request path cannot
+/// prove presentability), Linux/Wayland hybrid graphics gets an exact
+/// output-GPU override: when sysfs says one unambiguous PCI model drives
+/// every connected output, pick that adapter out of the enumeration before
+/// the power-preference sort can choose a GPU whose dmabufs the compositor
+/// cannot import. High-performance requests follow the output adapter only
+/// when it is itself discrete, so valid dGPU offload behind an iGPU-driven
+/// panel is never downgraded. If the output adapter is absent (an explicit
+/// ICD pin, driver loss, or incompatible surface) the normal wgpu request
+/// ordering remains the fallback.
+fn do_request_adapter_for_surface(
+    instance: &Instance,
+    surface_handle: Handle,
+    power_preference: i32,
+    force_fallback: bool,
+) -> Handle {
+    let force = force_fallback || force_fallback_adapter();
+    let preference = enums::power_preference(power_preference as u32);
+    if surface_handle.is_null() {
+        return do_request_adapter(instance, power_preference, force);
+    }
+
+    // Hold the live-set lock across the request. wgpu::Surface is not Clone
+    // (unlike most wgpu handles), while release_surface removes the handle
+    // under this same lock before dropping its Box. That closes the
+    // async-request/window-teardown race without changing the surface's
+    // ownership model.
+    let live = G_LIVE_SURFACES.lock().unwrap();
+    if !live.contains(&(surface_handle as usize)) {
+        drop(live);
+        return do_request_adapter(instance, power_preference, force);
+    }
+    let surface = unsafe { obj::<Surface>(surface_handle) };
+
+    // High-performance requests may follow the output only to another
+    // discrete GPU. On a hybrid laptop whose panel/compositor is on the
+    // iGPU, rendering on the dGPU is valid PRIME offload and must not be
+    // overridden back onto the output GPU. Low-power/default ordering needs
+    // no such device-class guard: wgpu actively prefers the iGPU even when
+    // the desktop's outputs (and usually its compositor) belong to the dGPU
+    // — the direction whose dmabufs NVIDIA-composited KWin sessions reject.
+    #[cfg(target_os = "linux")]
+    if !force {
+        if let Some((vendor, device)) = wayland_output_gpu_model() {
+            if let Some(adapters) = block_on_gpu(instance.enumerate_adapters(Backends::all())) {
+                let chosen = adapters.into_iter().find(|adapter| {
+                    let info = adapter.get_info();
+                    info.vendor == vendor
+                        && info.device == device
+                        && !surface.get_capabilities(adapter).formats.is_empty()
+                });
+                if let Some(adapter) = chosen {
+                    let info = adapter.get_info();
+                    if follow_output_adapter(preference, info.device_type) {
+                        downdraft_native_log::dd_log!(
+                            debug,
+                            "gpu",
+                            "Wayland output adapter: {} ({vendor:#x}:{device:#x})",
+                            info.name
+                        );
+                        return boxed(adapter);
+                    }
+                }
+            }
+        }
+    }
+
+    let options = RequestAdapterOptions {
+        power_preference: preference,
+        force_fallback_adapter: force,
+        compatible_surface: Some(surface),
+        apply_limit_buckets: false,
+    };
+    match block_on_gpu(instance.request_adapter(&options)) {
+        Some(Ok(adapter)) => boxed(adapter),
+        Some(Err(e)) => {
+            downdraft_native_log::dd_log!(
+                error,
+                "gpu",
+                "surface-compatible adapter request failed: {e}"
+            );
+            ptr::null_mut()
+        }
+        None => {
+            downdraft_native_log::dd_log!(
+                error,
+                "gpu",
+                "surface-compatible adapter request timed out"
+            );
             ptr::null_mut()
         }
     }
@@ -632,6 +989,25 @@ pub extern "C" fn wgpu_shim_request_adapter_ex(
     ffi!(ptr::null_mut(), unsafe {
         do_request_adapter(
             obj::<Instance>(instance),
+            power_preference,
+            force_fallback != 0,
+        )
+    })
+}
+
+/// Surface-compatible variant of wgpu_shim_request_adapter_ex. Optional FFI
+/// addition — older JS runtimes simply keep using the surface-less export.
+#[no_mangle]
+pub extern "C" fn wgpu_shim_request_adapter_for_surface(
+    instance: Handle,
+    surface: Handle,
+    power_preference: i32,
+    force_fallback: i32,
+) -> Handle {
+    ffi!(ptr::null_mut(), unsafe {
+        do_request_adapter_for_surface(
+            obj::<Instance>(instance),
+            surface,
             power_preference,
             force_fallback != 0,
         )
@@ -736,7 +1112,11 @@ fn finish_device_request(
             let lost = std::sync::Arc::new(Mutex::new(None));
             let lost_cb = lost.clone();
             device.set_device_lost_callback(move |reason, msg| {
-                eprintln!("[wgpu_shim] device lost (reason={reason:?}): {msg}");
+                downdraft_native_log::dd_log!(
+                    error,
+                    "gpu",
+                    "device lost (reason={reason:?}): {msg}"
+                );
                 *lost_cb.lock().unwrap() = Some((enums::device_lost_reason(reason), msg));
             });
             device.on_uncaptured_error(std::sync::Arc::new(log_uncaptured));
@@ -752,11 +1132,11 @@ fn finish_device_request(
             h
         }
         Some(Err(e)) => {
-            eprintln!("[wgpu_shim] device request failed: {e}");
+            downdraft_native_log::dd_log!(error, "gpu", "device request failed: {e}");
             ptr::null_mut()
         }
         None => {
-            eprintln!("[wgpu_shim] device request timed out");
+            downdraft_native_log::dd_log!(error, "gpu", "device request timed out");
             ptr::null_mut()
         }
     }
@@ -833,6 +1213,32 @@ pub extern "C" fn wgpu_shim_request_adapter_async_ex(
         let instance = obj::<Instance>(instance).clone();
         let force_fallback = force_fallback != 0;
         spawn_op(move || do_request_adapter(&instance, power_preference, force_fallback))
+    })
+}
+
+/// Async surface-compatible adapter request. The surface handle travels as
+/// usize because raw pointers are !Send; do_request_adapter_for_surface
+/// revalidates it under G_LIVE_SURFACES before dereferencing and holds that
+/// lock for the request so release_surface cannot free it mid-use.
+#[no_mangle]
+pub extern "C" fn wgpu_shim_request_adapter_for_surface_async(
+    instance: Handle,
+    surface: Handle,
+    power_preference: i32,
+    force_fallback: i32,
+) -> u64 {
+    ffi!(0, unsafe {
+        let instance = obj::<Instance>(instance).clone();
+        let surface = surface as usize;
+        let force_fallback = force_fallback != 0;
+        spawn_op(move || {
+            do_request_adapter_for_surface(
+                &instance,
+                surface as Handle,
+                power_preference,
+                force_fallback,
+            )
+        })
     })
 }
 
@@ -1065,8 +1471,10 @@ pub extern "C" fn wgpu_shim_create_shader_module(device: Handle, wgsl: *const c_
         // (and cryptically) at first pipeline use — report them here where
         // the failing source is still in hand.
         match wgpu::naga::front::wgsl::parse_str(&code) {
-            Err(e) => eprintln!(
-                "[wgpu_shim] shader parse error: {}\n--- source head ---\n{}\n---",
+            Err(e) => downdraft_native_log::dd_log!(
+                error,
+                "gpu",
+                "shader parse error: {}\n--- source head ---\n{}\n---",
                 e.emit_to_string_with_path(&code, "shader.wgsl"),
                 &code[..code.len().min(300)]
             ),
@@ -1076,8 +1484,10 @@ pub extern "C" fn wgpu_shim_create_shader_module(device: Handle, wgsl: *const c_
                     wgpu::naga::valid::Capabilities::all(),
                 );
                 if let Err(e) = v.validate(&m) {
-                    eprintln!(
-                        "[wgpu_shim] shader validation error: {}\n--- source head ---\n{}\n---",
+                    downdraft_native_log::dd_log!(
+                        error,
+                        "gpu",
+                        "shader validation error: {}\n--- source head ---\n{}\n---",
                         e.emit_to_string_with_path(&code, "shader.wgsl"),
                         &code[..code.len().min(300)]
                     );
@@ -1104,6 +1514,21 @@ pub extern "C" fn wgpu_shim_shader_get_compilation_info(_shader: Handle) -> *mut
 
 // ── Textures ──
 
+/// Clone a texture handle into a new, independently owned box. wgpu textures
+/// are Arc-backed aliases, so this shares the same underlying texture — it
+/// does not allocate or copy GPU storage. Cross-thread consumers must receive
+/// this owning alias rather than borrowing the creator's raw box: the creator
+/// may then release its handle at any time without invalidating the consumer.
+#[no_mangle]
+pub extern "C" fn wgpu_shim_clone_texture(texture: Handle) -> Handle {
+    ffi!(ptr::null_mut(), unsafe {
+        if texture.is_null() {
+            return ptr::null_mut();
+        }
+        boxed(obj::<Texture>(texture).clone())
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 #[no_mangle]
 pub extern "C" fn wgpu_shim_create_texture(
@@ -1121,7 +1546,11 @@ pub extern "C" fn wgpu_shim_create_texture(
 ) -> Handle {
     ffi!(ptr::null_mut(), unsafe {
         let Some(format) = enums::texture_format(format) else {
-            eprintln!("[wgpu_shim] create_texture: invalid texture format 0x{format:x}");
+            downdraft_native_log::dd_log!(
+                error,
+                "gpu",
+                "create_texture: invalid texture format 0x{format:x}"
+            );
             return ptr::null_mut();
         };
         let mut vf = Vec::new();
@@ -1131,8 +1560,10 @@ pub extern "C" fn wgpu_shim_create_texture(
                 match enums::texture_format(f) {
                     Some(f) => vf.push(f),
                     None => {
-                        eprintln!(
-                            "[wgpu_shim] create_texture: invalid view format 0x{f:x} at index {i}"
+                        downdraft_native_log::dd_log!(
+                            error,
+                            "gpu",
+                            "create_texture: invalid view format 0x{f:x} at index {i}"
                         );
                         return ptr::null_mut();
                     }
@@ -1179,7 +1610,11 @@ pub extern "C" fn wgpu_shim_texture_create_view(
             match enums::texture_format(format) {
                 Some(f) => Some(f),
                 None => {
-                    eprintln!("[wgpu_shim] texture_create_view: invalid format 0x{format:x}");
+                    downdraft_native_log::dd_log!(
+                        error,
+                        "gpu",
+                        "texture_create_view: invalid format 0x{format:x}"
+                    );
                     return ptr::null_mut();
                 }
             }
@@ -1415,8 +1850,8 @@ pub extern "C" fn wgpu_shim_create_bind_group_layout(
             let e = &flat[i * 11..];
             let ty = if e[6] != 0 {
                 let Some(format) = enums::texture_format(e[7]) else {
-                    eprintln!(
-                        "[wgpu_shim] create_bind_group_layout: invalid storage texture format 0x{:x} (binding {})",
+                    downdraft_native_log::dd_log!(error, "gpu",
+                        "create_bind_group_layout: invalid storage texture format 0x{:x} (binding {})",
                         e[7], e[0]
                     );
                     return ptr::null_mut();
@@ -2068,8 +2503,10 @@ fn build_render_pipeline(d: &OwnedRenderPipelineDesc) -> Handle {
             for i in 0..nt {
                 let t = &d.color_targets[i * 9..];
                 let Some(format) = enums::texture_format(t[0]) else {
-                    eprintln!(
-                        "[wgpu_shim] create_render_pipeline: invalid color target format 0x{:x} at index {i}",
+                    downdraft_native_log::dd_log!(
+                        error,
+                        "gpu",
+                        "create_render_pipeline: invalid color target format 0x{:x} at index {i}",
                         t[0]
                     );
                     return ptr::null_mut();
@@ -2112,8 +2549,10 @@ fn build_render_pipeline(d: &OwnedRenderPipelineDesc) -> Handle {
     let depth_stencil_state = match &d.depth_stencil {
         Some(ds) if ds[0] != 0 => {
             let Some(format) = enums::texture_format(ds[0]) else {
-                eprintln!(
-                    "[wgpu_shim] create_render_pipeline: invalid depth format 0x{:x}",
+                downdraft_native_log::dd_log!(
+                    error,
+                    "gpu",
+                    "create_render_pipeline: invalid depth format 0x{:x}",
                     ds[0]
                 );
                 return ptr::null_mut();
@@ -2403,8 +2842,10 @@ pub extern "C" fn wgpu_shim_pipeline_cache_init(
                 *shim.pipeline_cache.lock().unwrap() = Some(cache);
                 return 1;
             }
-            eprintln!(
-                "[wgpu] pipeline cache seed rejected (foreign device or corrupt) — starting fresh"
+            downdraft_native_log::dd_log!(
+                warn,
+                "gpu",
+                "pipeline cache seed rejected (foreign device or corrupt) — starting fresh"
             );
             return match try_attach(None) {
                 Some(cache) => {
@@ -3599,7 +4040,7 @@ pub extern "C" fn wgpu_shim_queue_on_submitted_work_done(queue: Handle) {
 /// [`create_surface_for_window`].
 pub(crate) fn create_surface_for_window(
     instance: Handle,
-    window: std::sync::Arc<winit::window::Window>,
+    window: std::sync::Arc<dyn winit::window::Window>,
 ) -> Handle {
     if instance.is_null() {
         return ptr::null_mut();
@@ -3609,7 +4050,11 @@ pub(crate) fn create_surface_for_window(
         use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
         let wh = window.window_handle().map(|h| h.as_raw());
         let dh = window.display_handle().map(|h| h.as_raw());
-        eprintln!("[wgpu_shim] create_surface: window_handle={wh:?} display_handle={dh:?}");
+        downdraft_native_log::dd_log!(
+            debug,
+            "gpu",
+            "create_surface: window_handle={wh:?} display_handle={dh:?}"
+        );
         android_segv_probe::install();
     }
     let instance = unsafe { obj::<Instance>(instance) };
@@ -3620,7 +4065,7 @@ pub(crate) fn create_surface_for_window(
             h
         }
         Err(e) => {
-            eprintln!("[wgpu_shim] surface creation failed: {e}");
+            downdraft_native_log::dd_log!(error, "gpu", "surface creation failed: {e}");
             ptr::null_mut()
         }
     }
@@ -3692,11 +4137,19 @@ pub extern "C" fn wgpu_shim_surface_configure(
 ) {
     ffi!((), unsafe {
         let Some(format) = enums::texture_format(format) else {
-            eprintln!("[wgpu_shim] surface_configure: invalid texture format 0x{format:x}");
+            downdraft_native_log::dd_log!(
+                error,
+                "gpu",
+                "surface_configure: invalid texture format 0x{format:x}"
+            );
             return;
         };
         if !surface_is_live(surface) {
-            eprintln!("[wgpu_shim] surface_configure: stale surface handle {surface:p}");
+            downdraft_native_log::dd_log!(
+                error,
+                "gpu",
+                "surface_configure: stale surface handle {surface:p}"
+            );
             return;
         }
         // Drop any stashed frame first — configure() panics while a
@@ -3715,8 +4168,10 @@ pub extern "C" fn wgpu_shim_surface_configure(
             usage_bits = caps.usages;
         }
         if usage_bits != TextureUsages::from_bits_retain(usage) {
-            eprintln!(
-                "[wgpu_shim] surface_configure: usage {usage:#x} clamped to {:?} by surface caps",
+            downdraft_native_log::dd_log!(
+                warn,
+                "gpu",
+                "surface_configure: usage {usage:#x} clamped to {:?} by surface caps",
                 usage_bits
             );
         }
@@ -3810,7 +4265,11 @@ pub extern "C" fn wgpu_shim_surface_present(surface: Handle) {
                 .cloned();
             match queue {
                 Some(q) => q.present(st),
-                None => eprintln!("[wgpu_shim] surface_present: no queue for surface {surface:p}"),
+                None => downdraft_native_log::dd_log!(
+                    error,
+                    "gpu",
+                    "surface_present: no queue for surface {surface:p}"
+                ),
             }
         }
     });
@@ -3856,11 +4315,15 @@ pub extern "C" fn wgpu_shim_surface_pick_format(
 ) -> u32 {
     ffi!(0, unsafe {
         if adapter.is_null() {
-            eprintln!("[wgpu_shim] surface_pick_format: null adapter");
+            downdraft_native_log::dd_log!(error, "gpu", "surface_pick_format: null adapter");
             return 0;
         }
         if !surface_is_live(surface) {
-            eprintln!("[wgpu_shim] surface_pick_format: stale surface handle {surface:p}");
+            downdraft_native_log::dd_log!(
+                error,
+                "gpu",
+                "surface_pick_format: stale surface handle {surface:p}"
+            );
             return 0;
         }
         let caps = obj::<Surface>(surface).get_capabilities(obj::<Adapter>(adapter));
@@ -3887,7 +4350,11 @@ pub extern "C" fn wgpu_shim_surface_pick_format(
                 for i in 0..count {
                     let code = *candidates.add(i);
                     if enums::texture_format(code).is_some() {
-                        eprintln!("[wgpu_shim] surface_pick_format: empty caps — using first candidate {code}");
+                        downdraft_native_log::dd_log!(
+                            warn,
+                            "gpu",
+                            "surface_pick_format: empty caps — using first candidate {code}"
+                        );
                         return code;
                     }
                 }
@@ -3933,7 +4400,11 @@ pub extern "C" fn wgpu_shim_release_device(p: Handle) {
         // that passes the membership check must not race the drop.
         if !G_LIVE_DEVICES.lock().unwrap().remove(&(p as usize)) {
             if !p.is_null() {
-                eprintln!("[wgpu_shim] release_device: stale or double release {p:p}");
+                downdraft_native_log::dd_log!(
+                    warn,
+                    "gpu",
+                    "release_device: stale or double release {p:p}"
+                );
             }
             return;
         }
@@ -3961,7 +4432,11 @@ pub extern "C" fn wgpu_shim_release_surface(p: Handle) {
         G_SURFACE_QUEUES.lock().unwrap().remove(&(p as usize));
         if !G_LIVE_SURFACES.lock().unwrap().remove(&(p as usize)) {
             if !p.is_null() {
-                eprintln!("[wgpu_shim] release_surface: stale or double release {p:p}");
+                downdraft_native_log::dd_log!(
+                    warn,
+                    "gpu",
+                    "release_surface: stale or double release {p:p}"
+                );
             }
             return;
         }

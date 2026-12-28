@@ -49,11 +49,17 @@ use vello_common::pixmap::Pixmap;
 
 pub mod atlas;
 mod colr;
+#[cfg(feature = "direct")]
+mod direct;
 #[cfg(feature = "freetype")]
 mod ft;
 mod glyph;
 mod interface;
+#[cfg(feature = "mask")]
+mod mask;
 pub mod renderer;
+#[cfg(feature = "swash")]
+mod sw;
 mod util;
 
 pub use atlas::{
@@ -62,7 +68,7 @@ pub use atlas::{
 };
 pub use glyph::{
     AtlasCacher, FontEmbolden, Glyph, GlyphCaches, GlyphColr, GlyphPrepCache, GlyphPrepCacheMut,
-    GlyphRun, GlyphRunBackend, GlyphRunBuilder, GlyphRunRenderer, HintCache, HintKey,
-    NormalizedCoord, OutlineCache,
+    GlyphRenderError, GlyphRun, GlyphRunBackend, GlyphRunBuilder, GlyphRunRenderer,
+    GlyphSkipReason, HintCache, HintKey, NormalizedCoord, OutlineCache, SkippedGlyph,
 };
 pub use interface::{DrawSink, GlyphRenderer};

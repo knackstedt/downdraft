@@ -12,6 +12,7 @@ name = "downdraft_webui_wpe"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+downdraft-native-log = { path = "../../../../../native-shared/logging" }
 downdraft-webui-common = { path = "../native-common" }
 
 [target.'cfg(target_os = "android")'.dependencies]

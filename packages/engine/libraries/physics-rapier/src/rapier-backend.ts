@@ -1,5 +1,5 @@
 import type * as Rapier from "@dimforge/rapier3d-compat";
-import type { BodyDesc, BodyType, CharacterCollisionInfo, CharacterControllerDesc, CharacterControllerHandle, CharacterMoveResult, ColliderDesc, ColliderShape, ContactManifold, Entity, IntersectionPair, IslandInfo, JointDesc, RaycastResult, ShapeCastResult } from "@downdraft/engine";
+import type { BodyDesc, BodyType, CharacterCollisionInfo, CharacterControllerDesc, CharacterControllerHandle, CharacterMoveResult, ColliderDesc, ColliderShape, ContactManifold, Entity, IntersectionPair, IslandInfo, JointDesc, RaycastResult, ShapeCastResult, VehicleControllerDesc, VehicleWheelDesc, VehicleWheelInput, VehicleWheelState } from "@downdraft/engine";
 import { createLogger } from "@downdraft/engine";
 
 const log = createLogger();
@@ -34,6 +34,7 @@ export interface PhysicsLib {
   getLinearVelocityRaw?(realmId: number, bodyId: number, out: [number, number, number]): void;
   setLinearVelocityRaw?(realmId: number, bodyId: number, x: number, y: number, z: number, wakeUp: boolean): void;
   setAngularVelocityRaw?(realmId: number, bodyId: number, x: number, y: number, z: number, wakeUp: boolean): void;
+  getAngularVelocityRaw?(realmId: number, bodyId: number, out: [number, number, number]): void;
   isSleepingRaw?(realmId: number, bodyId: number): boolean;
   /**
    * Bulk readback of AWAKE bodies: enumerates the island manager's active set
@@ -98,6 +99,13 @@ export interface PhysicsLib {
     dt: number,
   ): CharacterMoveResult;
   setCharacterColliderPosition?(realmId: number, controllerId: number, pos: [number, number, number]): void;
+  createVehicleController(realmId: number, bodyId: number, vehicleId: number, desc?: VehicleControllerDesc): void;
+  destroyVehicleController(realmId: number, vehicleId: number): void;
+  vehicleAddWheel(realmId: number, vehicleId: number, wheelIndex: number, desc: VehicleWheelDesc): void;
+  vehicleSetWheelInput(realmId: number, vehicleId: number, wheelIndex: number, input: VehicleWheelInput): void;
+  vehicleUpdate(realmId: number, vehicleId: number, dt: number): void;
+  vehicleSpeed(realmId: number, vehicleId: number): number;
+  vehicleWheelState(realmId: number, vehicleId: number, wheelIndex: number): VehicleWheelState | null;
   createJoint(
     realmId: number,
     parentBodyId: number,
@@ -164,6 +172,7 @@ async function doLoadPhysicsLib(): Promise<PhysicsLib> {
     const colliderMaps = new Map<number, Map<number, Rapier.Collider>>();
     const controllerMaps = new Map<number, Map<number, { controller: Rapier.KinematicCharacterController; body: Rapier.RigidBody | null; collider: Rapier.Collider | null; entity: Entity }>>();
     const jointMaps = new Map<number, Map<number, Rapier.ImpulseJoint>>();
+    const vehicleMaps = new Map<number, Map<number, { controller: Rapier.DynamicRayCastVehicleController; body: Rapier.RigidBody }>>();
     // Reverse map: Rapier rigid-body handle -> Entity, for collision reporting.
     // Populated in createBody, cleared in destroyBody/destroyRealm.
     const entityByBodyHandle = new Map<number, Map<number, Entity>>();
@@ -241,6 +250,7 @@ async function doLoadPhysicsLib(): Promise<PhysicsLib> {
         colliderMaps.set(id, new Map());
         controllerMaps.set(id, new Map());
         jointMaps.set(id, new Map());
+        vehicleMaps.set(id, new Map());
         entityByBodyHandle.set(id, new Map());
         bodyIdByHandle.set(id, new Map());
       },
@@ -250,6 +260,7 @@ async function doLoadPhysicsLib(): Promise<PhysicsLib> {
         colliderMaps.delete(id);
         controllerMaps.delete(id);
         jointMaps.delete(id);
+        vehicleMaps.delete(id);
         entityByBodyHandle.delete(id);
         bodyIdByHandle.delete(id);
       },
@@ -739,6 +750,80 @@ async function doLoadPhysicsLib(): Promise<PhysicsLib> {
         try { (effective as any).free?.(); } catch {}
         return result;
       },
+      createVehicleController(realmId, bodyId, vehicleId, desc) {
+        const world = realms.get(realmId);
+        const body = bodyMaps.get(realmId)?.get(bodyId);
+        if (!world || !body) return;
+        const controller = world.createVehicleController(body);
+        controller.indexUpAxis = desc?.upAxis ?? 1;
+        controller.setIndexForwardAxis = desc?.forwardAxis ?? 2;
+        vehicleMaps.get(realmId)?.set(vehicleId, { controller, body });
+      },
+      destroyVehicleController(realmId, vehicleId) {
+        const world = realms.get(realmId);
+        const entry = vehicleMaps.get(realmId)?.get(vehicleId);
+        if (!world || !entry) return;
+        world.removeVehicleController(entry.controller);
+        vehicleMaps.get(realmId)?.delete(vehicleId);
+      },
+      vehicleAddWheel(realmId, vehicleId, wheelIndex, desc) {
+        const entry = vehicleMaps.get(realmId)?.get(vehicleId);
+        if (!entry) return;
+        const v = (a: readonly number[]) => ({ x: a[0], y: a[1], z: a[2] });
+        entry.controller.addWheel(
+          v(desc.chassisConnection),
+          v(desc.direction),
+          v(desc.axle),
+          desc.suspensionRestLength,
+          desc.radius,
+        );
+        if (desc.maxSuspensionTravel !== undefined) entry.controller.setWheelMaxSuspensionTravel(wheelIndex, desc.maxSuspensionTravel);
+        if (desc.suspensionStiffness !== undefined) entry.controller.setWheelSuspensionStiffness(wheelIndex, desc.suspensionStiffness);
+        if (desc.suspensionCompression !== undefined) entry.controller.setWheelSuspensionCompression(wheelIndex, desc.suspensionCompression);
+        if (desc.suspensionDamping !== undefined) entry.controller.setWheelSuspensionRelaxation(wheelIndex, desc.suspensionDamping);
+        if (desc.maxSuspensionForce !== undefined) entry.controller.setWheelMaxSuspensionForce(wheelIndex, desc.maxSuspensionForce);
+        if (desc.frictionSlip !== undefined) entry.controller.setWheelFrictionSlip(wheelIndex, desc.frictionSlip);
+        if (desc.sideFrictionStiffness !== undefined) entry.controller.setWheelSideFrictionStiffness(wheelIndex, desc.sideFrictionStiffness);
+      },
+      vehicleSetWheelInput(realmId, vehicleId, wheelIndex, input) {
+        const entry = vehicleMaps.get(realmId)?.get(vehicleId);
+        if (!entry) return;
+        if (input.engineForce !== undefined) entry.controller.setWheelEngineForce(wheelIndex, input.engineForce);
+        if (input.brake !== undefined) entry.controller.setWheelBrake(wheelIndex, input.brake);
+        if (input.steering !== undefined) entry.controller.setWheelSteering(wheelIndex, input.steering);
+        if (input.frictionSlip !== undefined) entry.controller.setWheelFrictionSlip(wheelIndex, input.frictionSlip);
+        if (input.sideFrictionStiffness !== undefined) entry.controller.setWheelSideFrictionStiffness(wheelIndex, input.sideFrictionStiffness);
+      },
+      vehicleUpdate(realmId, vehicleId, dt) {
+        vehicleMaps.get(realmId)?.get(vehicleId)?.controller.updateVehicle(dt);
+      },
+      vehicleSpeed(realmId, vehicleId) {
+        return vehicleMaps.get(realmId)?.get(vehicleId)?.controller.currentVehicleSpeed() ?? 0;
+      },
+      vehicleWheelState(realmId, vehicleId, wheelIndex) {
+        const entry = vehicleMaps.get(realmId)?.get(vehicleId);
+        if (!entry || wheelIndex >= entry.controller.numWheels()) return null;
+        const c = entry.controller;
+        const cp = c.wheelContactPoint(wheelIndex);
+        const cn = c.wheelContactNormal(wheelIndex);
+        let groundEntity: Entity | null = null;
+        const ground = c.wheelGroundObject(wheelIndex);
+        if (ground) {
+          const parent = ground.parent();
+          if (parent) groundEntity = entityByBodyHandle.get(realmId)?.get(parent.handle) ?? null;
+        }
+        return {
+          inContact: c.wheelIsInContact(wheelIndex),
+          rotation: c.wheelRotation(wheelIndex) ?? 0,
+          forwardImpulse: c.wheelForwardImpulse(wheelIndex) ?? 0,
+          sideImpulse: c.wheelSideImpulse(wheelIndex) ?? 0,
+          suspensionForce: c.wheelSuspensionForce(wheelIndex) ?? 0,
+          suspensionLength: c.wheelSuspensionLength(wheelIndex) ?? 0,
+          contactPoint: cp ? [cp.x, cp.y, cp.z] : null,
+          contactNormal: cn ? [cn.x, cn.y, cn.z] : null,
+          groundEntity,
+        };
+      },
       createJoint(realmId, parentBodyId, childBodyId, jointId, desc) {
         const world = realms.get(realmId);
         const parentBody = bodyMaps.get(realmId)?.get(parentBodyId);
@@ -929,6 +1014,13 @@ async function doLoadPhysicsLib(): Promise<PhysicsLib> {
       setAngularVelocityRaw(realmId, bodyId, x, y, z, wakeUp) {
         const body = bodyMaps.get(realmId)?.get(bodyId);
         if (body) body.setAngvel({ x, y, z }, wakeUp);
+      },
+      getAngularVelocityRaw(realmId, bodyId, out) {
+        const body = bodyMaps.get(realmId)?.get(bodyId);
+        if (!body) return;
+        const v = body.angvel();
+        out[0] = v.x; out[1] = v.y; out[2] = v.z;
+        try { (v as any).free?.(); } catch {}
       },
       isSleepingRaw(realmId, bodyId) {
         const body = bodyMaps.get(realmId)?.get(bodyId);

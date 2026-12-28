@@ -20,7 +20,8 @@ use alloc::vec;
 use alloc::vec::Vec;
 use hashbrown::HashMap;
 use vello_common::blurred_rounded_rect::BlurredRoundedRectangle;
-use vello_common::encode::{EncodeExt, EncodedPaint};
+use vello_common::color::{AlphaColor, Srgb};
+use vello_common::encode::{EncodeExt, EncodedPaint, invert_paint_transform};
 use vello_common::fearless_simd::Level;
 use vello_common::filter::FilterData;
 use vello_common::filter_effects::Filter;
@@ -32,14 +33,14 @@ use vello_common::peniko::{BlendMode, Fill};
 use vello_common::pixmap::{Pixmap, PixmapMut};
 use vello_common::render_state::RenderState;
 use vello_common::transforms::{RootTransforms, Transforms};
-use vello_common::util::is_axis_aligned;
+use vello_common::util::into_fast_path_rect;
 
 #[cfg(feature = "text")]
 pub(crate) const DEFAULT_GLYPH_ATLAS_SIZE: u16 = 4096;
-// Why do we need this? The reason is that the way uploaded images work in Vello Hybrid
+// Why do we need this? The reason is that the way uploaded images work in Vello GPU
 // is different from how they work in Vello CPU.
 //
-// In Vello Hybrid, all images, regardless of whether they are user-uploaded
+// In Vello GPU, all images, regardless of whether they are user-uploaded
 // images or cached glyphs, are stored in an image atlas at a certain location. An image ID then
 // uniquely resolves to an atlas page index + a location on that page. Whenever we want to
 // cache a new glyph, we simply allocate a location in the image atlas and then return the image
@@ -48,7 +49,7 @@ pub(crate) const DEFAULT_GLYPH_ATLAS_SIZE: u16 = 4096;
 // On Vello CPU, it works differently: An image ID is associated with a complete pixmap.
 // If a user uploads an image, instead of blitting it into a bigger image atlas, we just
 // store the user-provided pixmap and associate an image ID with the whole pixmap. However,
-// for glyph caching to work we need the same semantics as in Vello Hybrid. Therefore, we
+// for glyph caching to work we need the same semantics as in Vello GPU. Therefore, we
 // use a marker to determine whether an image ID refers to a normal uploaded image or a cached
 // glyph and apply special handling based on that.
 //
@@ -126,22 +127,8 @@ impl Resources {
     }
 }
 
-// TODO: Consider changing `Replace` to overwrite only the rendered region, leaving pixels outside
-// it unchanged. See https://github.com/linebender/vello/pull/1665#issuecomment-4667033939
-
-/// The composition mode that should be used when rendering into a pixmap.
-///
-/// For performance reason it is _highly_ recommended that you use `CompositeMode::Replace`, even
-/// if you know that the pixmap is already cleared. Only use `SrcOver` if you really have to
-/// preserve existing contents.
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
-pub enum CompositeMode {
-    /// Clear the destination pixmap and render the scene into it.
-    #[default]
-    Replace,
-    /// Render the scene into the pixmap using src-over compositing.
-    SrcOver,
-}
+/// How the destination pixmap is initialized before rendering.
+pub type TargetInit = vello_common::TargetInit<AlphaColor<Srgb>>;
 
 /// The pixel format to assume for the destination pixmap.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
@@ -152,7 +139,7 @@ pub enum PixelFormat {
 }
 
 /// Settings used when rasterizing a scene into a pixmap.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, PartialEq)]
 pub struct RasterizerSettings {
     /// Whether to prioritize speed or quality when rendering.
     ///
@@ -164,8 +151,8 @@ pub struct RasterizerSettings {
     /// rasterization will happen using u8/u16,
     /// while [`RenderMode::OptimizeQuality`] will use a f32-based pipeline.
     pub render_mode: RenderMode,
-    /// How rendered content is composited into the destination.
-    pub composite_mode: CompositeMode,
+    /// How the destination is initialized before drawing.
+    pub target_init: TargetInit,
     /// Pixel format of the destination.
     pub pixel_format: PixelFormat,
     /// Offset in destination pixels where the render context origin is placed.
@@ -178,7 +165,7 @@ impl Default for RasterizerSettings {
     fn default() -> Self {
         Self {
             render_mode: RenderMode::OptimizeSpeed,
-            composite_mode: CompositeMode::Replace,
+            target_init: TargetInit::Clear(AlphaColor::TRANSPARENT),
             pixel_format: PixelFormat::Rgba8,
             offset: (0, 0),
         }
@@ -292,9 +279,10 @@ impl RenderContext {
         &mut self.state.transforms
     }
 
-    fn encode_current_paint(&mut self) -> Paint {
+    /// Returns `None` if the current paint cannot cover any pixels (see [`Self::paint_has_area`]).
+    fn encode_current_paint(&mut self) -> Option<Paint> {
         match self.state.paint.clone() {
-            PaintType::Solid(s) => s.into(),
+            PaintType::Solid(s) => Some(s.into()),
             PaintType::Gradient(g) => {
                 let transform = self
                     .root_transforms
@@ -311,12 +299,35 @@ impl RenderContext {
         }
     }
 
+    /// Whether the effective paint transform maps paint space onto a non-zero area.
+    ///
+    /// A singular transform collapses images, gradients and blurred rectangles onto a line or a
+    /// point, so drawing with it must not touch any pixel. Checked before pushing a filter layer
+    /// so that a skipped draw does not leave an empty layer behind.
+    fn paint_transform_has_area(&self) -> bool {
+        let transform = self
+            .root_transforms
+            .effective_paint_transform(self.transforms());
+        invert_paint_transform(transform).is_some()
+    }
+
+    /// Whether drawing with the current paint can produce any pixels.
+    fn paint_has_area(&self) -> bool {
+        matches!(self.state.paint, PaintType::Solid(_)) || self.paint_transform_has_area()
+    }
+
     /// Fill a path.
     pub fn fill_path(&mut self, path: &BezPath) {
-        // TODO: Similarly to Vello Hybrid, make sure that inline blend + filter are applies
+        if !self.paint_has_area() {
+            return;
+        }
+
+        // TODO: Similarly to Vello GPU, make sure that inline blend + filter are applied
         // to the same layer.
         self.with_optional_filter(|ctx| {
-            let paint = ctx.encode_current_paint();
+            let Some(paint) = ctx.encode_current_paint() else {
+                return;
+            };
             let transform = ctx
                 .root_transforms
                 .effective_path_transform(ctx.transforms());
@@ -334,8 +345,14 @@ impl RenderContext {
 
     /// Stroke a path.
     pub fn stroke_path(&mut self, path: &BezPath) {
+        if !self.paint_has_area() {
+            return;
+        }
+
         self.with_optional_filter(|ctx| {
-            let paint = ctx.encode_current_paint();
+            let Some(paint) = ctx.encode_current_paint() else {
+                return;
+            };
             let transform = ctx
                 .root_transforms
                 .effective_path_transform(ctx.transforms());
@@ -353,8 +370,14 @@ impl RenderContext {
 
     /// Fill a rectangle.
     pub fn fill_rect(&mut self, rect: &Rect) {
+        if !self.paint_has_area() {
+            return;
+        }
+
         self.with_optional_filter(|ctx| {
-            let paint = ctx.encode_current_paint();
+            let Some(paint) = ctx.encode_current_paint() else {
+                return;
+            };
             let transform = ctx
                 .root_transforms
                 .effective_path_transform(ctx.transforms());
@@ -362,9 +385,9 @@ impl RenderContext {
             // Fast path: Use optimized rect filling if we have no skew in the path transform
             // and anti-aliasing is enabled.
             // TODO: Maybe also support no anti-aliasing in the fast path
-            if is_axis_aligned(&transform) && ctx.aliasing_threshold.is_none() {
-                // Transform the rect to screen coordinates.
-                let transformed_rect = transform.transform_rect_bbox(*rect);
+            if let Some(transformed_rect) =
+                into_fast_path_rect(*rect, &transform, ctx.aliasing_threshold)
+            {
                 ctx.dispatcher.fill_rect_fast(
                     &transformed_rect,
                     paint,
@@ -389,9 +412,15 @@ impl RenderContext {
 
     /// Stroke a rectangle.
     pub fn stroke_rect(&mut self, rect: &Rect) {
+        if !self.paint_has_area() {
+            return;
+        }
+
         self.with_optional_filter(|ctx| {
             ctx.rect_to_temp_path(rect);
-            let paint = ctx.encode_current_paint();
+            let Some(paint) = ctx.encode_current_paint() else {
+                return;
+            };
             let transform = ctx
                 .root_transforms
                 .effective_path_transform(ctx.transforms());
@@ -463,9 +492,12 @@ impl RenderContext {
             .root_transforms
             .effective_paint_transform(self.transforms());
 
-        self.rect_to_temp_path(&inflated_rect);
+        let Some(paint) = blurred_rect.encode_into(&mut self.encoded_paints, paint_transform, None)
+        else {
+            return;
+        };
 
-        let paint = blurred_rect.encode_into(&mut self.encoded_paints, paint_transform, None);
+        self.rect_to_temp_path(&inflated_rect);
         self.dispatcher.fill_path(
             &self.temp_path,
             Fill::NonZero,
@@ -522,7 +554,7 @@ impl RenderContext {
         });
 
         let blend_mode = blend_mode.unwrap_or_default();
-        let opacity = opacity.unwrap_or(1.0);
+        let opacity = opacity.unwrap_or(1.0).clamp(0.0, 1.0);
         let layer_transform = self
             .root_transforms
             .effective_path_transform(self.transforms());
@@ -554,7 +586,7 @@ impl RenderContext {
 
     /// Push a new clip layer.
     ///
-    /// See the explanation in the [clipping](https://github.com/linebender/vello/tree/main/sparse_strips/vello_cpu/examples)
+    /// See the explanation in the [clipping](https://github.com/linebender/vello/tree/main/vello_cpu/examples)
     /// example for how this method differs from `push_clip_path`.
     pub fn push_clip_layer(&mut self, path: &BezPath) {
         self.push_layer(Some(path), None, None, None, None);
@@ -574,7 +606,7 @@ impl RenderContext {
     /// render context. The mask will not be affected by the current transform
     /// in place.
     ///
-    /// See the explanation in the [masking](https://github.com/linebender/vello/tree/main/sparse_strips/masking/examples)
+    /// See the explanation in the [masking](https://github.com/linebender/vello/blob/main/vello_cpu/examples/masking.rs)
     /// example for how this method differs from `set_mask`.
     pub fn push_mask_layer(&mut self, mask: Mask) {
         self.push_layer(None, None, None, Some(mask), None);
@@ -692,7 +724,7 @@ impl RenderContext {
     /// have the same dimensions as the render context. The mask will not be
     /// affected by the current transform in place.
     ///
-    /// See the explanation in the [masking](https://github.com/linebender/vello/tree/main/sparse_strips/masking/examples)
+    /// See the explanation in the [masking](https://github.com/linebender/vello/blob/main/vello_cpu/examples/masking.rs)
     /// example for how this method differs from `push_mask_layer`.
     pub fn set_mask(&mut self, mask: Mask) {
         self.mask = Some(mask);
@@ -754,11 +786,12 @@ impl RenderContext {
         self.mask = None;
         self.root_transforms.reset();
         self.state.reset();
+        self.aliasing_threshold = None;
     }
 
     /// Push a new clip path to the clip stack.
     ///
-    /// See the explanation in the [clipping](https://github.com/linebender/vello/tree/main/sparse_strips/vello_cpu/examples)
+    /// See the explanation in the [clipping](https://github.com/linebender/vello/tree/main/vello_cpu/examples)
     /// example for how this method differs from `push_clip_layer`.
     pub fn push_clip_path(&mut self, path: &BezPath) {
         let transform = self.transforms().clip_path_transform();
@@ -770,12 +803,29 @@ impl RenderContext {
         );
     }
 
-    /// Pop a clip path from the clip stack.
+    /// Push a rectangular clip path.
+    pub fn push_clip_rect(&mut self, rect: &Rect) {
+        let transform = self.transforms().clip_path_transform();
+
+        if let Some(rect) = into_fast_path_rect(*rect, &transform, self.aliasing_threshold) {
+            self.dispatcher.push_clip_rect(&rect);
+        } else {
+            self.rect_to_temp_path(rect);
+            self.dispatcher.push_clip_path(
+                &self.temp_path,
+                self.state.fill_rule,
+                transform,
+                self.aliasing_threshold,
+            );
+        }
+    }
+
+    /// Pop the most recently pushed clip path or clip rectangle from the clip stack.
     ///
     /// Note that unlike `push_clip_layer`, it is permissible to have pending
-    /// pushed clip paths before finishing the rendering operation.
-    pub fn pop_clip_path(&mut self) {
-        self.dispatcher.pop_clip_path();
+    /// pushed clips before finishing the rendering operation.
+    pub fn pop_clip(&mut self) {
+        self.dispatcher.pop_clip();
     }
 
     /// Flush any pending operations.
@@ -817,8 +867,8 @@ impl RenderContext {
     ///
     /// 2. In case the pixmap width/height is larger than the offset plus the width/height of the
     ///    [`RenderContext`], any remaining rows/columns are simply treated as padding (**however**,
-    ///    when using [`CompositeMode::Replace`], then the _whole_ destination pixmap will
-    ///    be cleared, not just the area covered by the scene). One potential reason for doing this
+    ///    when using [`TargetInit::Clear`], then the _whole_ destination pixmap will
+    ///    be cleared to the requested color, not just the area covered by the scene). One potential reason for doing this
     ///    is that certain platforms, for example macOS, require a specific byte stride for buffers.
     ///    For example, let's say that a byte stride of 128 is imposed by the platform, but the actual
     ///    size of the scene you are drawing is only 20x20. In this case, you can create a pixmap
@@ -847,8 +897,31 @@ impl RenderContext {
         // If the scene covers the whole pixmap than packing will take care
         // of clearing everything anyway, so no reason to clear it explicitly
         // here.
-        if settings.composite_mode == CompositeMode::Replace && !target_fully_covered {
-            target.data_mut().fill(0);
+        if let TargetInit::Clear(color) = settings.target_init
+            && !target_fully_covered
+        {
+            let color = color.premultiply().to_rgba8().to_u32();
+            let data = target.data_mut();
+            if color == 0 {
+                data.fill(0);
+            } else {
+                // TODO: Optimize with SIMD? Unfortunately we can't just cast to u32 and use
+                // `fill` because the user-provided slice might not have the correct alignment.
+                let color = color.to_ne_bytes();
+                for pixel in data.chunks_exact_mut(4) {
+                    pixel.copy_from_slice(&color);
+                }
+            }
+        }
+
+        // The background is always isolated, so we don't need to worry about destructive
+        // blend modes.
+        match settings.target_init {
+            TargetInit::Clear(color) => {
+                target.set_may_have_transparency(color.components[3] != 1.0);
+            }
+            // Whatever is the current hint can be preserved.
+            TargetInit::SrcOver => {}
         }
 
         self.dispatcher.rasterize(
@@ -999,7 +1072,7 @@ impl ImageResolver for ImageRegistry {
 mod tests {
     #[cfg(feature = "text")]
     use crate::peniko::{Blob, FontData};
-    use crate::{CompositeMode, RasterizerSettings, RenderContext, Resources};
+    use crate::{RasterizerSettings, RenderContext, Resources, TargetInit};
     #[cfg(feature = "text")]
     use alloc::sync::Arc;
     use alloc::vec;
@@ -1008,7 +1081,8 @@ mod tests {
     use vello_common::color::PremulRgba8;
     use vello_common::color::palette::css::{BLUE, RED};
     use vello_common::kurbo::{Rect, Shape};
-    use vello_common::pixmap::{Pixmap, PixmapMut};
+    use vello_common::peniko::ImageAlphaType;
+    use vello_common::pixmap::{PixelMetadata, Pixmap, PixmapMut};
     use vello_common::tile::Tile;
 
     const GRAY: PremulRgba8 = PremulRgba8 {
@@ -1032,9 +1106,10 @@ mod tests {
 
     fn solid_pixmap(width: u16, height: u16, color: PremulRgba8) -> Pixmap {
         Pixmap::from_parts(
-            vec![color; usize::from(width) * usize::from(height)],
+            bytemuck::cast_vec(vec![color; usize::from(width) * usize::from(height)]),
             width,
             height,
+            PixelMetadata::new(ImageAlphaType::AlphaPremultiplied, color.a != 255),
         )
     }
 
@@ -1157,6 +1232,16 @@ mod tests {
     }
 
     #[test]
+    fn reset_restores_default_aliasing_threshold() {
+        let mut ctx = RenderContext::new(4, 4);
+        ctx.set_aliasing_threshold(Some(128));
+
+        ctx.reset();
+
+        assert_eq!(ctx.aliasing_threshold, None);
+    }
+
+    #[test]
     fn render_into_raw_buffer() {
         let ctx = red_rect_context(2, 1, Rect::new(0.0, 0.0, 2.0, 1.0));
         let mut resources = Resources::new();
@@ -1200,7 +1285,7 @@ mod tests {
     }
 
     #[test]
-    fn render_src_over_opaque() {
+    fn render_preserves_target_under_opaque_draw() {
         let ctx = red_rect_context(2, 1, Rect::new(0.0, 0.0, 1.0, 1.0));
         let mut resources = Resources::new();
         let mut pixmap = solid_pixmap(2, 1, blue_pixel());
@@ -1209,7 +1294,7 @@ mod tests {
             &mut pixmap,
             &mut resources,
             RasterizerSettings {
-                composite_mode: CompositeMode::SrcOver,
+                target_init: TargetInit::SrcOver,
                 ..Default::default()
             },
         );
@@ -1219,7 +1304,7 @@ mod tests {
     }
 
     #[test]
-    fn render_src_over_transparent() {
+    fn render_preserves_target_under_translucent_draw() {
         let mut ctx = RenderContext::new(1, 1);
         ctx.set_paint(RED.with_alpha(0.5));
         ctx.fill_rect(&Rect::new(0.0, 0.0, 1.0, 1.0));
@@ -1232,7 +1317,7 @@ mod tests {
             &mut pixmap,
             &mut resources,
             RasterizerSettings {
-                composite_mode: CompositeMode::SrcOver,
+                target_init: TargetInit::SrcOver,
                 ..Default::default()
             },
         );
@@ -1246,6 +1331,47 @@ mod tests {
                 a: 255,
             }
         );
+    }
+
+    #[test]
+    fn opaque_clear_updates_target_transparency_hint() {
+        let mut ctx = RenderContext::new(1, 1);
+        ctx.flush();
+        let mut resources = Resources::new();
+        let mut pixmap = Pixmap::new(1, 1);
+
+        ctx.render_with(
+            &mut pixmap,
+            &mut resources,
+            RasterizerSettings {
+                target_init: TargetInit::Clear(BLUE),
+                ..Default::default()
+            },
+        );
+
+        assert!(!pixmap.may_have_transparency());
+        assert_eq!(pixmap.sample(0, 0), blue_pixel());
+    }
+
+    #[test]
+    fn translucent_clear_updates_target_transparency_hint() {
+        let mut ctx = RenderContext::new(1, 1);
+        ctx.flush();
+        let mut resources = Resources::new();
+        let mut pixmap = solid_pixmap(1, 1, blue_pixel());
+        let clear_color = RED.with_alpha(0.5);
+
+        ctx.render_with(
+            &mut pixmap,
+            &mut resources,
+            RasterizerSettings {
+                target_init: TargetInit::Clear(clear_color),
+                ..Default::default()
+            },
+        );
+
+        assert!(pixmap.may_have_transparency());
+        assert_eq!(pixmap.sample(0, 0), clear_color.premultiply().to_rgba8());
     }
 
     #[cfg(feature = "multithreading")]
@@ -1271,6 +1397,53 @@ mod tests {
         ctx.render_with(&mut pixmap, &mut resources, rasterizer_settings);
         ctx.flush();
         ctx.render_with(&mut pixmap, &mut resources, rasterizer_settings);
+    }
+
+    #[cfg(feature = "multithreading")]
+    #[test]
+    fn multithreaded_render_empty_frame_after_reset() {
+        use crate::RenderSettings;
+
+        let mut ctx = RenderContext::new_with(
+            100,
+            100,
+            RenderSettings {
+                num_threads: 4,
+                ..Default::default()
+            },
+        );
+        let mut resources = Resources::new();
+        let mut pixmap = Pixmap::new(100, 100);
+
+        ctx.fill_rect(&Rect::new(0.0, 0.0, 100.0, 100.0));
+        ctx.flush();
+        ctx.render(&mut pixmap, &mut resources);
+
+        ctx.reset();
+        ctx.flush();
+        ctx.render(&mut pixmap, &mut resources);
+    }
+
+    #[cfg(feature = "multithreading")]
+    #[test]
+    fn multithreaded_push_clip_path_before_draw() {
+        use crate::RenderSettings;
+
+        let mut ctx = RenderContext::new_with(
+            100,
+            100,
+            RenderSettings {
+                num_threads: 1,
+                ..Default::default()
+            },
+        );
+        let clip = Rect::new(0.0, 0.0, 50.0, 50.0).to_path(0.1);
+
+        // Just make sure we don't panic.
+        ctx.push_clip_path(&clip);
+        ctx.flush();
+        ctx.pop_clip();
+        ctx.flush();
     }
 
     #[cfg(feature = "multithreading")]
@@ -1324,8 +1497,7 @@ mod tests {
     #[cfg(feature = "text")]
     #[test]
     fn glyph_atlas_resources_are_lazy() {
-        const ROBOTO_FONT: &[u8] =
-            include_bytes!("../../../examples/assets/roboto/Roboto-Regular.ttf");
+        const ROBOTO_FONT: &[u8] = include_bytes!("../../assets/roboto/Roboto-Regular.ttf");
 
         let font = FontData::new(Blob::new(Arc::new(ROBOTO_FONT)), 0);
         let glyphs = [Glyph {
@@ -1340,13 +1512,15 @@ mod tests {
         ctx.fill_rect(&Rect::new(0.0, 0.0, 10.0, 10.0));
         ctx.fill_path(&Rect::new(10.0, 10.0, 20.0, 20.0).to_path(0.1));
         ctx.glyph_run(&mut resources, &font)
-            .fill_glyphs(glyphs.into_iter());
+            .fill_glyphs(glyphs.into_iter())
+            .unwrap();
 
         assert!(resources.glyph_resources.is_none());
 
         ctx.glyph_run(&mut resources, &font)
             .atlas_cache(true)
-            .fill_glyphs(glyphs.into_iter());
+            .fill_glyphs(glyphs.into_iter())
+            .unwrap();
 
         assert!(resources.glyph_resources.is_some());
     }

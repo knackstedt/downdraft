@@ -9,6 +9,10 @@
 
 export type WebUiBackend = "cef" | "wpe";
 
+/** CSS prefers-color-scheme propagation mode. "system" follows the host
+ *  window/OS theme where the platform reports it. */
+export type WebUiColorScheme = "system" | "light" | "dark";
+
 export interface WebUiViewConfig {
   /** Unique view id — host-keyed, like OSR renderer ids. */
   id: string;
@@ -23,11 +27,15 @@ export interface WebUiViewConfig {
   html?: string;
   /** Forward input to the page. Default true. */
   interactive?: boolean;
-  /** Transparent background (no opaque page color). Default true — app UI
-   *  panels composite over the scene, so pages see-through by default. */
+  /** Transparent background (no opaque page color). Default false — browser
+   *  panels should behave like a real browser viewport; overlay-style app UI
+   *  can opt into transparency explicitly. */
   transparent?: boolean;
-  /** Repaint-rate hint in Hz. Default 60. */
+  /** Repaint-rate hint in Hz. The module default tracks the host display
+   *  refresh rate (falling back to 60). */
   frameRate?: number;
+  /** Initial light/dark media emulation. Default "system". */
+  colorScheme?: WebUiColorScheme;
   /** Override the engine's user agent for this view. */
   userAgent?: string;
   /** Max auto-recreate attempts after a render-process crash before the
@@ -52,7 +60,7 @@ export type WebUiEvent =
   /** Renderer-process status transition. */
   | { t: "status"; v: WebUiViewStatus }
   /** Navigation state changed. */
-  | { t: "nav"; url: string; canBack: boolean; canFwd: boolean }
+  | { t: "nav"; url: string; canBack: boolean; canFwd: boolean; loading?: boolean }
   /** A load finished (is_loading transitioned to false with a live URL). */
   | { t: "load"; url: string };
 
@@ -62,7 +70,7 @@ export type WebUiEvent =
  * dd_webui_input_* calls; coordinates are view-local logical px.
  */
 export interface WebUiInputEvent {
-  type: "mouseDown" | "mouseUp" | "mouseMove" | "mouseWheel"
+  type: "mouseDown" | "mouseUp" | "mouseMove" | "mouseLeave" | "mouseWheel"
       | "keyDown" | "keyUp" | "touchDown" | "touchMove" | "touchUp" | "touchCancel"
       | "imePreedit" | "imeCommit" | "imeCancel";
   x: number;
@@ -110,7 +118,11 @@ export interface WebUiHostBridge {
   onMessage(id: string, cb: (payload: unknown) => void): () => void;
   onConsole(id: string, cb: (level: number, text: string) => void): () => void;
   onCursor(id: string, cb: (cursor: string) => void): () => void;
+  onNav(id: string, cb: (nav: { url: string; canBack: boolean; canFwd: boolean; loading?: boolean }) => void): () => void;
   onStatus(id: string, cb: (status: WebUiViewStatus) => void): () => void;
+  /** Change prefers-color-scheme emulation for a live view. Backends without
+   *  the optional native capability treat this as a no-op. */
+  setColorScheme(id: string, scheme: WebUiColorScheme): void;
   sendInputEvent(id: string, event: WebUiInputEvent): void;
   /** Pull a dirty frame — returns the full pixel buffer when anything
    *  changed since the last pull, else null. Pixels are `pixelFormat`. */

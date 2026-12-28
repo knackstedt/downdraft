@@ -153,6 +153,44 @@ export class UniversalPhysicsAPI {
     this.backend.setCharacterColliderPosition(handle, pos);
   }
 
+  // --- Raycast vehicles ---
+
+  createVehicle(body: PhysicsBody, desc: import("@downdraft/engine").VehicleControllerDesc = {}): import("@downdraft/engine").VehicleControllerHandle {
+    if (!this.backend.createVehicle) throw new Error(`${this.backend.name} does not support raycast vehicles`);
+    return this.backend.createVehicle(body, desc);
+  }
+
+  destroyVehicle(handle: import("@downdraft/engine").VehicleControllerHandle): void {
+    this.backend.destroyVehicle?.(handle);
+  }
+
+  vehicleAddWheel(handle: import("@downdraft/engine").VehicleControllerHandle, desc: import("@downdraft/engine").VehicleWheelDesc): number {
+    if (!this.backend.vehicleAddWheel) throw new Error(`${this.backend.name} does not support raycast vehicles`);
+    this.safety.assertFiniteVec3(desc.chassisConnection, "vehicleAddWheel.chassisConnection");
+    this.safety.assertFiniteVec3(desc.direction, "vehicleAddWheel.direction");
+    this.safety.assertFiniteVec3(desc.axle, "vehicleAddWheel.axle");
+    this.safety.assertFinite(desc.suspensionRestLength, "vehicleAddWheel.suspensionRestLength");
+    this.safety.assertFinite(desc.radius, "vehicleAddWheel.radius");
+    return this.backend.vehicleAddWheel(handle, desc);
+  }
+
+  vehicleSetWheelInput(handle: import("@downdraft/engine").VehicleControllerHandle, wheelIndex: number, input: import("@downdraft/engine").VehicleWheelInput): void {
+    this.backend.vehicleSetWheelInput?.(handle, wheelIndex, input);
+  }
+
+  vehicleUpdate(handle: import("@downdraft/engine").VehicleControllerHandle, dt: number): void {
+    this.safety.assertFinite(dt, "vehicleUpdate.dt");
+    this.backend.vehicleUpdate?.(handle, dt);
+  }
+
+  vehicleSpeed(handle: import("@downdraft/engine").VehicleControllerHandle): number {
+    return this.backend.vehicleSpeed?.(handle) ?? 0;
+  }
+
+  vehicleWheelState(handle: import("@downdraft/engine").VehicleControllerHandle, wheelIndex: number): import("@downdraft/engine").VehicleWheelState | null {
+    return this.backend.vehicleWheelState?.(handle, wheelIndex) ?? null;
+  }
+
   // --- Joints ---
 
   createJoint(parentBody: PhysicsBody, childBody: PhysicsBody, desc: import("@downdraft/engine").JointDesc): number {

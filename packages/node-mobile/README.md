@@ -56,6 +56,14 @@ Env knobs: `NODEJS_MOBILE_FLAVOR=full|lite` (lite drops intl/amaro/inspector/
 sqlite), `NODEJS_MOBILE_SCCACHE=1`, `NODEJS_MOBILE_JOBS`, `--sdk=<api>`
 (default 30, Android 11), `--arch=arm64|x86_64|all`.
 
+Full-flavor builds use Node's small-icu data, whose trim drops break
+iteration resources and makes `new Intl.Segmenter()` dereference null on
+Android. `build-android.mjs` decompresses the exact upstream `icudt78l.dat`
+beside every full-flavor `libnode.so`; APK packaging carries it in
+`assets/bundle/icu/` and android-shell sets `NODE_ICU_DATA` before starting
+Node. Do not delete the `.dat` as "unused" — V8 loads it lazily at runtime.
+The lite flavor has no `Intl` at all and does not use the file.
+
 ## Patch port notes (v24.18.0 reference → v26.10.0)
 
 Four reference patches needed rework; the rest applied clean:
@@ -93,7 +101,10 @@ Four reference patches needed rework; the rest applied clean:
 CI (`.github/workflows/node-mobile.yml`) builds per ABI and publishes
 `downdraft-node-mobile-android-<arch>.tar.gz`; `stage-node-packages.mjs`
 unpacks them into `@downdraft/native-mobile-android-arm64` /
-`@downdraft/native-mobile-android-x64` npm packages. APK packaging
+`@downdraft/native-mobile-android-x64` npm packages, including the
+full-flavor ICU data beside `libnode.so`. APK packaging
 (`packages/cli/scripts/package-mobile.mjs`) probes the local build tree
 first, then the npm packages — fetched explicitly since npm `os` filtering
-doesn't apply (no host runs `platform === 'android'`).
+doesn't apply (no host runs `platform === 'android'`). The Android shell and
+engine cdylibs are a separate lockstep artifact family,
+`@downdraft/native-android-arm64` / `@downdraft/native-android-x64`.

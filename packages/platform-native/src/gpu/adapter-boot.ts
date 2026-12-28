@@ -26,7 +26,7 @@ import type { ptr } from "../ffi/ffi-adapter";
 import { denyReasonForAdapter, planGpuBoot, recordHardwareAttempt, type GpuBootPlan, type GpuPolicyInput } from "./adapter-policy";
 import { computeDeviceDescriptor } from "./device-request";
 import { clearIcdAllowlist, icdFilterNarrowed } from "./icd-sticky";
-import { WgpuGPU, type NativeAdapterInfo, type WgpuAdapter, type WgpuDevice } from "./wgpu-device";
+import { bundledVulkanSwiftShaderManifest, WgpuGPU, type NativeAdapterInfo, type WgpuAdapter, type WgpuDevice } from "./wgpu-device";
 
 const log = createLogger("info");
 
@@ -37,7 +37,11 @@ export interface AcquireGpuOptions extends GpuPolicyInput {
   describeDevice?: (adapter: WgpuAdapter) => GPUDeviceDescriptor;
   /** Live window — the GL fallback tier rebinds its wgpu surface onto the
    *  winning instance (surfaces are instance-scoped). */
-  window?: { recreateGpuSurface?(instancePtr: ptr): void } | null;
+  window?: {
+    recreateGpuSurface?(instancePtr: ptr): void;
+    /** Primary-instance surface for surface-aware adapter selection. */
+    getSurface?: () => { getSurfacePtr?: () => ptr } | null | undefined;
+  } | null;
 }
 
 export interface AcquiredGpu {
@@ -62,12 +66,21 @@ export async function acquireAdapterAndDevice(
   const plan = planGpuBoot({ appId: opts.appId, appDir: opts.appDir });
   const { policy } = plan;
 
-  log.info("gpu",
+  log.debug("gpu",
     `gpu policy: adapter=${policy.adapter} backend=${policy.backend} ` +
     `softwareFallback=${policy.softwareFallback} glFallback=${policy.glFallback} (${policy.source})`);
 
+  // The primary instance owns the window surface at this point. Passing it
+  // into the adapter request lets wgpu reject incompatible adapters and lets
+  // the native shim apply the Linux/Wayland output-GPU override where
+  // appropriate — power-preference sorting alone can pick the other
+  // hybrid-GPU adapter whose dmabufs the compositor cannot import.
+  // Secondary-instance paths below deliberately omit surfacePtr: the
+  // existing surface belongs to this primary instance, and those instances
+  // recreate it only after adoption.
+  const surfacePtr = opts.window?.getSurface?.()?.getSurfacePtr?.() ?? 0;
   const requestAdapter = (forceFallback: boolean) =>
-    gpu.requestAdapter({ powerPreference, forceFallbackAdapter: forceFallback });
+    gpu.requestAdapter({ powerPreference, forceFallbackAdapter: forceFallback, surfacePtr });
 
   let adapter: WgpuAdapter | null = null;
   let usedSoftware = false;
@@ -80,6 +93,14 @@ export async function acquireAdapterAndDevice(
   // chose it deliberately).
   const mayGlFallback =
     policy.glFallback && policy.adapter === "auto" && policy.backend === "auto";
+
+  // Windows' GPU-less fallback is normally D3D12 WARP. It renders, but the
+  // warp.dll rasterizer has been observed segfaulting under sustained load in
+  // virtio VMs. When packaging staged the CEF runtime's SwiftShader Vulkan
+  // ICD, prefer that stable software adapter whenever the primary chain would
+  // otherwise accept a CPU adapter. A pinned backend remains authoritative.
+  const preferBundledSwiftShader = policy.backend === "auto" &&
+    !!bundledVulkanSwiftShaderManifest();
 
   // Crash-latched boot — the software adapter came from gpu-state.json,
   // not a user choice. Probe the environment before committing: a
@@ -153,6 +174,19 @@ export async function acquireAdapterAndDevice(
     }
   }
 
+  // A CPU adapter produced by the ordinary request is not hardware. On
+  // Windows this is typically D3D12 WARP; when SwiftShader is bundled, reject
+  // the CPU adapter here so the dedicated software tier below can retry it on
+  // Vulkan instead of taking the crash-prone WARP device.
+  if (adapter && preferBundledSwiftShader) {
+    const info = adapter.nativeInfo;
+    if (info?.deviceType === "cpu" && info.backend !== "vulkan") {
+      log.warn("gpu", `CPU adapter ${info.name ?? "?"} on ${info.backend ?? "?"} — preferring bundled SwiftShader Vulkan`);
+      adapter.release();
+      adapter = null;
+    }
+  }
+
   // Device request on the hardware adapter — a clean failure (returned
   // error, not a process abort) retries on the lower tiers.
   if (adapter && !adapter.__ddSoftwareAdapter) {
@@ -207,14 +241,14 @@ export async function acquireAdapterAndDevice(
   // a dedicated instance that includes software ICDs — same second-instance
   // pattern as the GL tier.
   if (!adapter && (plan.tryHardwareFirst ? mayFallback : true)) {
-    adapter = await requestAdapter(true);
+    // Go straight to a software-ICD instance rather than probing the primary
+    // one first: the primary instance intentionally filters llvmpipe out
+    // when hardware exists, so that probe is almost always a noisy null
+    // adapter request before the dedicated instance succeeds.
+    const swGpu = new WgpuGPU(preferBundledSwiftShader ? "vulkan" : undefined, { software: true });
+    adapter = await swGpu.requestAdapter({ powerPreference, forceFallbackAdapter: true });
     usedSoftware = !!adapter;
-    if (!adapter) {
-      const swGpu = new WgpuGPU(undefined, { software: true });
-      adapter = await swGpu.requestAdapter({ powerPreference, forceFallbackAdapter: true });
-      usedSoftware = !!adapter;
-      if (adapter) adoptGpuInstance(swGpu, gpu, opts.window);
-    }
+    if (adapter) adoptGpuInstance(swGpu, gpu, opts.window);
   }
   if (!adapter) return null;
   const device = await adapter.requestDevice(describe(adapter));
@@ -253,7 +287,7 @@ function finish(
   if (usedSoftware) {
     log.warn("gpu", `running on the software adapter — ${info?.name ?? "?"} (slower; no hardware acceleration)`);
   } else {
-    log.info("gpu", `adapter: ${info?.name ?? "?"} (driver ${info?.driver ?? "?"}, backend ${info?.backend ?? "?"})`);
+    log.debug("gpu", `adapter: ${info?.name ?? "?"} (driver ${info?.driver ?? "?"}, backend ${info?.backend ?? "?"})`);
   }
   return { adapter, device, gpu, info, softwareFallback: usedSoftware, plan };
 }

@@ -24,8 +24,8 @@ const FONT_PATH = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf";
 // eagerly — a missing export throws at open time, which is exactly the
 // contract we want to enforce.
 const GROUPS: Record<string, string[]> = {
-  // ABI handshake — the one symbol whose name must never change.
-  meta: ["dd_abi_version"],
+  // ABI handshake + the native-log drain whose name must never change.
+  meta: ["dd_abi_version", "dd_native_log_next"],
   image: [
     "image_shim_decode",
     "image_shim_decode_file",
@@ -230,6 +230,13 @@ describe("downdraft_platform ABI", () => {
     expect(symbols.dd_abi_version()).toBe(EXPECTED_PLATFORM_ABI);
   });
 
+  itIf(!!libPath)("assertNativeAbi diagnoses a version mismatch", async () => {
+    const { assertNativeAbi, EXPECTED_PLATFORM_ABI, probeNativeAbi } = await import("../src/ffi/abi");
+    const wrong = EXPECTED_PLATFORM_ABI + 100;
+    expect(probeNativeAbi(libPath!, wrong)).toMatchObject({ status: "mismatch", version: EXPECTED_PLATFORM_ABI });
+    expect(() => assertNativeAbi(libPath!, "downdraft_platform", wrong)).toThrow(/ABI version .*stale|ABI version/);
+  });
+
   for (let _i = 0, _it = Object.entries(GROUPS), _n = _it.length; _i < _n; _i++) {
     const [group, symbols] = _it[_i];
     itIf(!!libPath)(`exports all ${group} symbols`, () => {
@@ -374,6 +381,7 @@ describe("downdraft_platform ABI", () => {
   itIf(!!libPath && hasDisplay)("window → wgpu surface acquire/present", () => {
     const { symbols: s } = dlopen(libPath!, {
       dd_window_create: { args: ["cstring", "i32", "i32"], returns: "i32" },
+      dd_window_get_size: { args: ["ptr", "ptr"], returns: "void" },
       dd_window_create_wgpu_surface: { args: ["ptr", "i32"], returns: "ptr" },
       dd_window_destroy: { args: [], returns: "void" },
     });
@@ -405,12 +413,23 @@ describe("downdraft_platform ABI", () => {
       surface = s.dd_window_create_wgpu_surface(instance, 0);
       expect(surface).not.toBe(0n);
 
+      const sizeW = new Int32Array(1);
+      const sizeH = new Int32Array(1);
+      s.dd_window_get_size(ptr(sizeW), ptr(sizeH));
+      const surfaceW = sizeW[0] || 160;
+      const surfaceH = sizeH[0] || 120;
       const fmt = w.wgpu_shim_get_preferred_format();
       // TextureUsage: RENDER_ATTACHMENT=16.
-      w.wgpu_shim_surface_configure(surface, device, fmt, 16, 160, 120, 1);
+      w.wgpu_shim_surface_configure(surface, device, fmt, 16, surfaceW, surfaceH, 1);
 
       const texOut = new BigUint64Array(1);
-      const status = w.wgpu_shim_surface_get_current_texture(surface, ptr(texOut));
+      let status = w.wgpu_shim_surface_get_current_texture(surface, ptr(texOut));
+      if (status === 4 || status === 5) {
+        // The first acquire may observe the initial window/swapchain state as
+        // Outdated/Lost. As in the runtime surface path, reconfigure and retry.
+        w.wgpu_shim_surface_configure(surface, device, fmt, 16, surfaceW, surfaceH, 1);
+        status = w.wgpu_shim_surface_get_current_texture(surface, ptr(texOut));
+      }
       // SuccessOptimal=1 or SuccessSuboptimal=2 both deliver a texture.
       expect([1, 2]).toContain(status);
       expect(texOut[0]).not.toBe(0n);

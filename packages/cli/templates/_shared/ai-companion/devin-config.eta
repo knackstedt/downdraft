@@ -1,11 +1,8 @@
 {
   "mcpServers": {
     "downdraft": {
-      "command": "bun",
-      "args": ["run", "src/main.ts"],
-      "env": {
-        "DOWNDRAFT_MCP": "1"
-      }
+      "command": "bunx",
+      "args": ["draft", "mcp", "stdio"]
     }
   }
 }

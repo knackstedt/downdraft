@@ -32,9 +32,11 @@ import type { WgpuAdapter, WgpuDevice, WgpuGPU } from "./gpu/wgpu-device";
 import { wgpu } from "./gpu/wgpu-ffi";
 import {
     acquireSingleInstanceLock,
+    installAudioStreamShutdown,
     installNativeErrorHandlers,
     installWindowStatePersistence,
     releaseSingleInstanceLock,
+    shutdownNativeAudioStream,
 } from "./host-lifecycle";
 import { installImagePolyfills } from "./image/native-image";
 import type { NativeMcpOptions, NativeMcpServer } from "./mcp/native-mcp";
@@ -44,7 +46,7 @@ import { captureScreenshot, captureScreenshotPixels } from "./screenshot/screens
 import { initNativeSecrets } from "./secrets/index";
 import { createHostServices, type HostServices } from "./services/host-services";
 import { NativeSurface } from "./window/native-surface";
-import { NativeWindow, type NativeWindowConfig } from "./window/native-window";
+import { isHeadlessWindowRequested, NativeWindow, type NativeWindowConfig } from "./window/native-window";
 import { SplashScreen } from "./window/splash-screen";
 
 const log = createLogger("info");
@@ -90,6 +92,9 @@ export interface NativeHostConfig {
    *  makes `startApp()`, saves, MCP, and the standard automation tools work
    *  with zero per-app wiring. Omit only for bespoke debug harnesses. */
   appId?: string;
+  /** Opt into one OS process per appId. Default false — appId scopes
+   *  storage and window identity, but does not by itself serialize launches. */
+  singleInstance?: boolean;
   /** Engine version stamped into save files / feature log. */
   engineVersion?: string;
   /** Start the in-process MCP HTTP server (PID-file discoverable).
@@ -117,6 +122,7 @@ export interface NativeHostConfig {
  */
 function reconcileWindowConfig(win: NativeWindow, w: NativeHostConfig["window"], splash?: boolean): void {
   if (w.title) win.setTitle(w.title);
+  if (w.iconPath) win.setIcon(w.iconPath);
   const sz = win.getWindowSize();
   if (w.width && w.height && (sz.width !== w.width || sz.height !== w.height)) {
     win.setWindowSize(w.width, w.height);
@@ -290,10 +296,11 @@ export async function createNativeHost(config: NativeHostConfig): Promise<Native
   installAssetGlob();
   mark("polyfills");
 
-  // Single-instance lock — second instances quit. Deterministic/test
-  // mode and DOWNDRAFT_MULTI_INSTANCE=1 opt out so e2e/dev can overlap.
+  // Optional single-instance lock — second instances quit only when the
+  // app explicitly opted in. Deterministic/test mode and
+  // DOWNDRAFT_MULTI_INSTANCE=1 still bypass it so e2e/dev can overlap.
   const deterministic = process.env.DOWNDRAFT_DETERMINISTIC === "1";
-  if (config.appId && !deterministic) {
+  if (config.appId && config.singleInstance === true && !deterministic) {
     let lockOk: boolean;
     try {
       lockOk = await acquireSingleInstanceLock(config.appId);
@@ -330,15 +337,17 @@ export async function createNativeHost(config: NativeHostConfig): Promise<Native
 
   // 2. Create native window — adopt the early-boot window when present
   //    (reconcile title/size/focus against the caller's real config).
+  const windowConfig = isHeadlessWindowRequested() ? { ...config.window, hidden: true } : config.window;
   let window: NativeWindow;
   if (earlyWindowOk) {
     window = early!.window!;
-    reconcileWindowConfig(window, config.window, config.splash);
+    reconcileWindowConfig(window, windowConfig, config.splash);
   } else {
-    window = new NativeWindow(config.window);
+    window = new NativeWindow(windowConfig);
     partial.window = window;
   }
   mark("window");
+  installAudioStreamShutdown(window);
   if (config.appId && !deterministic) {
     installWindowStatePersistence(config.appId, window);
     installNativeErrorHandlers(window, config.appId);
@@ -398,7 +407,7 @@ export async function createNativeHost(config: NativeHostConfig): Promise<Native
       : undefined,
   });
   mark("dom-polyfills");
-  log.info("platform-native", "bindings installed (gpu, image, assets, dom)");
+  log.debug("platform-native", "bindings installed (gpu, image, assets, dom)");
 
   // 2e. Host services — the worker spawn + init RPC overlaps with the
   //     adapter/device wait instead of serializing after it.
@@ -459,11 +468,30 @@ export async function createNativeHost(config: NativeHostConfig): Promise<Native
   partial.gpuShare = gpuShare;
   const passMailbox = new GpuPassMailbox();
 
+  // Windows + Vulkan software rasterization: the window surface created at
+  //  dd_window_create time can present only its initial blank frame even
+  //  though rendering and readback continue to work. Recreating the VkSurface
+  //  after the window has been pumping events produces a healthy swapchain.
+  //  Do it before the first configure so the bad surface is never presented.
+  //  (DX12 WARP does not need this; hardware Vulkan drivers are left on the
+  //  normal path.)
+  const adapterInfo = acquired.info ?? adapter.nativeInfo;
+  let windowsSurfaceRecreated = false;
+  if (process.platform === "win32" && adapterInfo?.backend === "vulkan" && adapterInfo.deviceType === "cpu") {
+    try {
+      window.recreateGpuSurface(activeGpu.getInstancePtr());
+      windowsSurfaceRecreated = true;
+      log.debug("platform-native", `recreated Windows Vulkan software surface before first configure (${adapterInfo.name})`);
+    } catch (e) {
+      log.warn("platform-native", `Windows Vulkan surface recreation failed: ${(e as Error).message ?? e}`);
+    }
+  }
+
   // 4. Configure the surface context — the early boot already configured
   //    it (splash presenting) when its parts were adopted.
   const ctx = surface.getContext("webgpu")!;
   const format = activeGpu.getPreferredCanvasFormat();
-  if (!(earlyDeviceOk && early?.surfaceConfigured)) {
+  if (!(earlyDeviceOk && early?.surfaceConfigured) || windowsSurfaceRecreated) {
     ctx.configure({ device: gpuDevice, format, usage: 0x0010 | 0x0002 | 0x0001 }); // RENDER_ATTACHMENT | COPY_DST | COPY_SRC
   }
   mark("surface-configure");
@@ -648,6 +676,7 @@ export async function createNativeHost(config: NativeHostConfig): Promise<Native
       // instance/device handles (use-after-free in the shim).
       if (host.destroyed) return;
       host.destroyed = true;
+      shutdownNativeAudioStream();
       // Clean teardown isn't a GPU crash — disarm the boot sentinel.
       gpuPlan?.markHealthy();
       // Sync kill-switch for attached worker views: mark every shared-device

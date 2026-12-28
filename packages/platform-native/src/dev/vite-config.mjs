@@ -9,7 +9,7 @@
 // resolve aliases derived from the app's tsconfig paths.
 // ============================================================================
 
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, lstatSync, readFileSync } from "node:fs";
 import { createServer as createHttpServer } from "node:http";
 import { builtinModules, createRequire } from "node:module";
 import { dirname, join, relative, resolve } from "node:path";
@@ -29,14 +29,38 @@ const SIM_UPDATE_EXTS = new Set([
 
 // ── tsconfig paths → vite aliases ───────────────────────────────────────────
 
-/** Strip JSONC comments + trailing commas so JSON.parse accepts tsconfig. */
+/** Strip JSONC comments + trailing commas so JSON.parse accepts tsconfig.
+ *  The scanner is string-aware — wildcard path keys such as
+ *  "@app/shared/*" must not be mistaken for block comments. */
 function parseJsonc(text) {
-  return JSON.parse(
-    text
-      .replace(/\/\/[^\n]*/g, "")
-      .replace(/\/\*[\s\S]*?\*\//g, "")
-      .replace(/,(\s*[}\]])/g, "$1"),
-  );
+  let out = "";
+  let i = 0;
+  let inString = false;
+  let quote = "";
+  while (i < text.length) {
+    const c = text[i];
+    if (inString) {
+      out += c;
+      if (c === "\\") { if (i + 1 < text.length) out += text[++i]; }
+      else if (c === quote) inString = false;
+      i++;
+      continue;
+    }
+    if (c === '"' || c === "'") { inString = true; quote = c; out += c; i++; continue; }
+    if (c === "/" && text[i + 1] === "/") {
+      while (i < text.length && text[i] !== "\n") i++;
+      continue;
+    }
+    if (c === "/" && text[i + 1] === "*") {
+      i += 2;
+      while (i + 1 < text.length && !(text[i] === "*" && text[i + 1] === "/")) i++;
+      i += 2;
+      continue;
+    }
+    out += c;
+    i++;
+  }
+  return JSON.parse(out.replace(/,(\s*[}\]])/g, "$1"));
 }
 
 /**
@@ -96,7 +120,7 @@ export function metaDirPlugin() {
     name: "downdraft-meta-dir",
     transform: {
       filter: { id: /\.[cm]?[tj]sx?$/ },
-      handler(code, id) {
+      handler(code) {
         if (this.environment?.name !== "native" && this.environment) return;
         if (!NEEDS.test(code)) return;
         const banner =
@@ -121,7 +145,7 @@ export function metaGlobShimPlugin() {
     name: "downdraft-meta-glob-shim",
     transform: {
       filter: { id: /\.[cm]?[tj]sx?$/ },
-      handler(code, id) {
+      handler(code) {
         if (this.environment?.name !== "native" && this.environment) return;
         let out = code;
         // Parenthesized/TS-asserted forms: (import.meta as any).glob
@@ -183,6 +207,12 @@ if (import.meta.hot) {
   };
 }
 
+export function isInitialScanSymlinkCreate(type, stats, scanStartedAt) {
+  return type === "create"
+    && stats?.isSymbolicLink?.() === true
+    && stats.ctimeMs < scanStartedAt;
+}
+
 /**
  * Update classifier — decides which tier each changed file routes to.
  * Runs inside vite's `hotUpdate` hook for the "native" environment.
@@ -214,9 +244,11 @@ export function nativeHmrPlugin(options) {
   const matches = (file, patterns) =>
     patterns.some((p) => file.includes(p));
 
+  let scanStartedAt = Date.now();
+
   // Sibling-app guard: the watcher can see files outside this app (repo
   // watch paths, files vite adds itself). A file inside another app clone
-  // (games/<x>, apps/<x>, …) must never classify here — its
+  // (games/<x>, dev/apps/<x>, …) must never classify here — its
   // downdraft.config.json would force a process restart, its src/sim/* a
   // worker swap for the wrong app, anything else a bogus "outdated" mark.
   // App-ness follows the draft CLI's detection rule: a dir holding
@@ -224,7 +256,7 @@ export function nativeHmrPlugin(options) {
   const norm = (p) => p.replace(/\\/g, "/").replace(/\/?$/, "/");
   const appDirSlash = appDir ? norm(appDir) : null;
   const appContainers = repoRoot
-    ? ["games", "apps", "examples", "test-beds"].map((d) => norm(join(repoRoot, d)))
+    ? ["games", "dev/apps", "dev/harnesses"].map((d) => norm(join(repoRoot, d)))
     : [];
   const appMarkerCache = new Map(); // siblingRoot → is-app
   const isForeignAppFile = (file) => {
@@ -246,6 +278,7 @@ export function nativeHmrPlugin(options) {
     name: "downdraft-native-hmr",
     apply: "serve",
     configureServer(server) {
+      scanStartedAt = Date.now();
       // The watcher only covers vite's root + graph files. Worker-graph
       // files (never imported by the runner graph) need explicit watch paths.
       if (options.watchPaths?.length) server.watcher.add(options.watchPaths);
@@ -255,6 +288,11 @@ export function nativeHmrPlugin(options) {
       handler(opts) {
         if (this.environment?.name !== "native") return;
         const file = opts.file.replace(/\\/g, "/");
+        if (opts.type === "create") {
+          let stats;
+          try { stats = lstatSync(file); } catch { stats = null; }
+          if (stats && isInitialScanSymlinkCreate(opts.type, stats, scanStartedAt)) return [];
+        }
         if (matches(file, excludePaths)) return undefined;
         if (isForeignAppFile(file)) return undefined;
         if (matches(file, processRestartPaths)) {

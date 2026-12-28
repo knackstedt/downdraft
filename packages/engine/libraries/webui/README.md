@@ -38,6 +38,34 @@ side by side: `DD_WEBUI_BACKEND=wpe` (or `createWebUi({backend:"wpe"})`)
 runs the WPE build against the same assertions as CEF — this is how the
 Android path gets exercised on a dev box.
 
+## Installing the optional CEF runtime
+
+CEF is deliberately **not** in the core `@downdraft/native-*` download:
+Chromium is large, and most applications never embed a browser view. Apps
+that use CEF-backed webui views opt in by depending on the meta package:
+
+```sh
+bun add @downdraft/webui-cef
+```
+
+That package carries no Chromium payload itself. Its optional dependencies
+select `@downdraft/native-webui-cef-linux-x64`,
+`@downdraft/native-webui-cef-linux-arm64`, or
+`@downdraft/native-webui-cef-win32-x64`; unsupported platforms skip the
+implementation package. The runtime package contains the backend cdylib
+(`libdowndraft_webui_cef.so`/`downdraft_webui_cef.dll`), the subprocess
+helper, `libcef`, and the Chromium resource tree beside one another. Linux
+uses the cdylib's `$ORIGIN` rpath; Windows delay-loads `libcef.dll` and
+preloads it by absolute path with the altered DLL search path. If the
+package is absent, webui continues to degrade gracefully and `createWebUi`
+reports the tier as unavailable.
+
+`draft release` detects the installed Linux/Windows implementation package
+and copies the complete runtime into the packaged app's sibling `native/`
+directory, so CEF-backed packaged apps are self-contained (helper, Chromium
+resources, and SwiftShader/Vulkan loader files included). macOS currently
+has no implementation package and therefore no CEF-backed webui tier.
+
 ## ABI (`dd_webui_*`)
 
 Implemented identically by both cdylibs; bound once in
@@ -51,7 +79,17 @@ Implemented identically by both cdylibs; bound once in
   `post_message(json)` → `globalThis.downdraft`; `poll_events` drains
   message/eval/console/cursor/status/nav events as a JSON array
 - **Input**: `input_pointer` / `input_wheel` / `input_key` / `input_touch`
-  / `input_ime` — view-local logical px, DOM button numbering
+  / `input_ime` — view-local logical px, ABI button numbering
+  (`0=none 1=left 2=middle 3=right`); `input_pointer` type `3` is a
+  hover-leave notification
+- **Browser behavior**: opaque browser-style document backgrounds by
+  default (`transparent` is an explicit overlay opt-in), disk-backed
+  profiles/session cookies, navigation events with `canBack`/`canFwd`/
+  `loading`, browser hover cursors, and pressed-button state on pointer
+  motion (required for drag text selection)
+- **Media emulation**: optional `dd_webui_set_color_scheme` extension —
+  `0=system/no override 1=light 2=dark`. The JS binding probes it separately
+  so older backend artifacts remain loadable
 - **Frames**: `take_frame` (dirty-union u64 + pixel pull) / `frame_rect` /
   `pixels` / `dimensions` / `pixel_format` — plus the shared-memory
   channel `buf_needed` / `bind_frame_buf` / `frame_into` /
@@ -79,12 +117,30 @@ V8 context bridge); WPE over `WebKitUserContentManager` script messages.
 Console output surfaces as `{t:"console"}` events; `console.*` in the
 page reaches `onConsole` subscribers on the host.
 
+### Backend capability notes
+
+The ABI and module API are uniform, but two browser-integration hooks are
+currently CEF-only in practice: per-view `prefers-color-scheme` emulation
+(through CDP `Emulation.setEmulatedMedia`) and hover-cursor notifications.
+WebKitGTK/WPE does not expose equivalent embedder hooks on the headless
+exportable path; `setColorScheme` degrades to a no-op there and the host
+cursor remains unchanged. WPE also does not currently enter drag-selection
+mode in exportable views even though the backend forwards pressed-button
+motion modifiers. These are backend gaps, not module-contract differences;
+keyboard selection, click/input routing, wheel scrolling, navigation events,
+and X1/X2 history routing work on both backends.
+
 ## Runtime staging
 
 - **CEF**: `scripts/fetch-cef.mjs` downloads the pinned
-  `cef_binary_*_minimal` distribution into `vendor/cef-<plat>/`
-  (`Release/` + `Resources/` + `include/`). The pin must match the
-  `cef` crate's expected version — see `native-cef/Cargo.toml`.
+  `cef_binary_*_minimal` distribution into
+  `vendor/cef/<version>/cef_<os>_<arch>/` (`Release/` + `Resources/` +
+  `include/` merged). The pin must match the `cef` crate's expected
+  version — see `native-cef/Cargo.toml`. `build-native.mjs` copies the
+  runtime entries beside the cdylib and strips the staged `libcef.so`
+  copy; release packaging then emits a separate
+  `downdraft-webui-cef-<plat>.tar.gz` artifact for the optional npm
+  runtime packages rather than inflating the core native bundle.
 - **WPE (linux)**: `scripts/fetch-wpe.mjs` downloads the Debian trixie
   package closure (`libwpewebkit-2.0`, `libwpe`, `wpebackend-fdo`,
   GLib/soup/GStreamer + transitive deps, the WPEWebProcess/WPENetworkProcess
@@ -156,6 +212,10 @@ createWebUi({
     ui.mount({
       rect: { x: 40, y: 40, w: 640, h: 480 },
       url: "https://…",      // or html: "<!doctype html>…"
+      // Browser-like defaults: opaque viewport, persistent per-app profile,
+      // display-refresh painting, host prefers-color-scheme propagation.
+      // transparent: true is only for deliberate overlay compositing.
+      onNav: (nav) => { /* url/canBack/canFwd/loading for an address bar */ },
       onMessage: (payload) => { /* page → host */ },
       onConsole: (lvl, text) => { /* console.* */ },
     }).then((view) => {

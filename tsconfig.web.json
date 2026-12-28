@@ -36,7 +36,6 @@
     "packages/engine/shader-graph/src/**/*.ts",
     "packages/engine/modules/*/src/**/*.ts",
     "packages/engine/libraries/*/src/**/*.ts",
-    "examples/*/src/**/*",
     "tests/spec-globals.d.ts"
   ],
   "exclude": [

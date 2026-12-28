@@ -187,13 +187,13 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             return;
         };
         let root_id = root_element.id;
-        // The background rect must cover the whole viewport window in scene
-        // coordinates. With a nonzero initial offset (region raster), the
-        // window is `[0, width] x [0, height]` while the document origin sits
-        // at `(initial_x, initial_y)`, so the span is
+        // DownDraft patch: the background rect must cover the whole viewport
+        // window in scene coordinates. With a nonzero initial offset (region
+        // raster), the window is `[0, width] x [0, height]` while the document
+        // origin sits at `(initial_x, initial_y)`, so the span is
         // `initial_x .. max(width, initial_x + content_width)`.
-        let bg_width = (self.width as f32 - self.initial_x as f32)
-            .max(root_element.final_layout().size.width);
+        let bg_width =
+            (self.width as f32 - self.initial_x as f32).max(root_element.final_layout().size.width);
         let bg_height = (self.height as f32 - self.initial_y as f32)
             .max(root_element.final_layout().size.height);
 
@@ -234,10 +234,11 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             scene.fill(Fill::NonZero, Affine::IDENTITY, bg_color, None, &rect);
         }
 
-        // The root clip rectangle is the viewport (in the same document space as
-        // `screen_transform` below, i.e. with the initial offset already subtracted
-        // from painted screen coordinates). Elements outside of this are culled, and
-        // scrollports narrow this rectangle further for their descendants.
+        // DownDraft patch: the root clip rectangle is the viewport in the same
+        // document space as `screen_transform` below, i.e. with the initial
+        // offset already subtracted from painted screen coordinates. Elements
+        // outside of this are culled, and scrollports narrow this rectangle
+        // further for their descendants.
         let viewport_clip_rect = Rect::new(
             -self.initial_x,
             -self.initial_y,
@@ -351,16 +352,6 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             .element_data()
             .and_then(|e| e.raster_image_data())
             .is_some();
-        // Downdraft patch: inline <svg> is replaced content too — without it
-        // here, should_clip stays false and object-fit cover/slice paint
-        // bleeds outside the element's padding box into siblings.
-        #[cfg(feature = "svg")]
-        let is_svg = node
-            .element_data()
-            .and_then(|e| e.svg_data())
-            .is_some();
-        #[cfg(not(feature = "svg"))]
-        let is_svg = false;
         let is_sub_doc = node
             .element_data()
             .and_then(|el| el.sub_doc_data())
@@ -374,7 +365,6 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
         let is_root_element = self.root_element_id == Some(node_id);
         let should_clip = !is_root_element
             && (is_image
-                || is_svg
                 || is_sub_doc
                 || is_text_input
                 || contain_paint
@@ -421,6 +411,23 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             || screen_bbox.x0 > clip_rect.x1
             || screen_bbox.y1 < clip_rect.y0
             || screen_bbox.y0 > clip_rect.y1
+        {
+            return;
+        }
+
+        // Cull elements whose transformed geometry is not representable in f32 (e.g.
+        // `transform: scale(99e99)`): the renderer works in f32 and flattening such paths
+        // can attempt to allocate an unbounded number of line segments.
+        let f32_max = f64::from(f32::MAX);
+        if !screen_bbox.is_finite()
+            || [
+                screen_bbox.x0,
+                screen_bbox.y0,
+                screen_bbox.x1,
+                screen_bbox.y1,
+            ]
+            .iter()
+            .any(|c| c.abs() > f32_max)
         {
             return;
         }
@@ -659,7 +666,10 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             element,
             transform,
             #[cfg(feature = "svg")]
-            svg: element.svg_data(),
+            svg: match element.image_data() {
+                Some(blitz_dom::node::ImageData::Svg(svg)) => Some(svg),
+                _ => None,
+            },
             text_input: element.text_input_data(),
             list_item: element.list_item_data.as_deref(),
             devtools: self.dom.devtools(),
@@ -674,6 +684,13 @@ fn to_image_quality(image_rendering: ImageRendering) -> peniko::ImageQuality {
         ImageRendering::CrispEdges => peniko::ImageQuality::Low,
         ImageRendering::Pixelated => peniko::ImageQuality::Low,
     }
+}
+
+/// The transform from an SVG's rendered tree to a viewport of the given size.
+#[cfg(feature = "svg")]
+fn svg_viewport_affine(svg: &blitz_dom::node::SvgImageData, width: f32, height: f32) -> Affine {
+    let t = svg.viewport_transform(width, height);
+    Affine::new([t.sx, t.ky, t.kx, t.sy, t.tx, t.ty].map(f64::from))
 }
 
 /// Ensure that the `resized_image` field has a correctly sized image
@@ -705,7 +722,7 @@ struct ElementCx<'dom, 'a> {
     element: &'dom ElementData,
     transform: Affine,
     #[cfg(feature = "svg")]
-    svg: Option<&'dom usvg::Tree>,
+    svg: Option<&'dom blitz_dom::node::SvgImageData>,
     text_input: Option<&'dom TextInputData>,
     list_item: Option<&'dom ListItemLayout>,
     devtools: &'dom DevtoolSettings,
@@ -853,6 +870,10 @@ impl ElementCx<'_, '_> {
                     panic!("Tried to render node marked as inline root that does not have an inline layout: {:?}", self.node);
                 });
 
+            let pos = Point {
+                x: pos.x,
+                y: pos.y + text_layout.block_offset as f64,
+            };
             let transform =
                 self.transform * Affine::translate((pos.x * self.scale, pos.y * self.scale));
 
@@ -968,18 +989,25 @@ impl ElementCx<'_, '_> {
                 Marker::Char(_) => 8.0,
                 Marker::String(_) => 0.0,
             };
-            let x_offset = -(layout.full_width() / layout.scale() + x_padding);
+            // Outside markers are placed outside the list item's border box
+            // (`pos` is the origin of its content box)
+            let item_layout = self.node.final_layout();
+            let x_offset = -(layout.full_width() / layout.scale()
+                + x_padding
+                + item_layout.padding.left
+                + item_layout.border.left);
 
             // Align the marker with the baseline of the first line of text in the list item
-            let y_offset = if let Some(first_text_line) = &self
+            let y_offset = if let Some((text_layout, first_text_line)) = &self
                 .element
                 .inline_layout_data
                 .as_ref()
-                .and_then(|text_layout| text_layout.layout.lines().next())
+                .and_then(|text_layout| Some((text_layout, text_layout.layout.lines().next()?)))
             {
                 (first_text_line.metrics().baseline
                     - layout.lines().next().unwrap().metrics().baseline)
                     / layout.scale()
+                    + text_layout.block_offset
             } else {
                 0.0
             };
@@ -1015,9 +1043,10 @@ impl ElementCx<'_, '_> {
 
         if let Some(hoisted) = &self.node.stacking_context {
             for hoisted_child in hoisted.neg_z_hoisted_children() {
+                let position = hoisted_child.position(self.node.tree(), self.node.id);
                 let pos = kurbo::Vec2 {
-                    x: hoisted_child.position.x as f64 * self.scale,
-                    y: hoisted_child.position.y as f64 * self.scale,
+                    x: position.x as f64 * self.scale,
+                    y: position.y as f64 * self.scale,
                 };
                 self.render_node(
                     scene,
@@ -1031,16 +1060,33 @@ impl ElementCx<'_, '_> {
         // Regular children
         if let Some(children) = &*self.node.paint_children.borrow() {
             for child_id in children {
-                self.render_node(scene, *child_id, parent_style_transform, clip_rect);
+                // Fixed-position children of the root element are positioned against
+                // the viewport and do not scroll with it, so cancel out the viewport
+                // scroll (applied in `paint_scene`). A fixed box contained by a
+                // transformed ancestor scrolls with it like any out-of-flow box.
+                let child = &self.context.dom.as_ref().tree()[*child_id];
+                let child_transform = if child.taffy_position() == taffy::Position::Fixed
+                    && Some(self.node.id) == self.context.root_element_id
+                {
+                    let scroll = self.context.dom.as_ref().viewport_scroll();
+                    parent_style_transform.pre_translate(kurbo::Vec2 {
+                        x: scroll.x * self.scale,
+                        y: scroll.y * self.scale,
+                    })
+                } else {
+                    parent_style_transform
+                };
+                self.render_node(scene, *child_id, child_transform, clip_rect);
             }
         }
 
         // Positive z_index hoisted nodes
         if let Some(hoisted) = &self.node.stacking_context {
             for hoisted_child in hoisted.pos_z_hoisted_children() {
+                let position = hoisted_child.position(self.node.tree(), self.node.id);
                 let pos = kurbo::Vec2 {
-                    x: hoisted_child.position.x as f64 * self.scale,
-                    y: hoisted_child.position.y as f64 * self.scale,
+                    x: position.x as f64 * self.scale,
+                    y: position.y as f64 * self.scale,
                 };
                 self.render_node(
                     scene,
@@ -1060,78 +1106,29 @@ impl ElementCx<'_, '_> {
             return;
         };
 
-        let width = self.frame.content_box.width() as u32;
-        let height = self.frame.content_box.height() as u32;
-        let svg_size = svg.size();
+        let width = self.frame.content_box.width() as f32;
+        let height = self.frame.content_box.height() as f32;
+        let svg_size = svg.tree.size();
 
         let x = self.frame.content_box.origin().x;
         let y = self.frame.content_box.origin().y;
 
+        // An SVG with an aspect ratio but no natural size is sized by the default sizing
+        // algorithm, which for `none` and `scale-down` contains it within the content box.
+        let object_fit = match self.style.clone_object_fit() {
+            ObjectFit::None | ObjectFit::ScaleDown
+                if svg.intrinsic_width().is_none()
+                    && svg.intrinsic_height().is_none()
+                    && svg.viewbox_aspect_ratio().is_some() =>
+            {
+                ObjectFit::Contain
+            }
+            object_fit => object_fit,
+        };
         let object_position = self.style.clone_object_position();
 
-        // Downdraft patch: upstream pins Contain for inline <svg> (the
-        // object-fit read was left commented out), which letterboxes any
-        // document authored for preserveAspectRatio="none" instead of
-        // stretching it. Parse the attribute — "[defer] <align> [<meet|slice>]"
-        // — onto object-fit + an alignment fraction: "none" → Fill, "slice" →
-        // Cover, otherwise Contain; xMin/xMid/xMax and YMin/YMid/YMax map to
-        // 0/0.5/1 of the axis deficit (meet margin or slice crop). Explicit
-        // CSS object-fit wins per cascade order; `fill` is also the CSS
-        // initial value so an explicit `object-fit: fill` is indistinguishable
-        // from unset — the attribute decides there, keeping plain <svg> on
-        // the spec default (xMidYMid meet). When CSS drives the fit, CSS
-        // object-position drives placement as before.
-        let svg_par = self.element.attrs().iter().find_map(|attr| {
-            if !attr
-                .name
-                .local
-                .as_ref()
-                .eq_ignore_ascii_case("preserveAspectRatio")
-            {
-                return None;
-            }
-            let mut toks = attr
-                .value
-                .split_whitespace()
-                .skip_while(|t| *t == "defer");
-            let align = toks.next()?;
-            let slice = toks.any(|t| t == "slice");
-            if align == "none" {
-                return Some((ObjectFit::Fill, 0.5f32, 0.5f32));
-            }
-            let (x_tok, y_tok) = align.split_once('Y').unwrap_or((align, ""));
-            let x_frac = match x_tok {
-                "xMin" => 0.0,
-                "xMax" => 1.0,
-                _ => 0.5,
-            };
-            let y_frac = match y_tok {
-                "Min" => 0.0,
-                "Max" => 1.0,
-                _ => 0.5,
-            };
-            let fit = if slice {
-                ObjectFit::Cover
-            } else {
-                ObjectFit::Contain
-            };
-            Some((fit, x_frac, y_frac))
-        });
-        // CSS object-fit drives unless it is at the `fill` initial value, in
-        // which case the attribute decides (meet/contained-center default).
-        let (object_fit, svg_pos) = match self.style.clone_object_fit() {
-            ObjectFit::Fill => {
-                let (fit, fx, fy) = svg_par.unwrap_or((ObjectFit::Contain, 0.5, 0.5));
-                (fit, Some((fx, fy)))
-            }
-            fit => (fit, None),
-        };
-
         // Apply object-fit algorithm
-        let container_size = taffy::Size {
-            width: width as f32,
-            height: height as f32,
-        };
+        let container_size = taffy::Size { width, height };
         let object_size = taffy::Size {
             width: svg_size.width(),
             height: svg_size.height(),
@@ -1139,36 +1136,63 @@ impl ElementCx<'_, '_> {
         let paint_size = compute_object_fit(container_size, Some(object_size), object_fit);
 
         // Compute object-position
-        let (x_offset, y_offset) = match svg_pos {
-            Some((fx, fy)) => (
-                (container_size.width - paint_size.width) * fx,
-                (container_size.height - paint_size.height) * fy,
-            ),
-            None => (
-                (object_position.horizontal.resolve(
-                    CSSPixelLength::new(container_size.width - paint_size.width)
-                        / self.scale as f32,
-                ) * self.scale as f32)
-                    .px(),
-                (object_position.vertical.resolve(
-                    CSSPixelLength::new(container_size.height - paint_size.height)
-                        / self.scale as f32,
-                ) * self.scale as f32)
-                    .px(),
-            ),
-        };
-        let x = x + x_offset as f64;
-        let y = y + y_offset as f64;
+        let x_offset = object_position.horizontal.resolve(
+            CSSPixelLength::new(container_size.width - paint_size.width) / self.scale as f32,
+        ) * self.scale as f32;
+        let y_offset = object_position.vertical.resolve(
+            CSSPixelLength::new(container_size.height - paint_size.height) / self.scale as f32,
+        ) * self.scale as f32;
+        let x = x + x_offset.px() as f64;
+        let y = y + y_offset.px() as f64;
 
-        let x_scale = paint_size.width as f64 / object_size.width as f64;
-        let y_scale = paint_size.height as f64 / object_size.height as f64;
+        let viewport = svg_viewport_affine(svg, paint_size.width, paint_size.height);
+        let transform = (self.transform * viewport).then_translate(Vec2 { x, y });
 
-        let transform = self
-            .transform
-            .pre_scale_non_uniform(x_scale, y_scale)
-            .then_translate(Vec2 { x, y });
+        // `preserveAspectRatio="… slice"` crops inside the SVG viewport after
+        // the CSS object-fit sizing above. The oversized intermediate viewport
+        // is invisible in `paint_size`/`x_offset`/`y_offset`, so force the
+        // replaced-content clip for slice even when those values appear exact.
+        let force_clip = svg.intrinsic_dimensions.preserve_aspect_ratio.slice;
+        self.with_replaced_content_clip(
+            scene,
+            container_size,
+            paint_size,
+            x_offset.px(),
+            y_offset.px(),
+            force_clip,
+            |scene| {
+                anyrender_svg::render_svg_tree(scene, &svg.tree, transform);
+            },
+        );
+    }
 
-        anyrender_svg::render_svg_tree(scene, svg, transform);
+    /// Clip replaced content to the content box when its object-fit/object-position
+    /// rect overflows it.
+    fn with_replaced_content_clip<S: PaintScene>(
+        &self,
+        scene: &mut S,
+        container_size: taffy::Size<f32>,
+        paint_size: taffy::Size<f32>,
+        x_offset: f32,
+        y_offset: f32,
+        force_clip: bool,
+        paint: impl FnOnce(&mut S),
+    ) {
+        let overflows = force_clip
+            || x_offset < 0.0
+            || y_offset < 0.0
+            || x_offset + paint_size.width > container_size.width
+            || y_offset + paint_size.height > container_size.height;
+        self.context.layer_manager.maybe_with_layer(
+            scene,
+            overflows,
+            1.0,
+            self.transform,
+            &self.frame.content_box_path(),
+            None,
+            None,
+            paint,
+        );
     }
 
     fn draw_image(&self, scene: &mut impl PaintScene) {
@@ -1211,7 +1235,17 @@ impl ElementCx<'_, '_> {
                 .pre_translate(Vec2 { x, y })
                 .pre_scale_non_uniform(x_scale, y_scale);
 
-            scene.draw_image(to_peniko_image(image, quality).as_ref(), transform);
+            self.with_replaced_content_clip(
+                scene,
+                container_size,
+                paint_size,
+                x_offset.px(),
+                y_offset.px(),
+                false,
+                |scene| {
+                    scene.draw_image(to_peniko_image(image, quality).as_ref(), transform);
+                },
+            );
         }
     }
 

@@ -16,6 +16,11 @@ import type {
     PhysicsRealmConfig,
     RaycastResult,
     ShapeCastResult,
+    VehicleControllerDesc,
+    VehicleControllerHandle,
+    VehicleWheelDesc,
+    VehicleWheelInput,
+    VehicleWheelState,
 } from "@downdraft/engine";
 import { loadPhysicsLib, type PhysicsLib } from "./rapier-backend";
 
@@ -28,6 +33,8 @@ interface RealmState {
   intersections: IntersectionPair[];
   nextControllerId: number;
   nextJointId: number;
+  nextVehicleId: number;
+  vehicles: Map<number, { body: PhysicsBody; wheelCount: number }>;
   /** Scratch buffers for the batched awake-body readback path in step(). */
   readbackIds: Uint32Array;
   readbackStates: Float32Array;
@@ -98,6 +105,8 @@ export class RapierPhysicsBackend implements PhysicsBackend {
       intersections: [],
       nextControllerId: 1,
       nextJointId: 1,
+      nextVehicleId: 1,
+      vehicles: new Map(),
       readbackIds: new Uint32Array(0),
       readbackStates: new Float32Array(0),
  };
@@ -413,6 +422,15 @@ export class RapierPhysicsBackend implements PhysicsBackend {
     }
   }
 
+  getAngularVelocityRaw(body: PhysicsBody, out: [number, number, number]): void {
+    if (this.lib?.getAngularVelocityRaw) {
+      this.lib.getAngularVelocityRaw(body.realmId, body.id, out);
+    } else {
+      const v = this.getAngularVelocity(body);
+      out[0] = v[0]; out[1] = v[1]; out[2] = v[2];
+    }
+  }
+
   setAngularVelocityRaw(body: PhysicsBody, x: number, y: number, z: number, wakeUp: boolean): void {
     const state = this.getBodyState(body);
     if (state) {
@@ -714,6 +732,56 @@ export class RapierPhysicsBackend implements PhysicsBackend {
     if (this.lib && this.lib.setCharacterColliderPosition) {
       this.lib.setCharacterColliderPosition(handle.realmId, handle.controllerId, pos);
     }
+  }
+
+  createVehicleController(realmId: number, body: PhysicsBody, desc: VehicleControllerDesc | undefined, vehicleId: number): void {
+    this.ensureLib().createVehicleController(realmId, body.id, vehicleId, desc);
+  }
+
+  destroyVehicleController(realmId: number, vehicleId: number): void {
+    this.lib?.destroyVehicleController(realmId, vehicleId);
+  }
+
+  createVehicle(body: PhysicsBody, desc: VehicleControllerDesc = {}): VehicleControllerHandle {
+    const realm = this.realms.get(body.realmId);
+    if (!realm) throw new Error(`Realm ${body.realmId} not found`);
+    const vehicleId = realm.nextVehicleId++;
+    this.createVehicleController(body.realmId, body, desc, vehicleId);
+    realm.vehicles.set(vehicleId, { body, wheelCount: 0 });
+    return { realmId: body.realmId, vehicleId, body };
+  }
+
+  destroyVehicle(handle: VehicleControllerHandle): void {
+    this.destroyVehicleController(handle.realmId, handle.vehicleId);
+    this.realms.get(handle.realmId)?.vehicles.delete(handle.vehicleId);
+  }
+
+  vehicleAddWheel(handle: VehicleControllerHandle, desc: VehicleWheelDesc): number {
+    const state = this.realms.get(handle.realmId)?.vehicles.get(handle.vehicleId);
+    if (!state) throw new Error(`Vehicle ${handle.vehicleId} not found`);
+    const wheelIndex = state.wheelCount++;
+    this.ensureLib().vehicleAddWheel(handle.realmId, handle.vehicleId, wheelIndex, desc);
+    return wheelIndex;
+  }
+
+  vehicleSetWheelInput(handle: VehicleControllerHandle, wheelIndex: number, input: VehicleWheelInput): void {
+    this.lib?.vehicleSetWheelInput(handle.realmId, handle.vehicleId, wheelIndex, input);
+  }
+
+  vehicleUpdate(handle: VehicleControllerHandle, dt: number): void {
+    this.lib?.vehicleUpdate(handle.realmId, handle.vehicleId, dt);
+  }
+
+  vehicleSpeed(handle: VehicleControllerHandle): number {
+    return this.lib?.vehicleSpeed(handle.realmId, handle.vehicleId) ?? 0;
+  }
+
+  vehicleWheelState(handle: VehicleControllerHandle, wheelIndex: number): VehicleWheelState | null {
+    return this.lib?.vehicleWheelState(handle.realmId, handle.vehicleId, wheelIndex) ?? null;
+  }
+
+  createVehicleControllerPublic(body: PhysicsBody, desc?: VehicleControllerDesc): VehicleControllerHandle {
+    return this.createVehicle(body, desc);
   }
 
   createJoint(realmId: number, parentBody: PhysicsBody, childBody: PhysicsBody, desc: JointDesc): number {

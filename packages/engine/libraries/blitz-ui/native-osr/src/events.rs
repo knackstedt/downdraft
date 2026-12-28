@@ -63,7 +63,7 @@ fn mods_bits(m: Modifiers) -> u32 {
     if m.contains(Modifiers::ALT) {
         bits |= 4;
     }
-    if m.contains(Modifiers::SUPER) {
+    if m.contains(Modifiers::META) {
         bits |= 8;
     }
     bits

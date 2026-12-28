@@ -15,4 +15,5 @@ crate-type = ["cdylib", "rlib"]
 # downdraft_platform: a host without libudev simply has no controller support
 # instead of failing to load the platform library entirely.
 [dependencies]
+downdraft-native-log = { path = "../../../native-shared/logging" }
 gilrs = "0.11"

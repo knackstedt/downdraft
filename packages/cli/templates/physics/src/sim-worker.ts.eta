@@ -9,18 +9,29 @@ import {
   PhysicsTransform,
   Query,
   RigidBody,
+  SimBufferWriter,
   spawn,
   Stage,
   system,
   Velocity,
   World,
+  type PhysicsTransformData,
+  type RigidBodyData,
+  type VelocityData,
 } from "@downdraft/engine";
+import {
+  SHAPE_TYPE_CUBE,
+  SHAPE_TYPE_SPHERE,
+  writeShapeSlot,
+} from "./shape-protocol";
 
 const log = createLogger();
 
-// Physics demo sim worker — an ECS World with gravity + integration systems
-// that spawns falling shapes. createSimWorker owns the tick loop, worker
-// protocol, and stats; this file provides onInit + onTick.
+// Physics demo sim worker — a small, deliberately transparent rigid-body
+// integration example. It uses the engine's physics component shapes as the
+// authoritative body/collider data, but keeps integration in this file so the
+// template is readable end to end. For production Rapier-backed simulation,
+// see @downdraft/engine/libraries/physics-rapier.
 
 type PhysicsBodyData = {
   bodyType: "dynamic" | "static" | "kinematic";
@@ -38,79 +49,136 @@ const PhysicsBody = Component.register<PhysicsBodyData>("PhysicsBody", {
 
 type FallingShapeData = {
   shape: "box" | "sphere";
-  size: number;
+  dimensions: [number, number, number];
   color: [number, number, number];
+  age: number;
 };
 
 const FallingShape = Component.register<FallingShapeData>("FallingShape", {
   shape: "box",
-  size: 1,
+  dimensions: [1, 1, 1],
   color: [1, 1, 1],
+  age: 0,
 });
 
-const gravityQuery = new Query([RigidBody.id, Velocity.id, PhysicsTransform.id]);
+const physicsQuery = new Query([
+  RigidBody.id,
+  Velocity.id,
+  PhysicsTransform.id,
+  PhysicsBody.id,
+  Collider.id,
+  FallingShape.id,
+]);
+const renderQuery = new Query([PhysicsTransform.id, FallingShape.id]);
+
+const GROUND_HALF_EXTENTS: [number, number, number] = [10, 0.5, 10];
+const GROUND_CENTER_Y = -1;
+const GROUND_TOP_Y = GROUND_CENTER_Y + GROUND_HALF_EXTENTS[1];
 
 let world: World;
+let writer: SimBufferWriter;
 let spawnTimer = 0;
 
 createSimWorker({
   fixedDt: 1 / 60,
 
-  onInit() {
+  onInit(sab) {
+    writer = new SimBufferWriter(sab);
+    writer.init();
     world = new World();
 
-    // Ground entity — static body that shapes bounce on.
+    // Ground entity — static box that shapes bounce on.
     spawn(world,
-      c(PhysicsBody, { bodyType: "static", mass: 0, restitution: 0.3, friction: 0.8 }),
-      c(Collider, createBoxCollider([10, 0.5, 10])),
-      c(PhysicsTransform, { position: [0, -1, 0] }),
-      c(FallingShape, { shape: "box", size: 20, color: [0.3, 0.5, 0.3] }),
+      c(PhysicsBody, { bodyType: "static", mass: 0, restitution: 0.35, friction: 0.8 }),
+      c(Collider, createBoxCollider(GROUND_HALF_EXTENTS)),
+      c(PhysicsTransform, {
+        position: [0, GROUND_CENTER_Y, 0],
+        prevPosition: [0, GROUND_CENTER_Y, 0],
+      }),
+      c(FallingShape, {
+        shape: "box",
+        dimensions: [GROUND_HALF_EXTENTS[0] * 2, GROUND_HALF_EXTENTS[1] * 2, GROUND_HALF_EXTENTS[2] * 2],
+        color: [0.22, 0.36, 0.24],
+      }),
     );
 
     world.schedule.addSystem(system(
-      "physics-gravity", Stage.Update,
+      "simple-rigid-body-integration",
+      Stage.Physics,
       (ctx) => {
-        gravityQuery.iterate(ctx.tick, (_ent, comps) => {
-          const body = comps[0] as any;
-          const vel = comps[1] as any;
-          if (body && vel && body.bodyType === "dynamic") {
-            vel.linear[1] -= 9.81 * ctx.dt * (body.gravityScale as number);
+        physicsQuery.iterate(ctx.tick, (ent, comps) => {
+          const body = comps[0] as RigidBodyData;
+          const velocity = comps[1] as VelocityData;
+          const transform = comps[2] as PhysicsTransformData;
+          const material = comps[3] as PhysicsBodyData;
+          const shape = comps[5] as FallingShapeData;
+          if (!body || !velocity || !transform || body.bodyType !== "dynamic") return;
+
+          const dt = ctx.dt;
+          shape.age += dt;
+
+          // Gravity + linear damping.
+          velocity.linear[1] -= 9.81 * dt * body.gravityScale;
+          const linearDamp = Math.max(0, 1 - body.linearDamping * dt);
+          velocity.linear[0] *= linearDamp;
+          velocity.linear[1] *= linearDamp;
+          velocity.linear[2] *= linearDamp;
+
+          transform.prevPosition[0] = transform.position[0];
+          transform.prevPosition[1] = transform.position[1];
+          transform.prevPosition[2] = transform.position[2];
+          transform.prevRotation[0] = transform.rotation[0];
+          transform.prevRotation[1] = transform.rotation[1];
+          transform.prevRotation[2] = transform.rotation[2];
+          transform.prevRotation[3] = transform.rotation[3];
+          transform.position[0] += velocity.linear[0] * dt;
+          transform.position[1] += velocity.linear[1] * dt;
+          transform.position[2] += velocity.linear[2] * dt;
+          integrateAngularVelocity(transform.rotation, velocity.angular, dt);
+
+          // Template-scale ground collision: enough to show restitution and
+          // friction without hiding the integration behind a physics engine.
+          const halfHeight = shape.dimensions[1] * 0.5;
+          const insideGroundFootprint =
+            Math.abs(transform.position[0]) <= GROUND_HALF_EXTENTS[0] &&
+            Math.abs(transform.position[2]) <= GROUND_HALF_EXTENTS[2];
+          if (insideGroundFootprint && transform.position[1] - halfHeight < GROUND_TOP_Y) {
+            transform.position[1] = GROUND_TOP_Y + halfHeight;
+            if (velocity.linear[1] < 0) {
+              velocity.linear[1] = -velocity.linear[1] * material.restitution;
+              if (Math.abs(velocity.linear[1]) < 0.35) velocity.linear[1] = 0;
+            }
+            const frictionDamp = Math.max(0, 1 - material.friction * dt * 3);
+            velocity.linear[0] *= frictionDamp;
+            velocity.linear[2] *= frictionDamp;
+            velocity.angular[0] *= frictionDamp;
+            velocity.angular[1] *= frictionDamp;
+            velocity.angular[2] *= frictionDamp;
+          }
+
+          if (transform.position[1] < -12 || shape.age > 14) {
+            world.despawn(ent);
           }
         });
       },
-      { queries: [gravityQuery] },
+      { queries: [physicsQuery] },
     ));
 
     world.schedule.addSystem(system(
-      "physics-integrate", Stage.Update,
-      (ctx) => {
-        gravityQuery.iterate(ctx.tick, (ent, comps) => {
-          const body = comps[0] as any;
-          const vel = comps[1] as any;
-          const transform = comps[2] as any;
-          if (body && vel && transform && body.bodyType === "dynamic") {
-            const [vx, vy, vz] = vel.linear as [number, number, number];
-            const [px, py, pz] = transform.position as [number, number, number];
-            const newPy = py + vy * ctx.dt;
-            transform.position = [px + vx * ctx.dt, newPy, pz + vz * ctx.dt];
-
-            if (newPy < -10) {
-              world.despawn(ent);
-            }
-          }
-        });
-      },
-      { queries: [gravityQuery] },
+      "publish-shape-state",
+      Stage.Render,
+      (ctx) => publishShapeState(ctx.tick),
+      { queries: [renderQuery] },
     ));
 
-    log.info("sim", "physics demo initialized — shapes will fall and bounce on the ground");
+    log.info("sim", "physics demo initialized — falling shapes publishing to the sim SAB");
   },
 
-  onTick(dt) {
+  onTick(dt, ctx) {
     spawnTimer += dt;
-    if (spawnTimer > 0.5) {
+    if (spawnTimer > 0.65) {
       spawnTimer = 0;
-      spawnFallingShape();
+      spawnFallingShape(ctx.rng);
     }
 
     world.step(dt);
@@ -121,35 +189,86 @@ createSimWorker({
   },
 });
 
-function spawnFallingShape(): void {
-  const isBox = Math.random() > 0.5;
-  const size = 0.5 + Math.random() * 1.5;
-  const x = (Math.random() - 0.5) * 10;
-  const z = (Math.random() - 0.5) * 10;
+function spawnFallingShape(rng: () => number): void {
+  const isBox = rng() > 0.5;
+  const size = 0.55 + rng() * 1.1;
+  const x = (rng() - 0.5) * 9;
+  const z = (rng() - 0.5) * 9;
+  const dimensions: [number, number, number] = isBox
+    ? [size, size * (0.75 + rng() * 0.5), size]
+    : [size, size, size];
+  const mass = dimensions[0] * dimensions[1] * dimensions[2];
 
   spawn(world,
     c(PhysicsBody, {
       bodyType: "dynamic",
-      mass: size * size * size,
-      restitution: 0.3 + Math.random() * 0.4,
-      friction: 0.3 + Math.random() * 0.4,
+      mass,
+      restitution: 0.32 + rng() * 0.42,
+      friction: 0.35 + rng() * 0.4,
     }),
     c(RigidBody, {
       bodyType: "dynamic",
-      mass: size * size * size,
+      mass,
       gravityScale: 1,
+      linearDamping: 0.04,
+      angularDamping: 0.08,
     }),
     c(Velocity, {
-      linear: [(Math.random() - 0.5) * 2, 0, (Math.random() - 0.5) * 2],
+      linear: [(rng() - 0.5) * 1.6, 0, (rng() - 0.5) * 1.6],
+      angular: [(rng() - 0.5) * 2.2, (rng() - 0.5) * 2.2, (rng() - 0.5) * 2.2],
     }),
-    c(PhysicsTransform, { position: [x, 15, z] }),
+    c(PhysicsTransform, {
+      position: [x, 9 + rng() * 5, z],
+      rotation: [0, 0, 0, 1],
+      prevPosition: [x, 9, z],
+      prevRotation: [0, 0, 0, 1],
+    }),
     c(Collider, isBox
-      ? createBoxCollider([size / 2, size / 2, size / 2])
-      : createSphereCollider(size * 0.5)),
+      ? createBoxCollider([dimensions[0] / 2, dimensions[1] / 2, dimensions[2] / 2])
+      : createSphereCollider(dimensions[0] / 2)),
     c(FallingShape, {
       shape: isBox ? "box" : "sphere",
-      size: isBox ? size : size * 0.5,
-      color: [Math.random(), Math.random(), Math.random()],
+      dimensions,
+      color: [0.25 + rng() * 0.7, 0.25 + rng() * 0.7, 0.35 + rng() * 0.6],
     }),
   );
+}
+
+function publishShapeState(tick: number): void {
+  let count = 0;
+  renderQuery.iterate(tick, (entity, comps) => {
+    const transform = comps[0] as PhysicsTransformData;
+    const shape = comps[1] as FallingShapeData;
+    writeShapeSlot(writer, count, {
+      type: shape.shape === "sphere" ? SHAPE_TYPE_SPHERE : SHAPE_TYPE_CUBE,
+      position: transform.position,
+      rotation: transform.rotation,
+      dimensions: shape.dimensions,
+      color: shape.color,
+      id: entity.index + 1,
+    });
+    count++;
+  });
+  writer.setEntityCount(count);
+  writer.incrementTick();
+}
+
+/** Integrate angular velocity into a unit quaternion (q += 0.5 * ωq * dt). */
+function integrateAngularVelocity(
+  rotation: [number, number, number, number],
+  angular: [number, number, number],
+  dt: number,
+): void {
+  const [x, y, z, w] = rotation;
+  const [wx, wy, wz] = angular;
+  const hx = 0.5 * dt * (wx * w + wy * z - wz * y);
+  const hy = 0.5 * dt * (-wx * z + wy * w + wz * x);
+  const hz = 0.5 * dt * (wx * y - wy * x + wz * w);
+  const hw = 0.5 * dt * (-wx * x - wy * y - wz * z);
+  const nx = x + hx, ny = y + hy, nz = z + hz, nw = w + hw;
+  const length = Math.hypot(nx, ny, nz, nw) || 1;
+  rotation[0] = nx / length;
+  rotation[1] = ny / length;
+  rotation[2] = nz / length;
+  rotation[3] = nw / length;
 }

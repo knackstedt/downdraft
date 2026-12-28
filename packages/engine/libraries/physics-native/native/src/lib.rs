@@ -1,3 +1,4 @@
+#![deny(clippy::print_stdout, clippy::print_stderr)]
 mod body;
 mod character;
 mod collider;
@@ -5,7 +6,10 @@ mod joint;
 mod query;
 mod realm;
 mod step;
+mod vehicle;
 mod world;
+
+downdraft_native_log::dd_native_log_export!();
 
 use realm::RealmManager;
 use std::os::raw::{c_int, c_uint};
@@ -818,7 +822,6 @@ mod tests {
         unsafe {
             body::get_linvel(&w, 7, o);
             let v = std::slice::from_raw_parts(o, 3);
-            println!("linvel {:?}", v);
             assert!(v[1] < -0.3, "expected vy < -0.3, got {}", v[1]);
         }
     }
@@ -879,7 +882,129 @@ mod raw_tests {
             &(),
             &(),
         );
-        println!("linvel {:?}", bodies.get(h).unwrap().linvel());
         assert!(bodies.get(h).unwrap().linvel().y < -0.3);
     }
+}
+
+// ── Raycast vehicles ────────────────────────────────────────────────────
+
+#[no_mangle]
+pub extern "C" fn dd_vehicle_create(
+    realm_id: c_int,
+    vehicle_id: c_int,
+    body_id: c_int,
+    up_axis: c_int,
+    forward_axis: c_int,
+) -> c_int {
+    ffi(-1, || {
+        with_manager(|m| match m.get_realm(realm_id) {
+            Some(realm) => vehicle::create(realm, vehicle_id, body_id, up_axis, forward_axis),
+            None => -1,
+        })
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn dd_vehicle_destroy(realm_id: c_int, vehicle_id: c_int) -> c_int {
+    ffi(-1, || {
+        with_manager(|m| match m.get_realm(realm_id) {
+            Some(realm) => vehicle::destroy(realm, vehicle_id),
+            None => -1,
+        })
+    })
+}
+
+/// # Safety
+/// `f` must point to vehicle::WHEEL_F32_LEN f32s.
+#[no_mangle]
+pub unsafe extern "C" fn dd_vehicle_add_wheel(
+    realm_id: c_int,
+    vehicle_id: c_int,
+    wheel_index: c_int,
+    f_ptr: *const f32,
+) -> c_int {
+    ffi(-1, || {
+        with_manager(|m| match m.get_realm(realm_id) {
+            Some(realm) => vehicle::add_wheel(realm, vehicle_id, wheel_index, f_ptr),
+            None => -1,
+        })
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn dd_vehicle_set_wheel_input(
+    realm_id: c_int,
+    vehicle_id: c_int,
+    wheel_index: c_int,
+    engine: f32,
+    brake: f32,
+    steering: f32,
+    friction_slip: f32,
+    side_friction: f32,
+) -> c_int {
+    ffi(-1, || {
+        with_manager(|m| match m.get_realm(realm_id) {
+            Some(realm) => vehicle::set_wheel_input(
+                realm,
+                vehicle_id,
+                wheel_index,
+                engine,
+                brake,
+                steering,
+                friction_slip,
+                side_friction,
+            ),
+            None => -1,
+        })
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn dd_vehicle_update(realm_id: c_int, vehicle_id: c_int, dt: f32) -> c_int {
+    ffi(-1, || {
+        with_manager(|m| match m.get_realm(realm_id) {
+            Some(realm) => vehicle::update(realm, vehicle_id, dt),
+            None => -1,
+        })
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn dd_vehicle_speed(realm_id: c_int, vehicle_id: c_int) -> f32 {
+    ffi(0.0, || {
+        with_manager(|m| match m.get_realm(realm_id) {
+            Some(realm) => vehicle::speed(realm, vehicle_id),
+            None => 0.0,
+        })
+    })
+}
+
+/// # Safety
+/// `out_f` must point to ≥12 f32s and `out_i` to ≥1 i32.
+#[no_mangle]
+pub unsafe extern "C" fn dd_vehicle_wheel_state(
+    realm_id: c_int,
+    vehicle_id: c_int,
+    wheel_index: c_int,
+    out_f: *mut f32,
+    out_i: *mut c_int,
+) -> c_int {
+    ffi(-1, || {
+        with_manager(|m| match m.get_realm(realm_id) {
+            Some(realm) => vehicle::wheel_state(realm, vehicle_id, wheel_index, out_f, out_i),
+            None => -1,
+        })
+    })
+}
+
+/// ABI version — bump whenever this cdylib's exported symbol surface or wire
+/// layout changes in a way the JS FFI layer cannot safely consume. The JS side
+/// binds `dd_abi_version` before the full spec so stale fetched/dev artifacts
+/// fail loudly instead of missing symbols or corrupting calls.
+pub const DD_PHYSICS_ABI_VERSION: u32 = 2;
+
+/// ABI handshake export — this symbol's name must never change.
+#[no_mangle]
+pub extern "C" fn dd_abi_version() -> u32 {
+    DD_PHYSICS_ABI_VERSION
 }

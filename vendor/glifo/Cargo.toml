@@ -11,9 +11,9 @@
 
 [package]
 edition = "2024"
-rust-version = "1.88"
+rust-version = "1.89"
 name = "glifo"
-version = "0.2.0"
+version = "0.4.0"
 build = false
 autolib = false
 autobins = false
@@ -54,12 +54,28 @@ std = [
     "vello_common/std",
     "skrifa/std",
 ]
-# DownDraft patch: rasterize text glyph masks with the real FreeType
-# rasterizer (full TrueType hinting) instead of skrifa outlines. Optional so
-# the crate stays no_std-capable and freetype-free for other consumers.
-freetype = [
+# DownDraft patch: glyph coverage-mask backends (see src/mask.rs). `mask` is
+# the shared dispatch/enum layer each backend implies — enabling any backend
+# turns it on. Runtime selection via DD_TEXT_BACKEND.
+mask = [
     "std",
+]
+# Real FreeType masks (FT_Render_Glyph) — the only backend that can emit
+# LCD subpixel masks, and the only one dragging in a C dependency.
+freetype = [
+    "mask",
     "dep:freetype-sys",
+]
+# swash scaler + zeno coverage raster.
+swash = [
+    "mask",
+    "dep:swash",
+]
+# glifo's own skrifa hinting + zeno coverage raster — pure Rust, smallest
+# dependency footprint (skrifa is already a dep; zeno is leaf).
+direct = [
+    "mask",
+    "dep:zeno",
 ]
 
 [lib]
@@ -106,6 +122,18 @@ default-features = false
 version = "0.18.1"
 optional = true
 
+[dependencies.zeno]
+version = "0.3.3"
+optional = true
+default-features = false
+features = ["eval", "std"]
+
+[dependencies.swash]
+version = "0.2.10"
+optional = true
+default-features = false
+features = ["scale", "render", "std"]
+
 [dependencies.skrifa]
 version = "0.44.0"
 features = ["autohint_shaping"]
@@ -115,7 +143,7 @@ default-features = false
 version = "1.15.1"
 
 [dependencies.vello_common]
-version = "0.1.0"
+version = "0.3.0"
 default-features = false
 
 [lints.clippy]
@@ -159,3 +187,12 @@ unused_import_braces = "warn"
 unused_lifetimes = "warn"
 unused_macro_rules = "warn"
 unused_qualifications = "warn"
+
+[lints.rust.unexpected_cfgs]
+level = "warn"
+priority = 0
+check-cfg = [
+    "cfg(disable_dispatch_sse4_2)",
+    "cfg(disable_dispatch_avx2)",
+    "cfg(disable_dispatch_avx512)",
+]

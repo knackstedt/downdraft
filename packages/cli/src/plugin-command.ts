@@ -126,15 +126,15 @@ async function pluginNew(args: string[], modMode: boolean): Promise<void> {
 }
 
 function pluginList(args: string[]): void {
-  // Find all apps/*/plugins/*/{plugin.json,mod.json} (monorepo), or
+  // Find all dev/apps/*/plugins/*/{plugin.json,mod.json} (monorepo), or
   // <appDir>/plugins/* when running inside a standalone app repo.
   const monorepoRoot = findMonorepoRoot();
   const filterApp = args.find((a) => !a.startsWith("--"));
 
   let appDirs: { name: string; dir: string }[];
   if (monorepoRoot) {
-    // apps/ holds tracked in-repo apps; games/ holds local clones.
-    appDirs = ["apps", "games"]
+    // dev/apps/ holds tracked in-repo development apps; games/ holds local clones.
+    appDirs = ["dev/apps", "games"]
       .flatMap((base) => {
         const dir = join(monorepoRoot, base);
         return existsSync(dir)
@@ -142,13 +142,13 @@ function pluginList(args: string[]): void {
           : [];
       });
     if (appDirs.length === 0) {
-      log.info("plugin", "No apps/ or games/ directories found.");
+      log.info("plugin", "No dev/apps/ or games/ directories found.");
       return;
     }
   } else {
     const appDir = findAppDirUpward();
     if (!appDir) {
-      log.info("plugin", "No apps/ directory found and not inside an app repo.");
+      log.info("plugin", "No dev/apps/ directory found and not inside an app repo.");
       return;
     }
     appDirs = [{ name: basename(appDir), dir: appDir }];
@@ -202,7 +202,7 @@ Usage:
 
 Commands:
   new     Scaffold a new ${modMode ? "mod" : "plugin"} directory
-  list    List discovered ${modMode ? "mods + plugins" : "plugins + mods"} in apps/*/plugins/*
+  list    List discovered ${modMode ? "mods + plugins" : "plugins + mods"} in dev/apps/*/plugins/*
 
 Options for 'new':
   --format <format>     Plugin format: worker-js, quickjs, wasm, asset${modMode ? " (default: asset)" : " (default: worker-js)"}

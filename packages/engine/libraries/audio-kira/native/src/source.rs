@@ -1,16 +1,15 @@
 use crate::engine::{amp_to_db, AudioEngine};
 use kira::sound::static_sound::{StaticSoundData, StaticSoundSettings};
-use kira::Tween;
+use kira::{Panning, PlaybackRate, Tween};
 use std::io::Cursor;
 
 // `format` is retained for FFI stability — kira's symphonia probe
 // auto-detects the container (wav/ogg/mp3/flac) from the bytes.
-pub fn load_buffer(engine: &mut AudioEngine, data: &[u8], _format: i32) -> i32 {
-    let sound_data = match StaticSoundData::from_cursor(Cursor::new(data.to_vec())) {
-        Ok(d) => d,
-        Err(_) => return -1,
-    };
+pub fn decode_buffer(data: &[u8], _format: i32) -> Option<StaticSoundData> {
+    StaticSoundData::from_cursor(Cursor::new(data.to_vec())).ok()
+}
 
+pub fn insert_buffer(engine: &mut AudioEngine, sound_data: StaticSoundData) -> i32 {
     let id = engine.next_buffer_id;
     engine.next_buffer_id += 1;
     engine.buffers.insert(id, sound_data);
@@ -63,6 +62,21 @@ pub fn resume(engine: &mut AudioEngine, sound_id: i32) {
 pub fn set_volume(engine: &mut AudioEngine, sound_id: i32, volume: f32) {
     if let Some(handle) = engine.sounds.get_mut(&(sound_id as u32)) {
         handle.set_volume(amp_to_db(volume), Tween::default());
+    }
+}
+
+/// Multiplicative playback rate — 1.0 is unity, 2.0 is an octave up.
+/// Affects both speed and pitch (tape-style varispeed).
+pub fn set_playback_rate(engine: &mut AudioEngine, sound_id: i32, rate: f64) {
+    if let Some(handle) = engine.sounds.get_mut(&(sound_id as u32)) {
+        handle.set_playback_rate(PlaybackRate(rate.max(0.0)), Tween::default());
+    }
+}
+
+/// -1.0 hard left .. 1.0 hard right.
+pub fn set_panning(engine: &mut AudioEngine, sound_id: i32, pan: f32) {
+    if let Some(handle) = engine.sounds.get_mut(&(sound_id as u32)) {
+        handle.set_panning(Panning(pan.clamp(-1.0, 1.0)), Tween::default());
     }
 }
 

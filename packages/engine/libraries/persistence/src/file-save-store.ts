@@ -358,7 +358,7 @@ export class FileSaveStore implements ISaveStore {
         },
       };
 
-      log.info("file-save-store", `Loaded slot '${slot}'`);
+      log.debug("file-save-store", `Loaded slot '${slot}'`);
       // Load blobs if requested
       let blobs: Record<string, ArrayBuffer> | undefined;
       if (includeBlobs) {

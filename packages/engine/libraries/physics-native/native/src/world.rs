@@ -1,4 +1,4 @@
-use rapier3d::control::KinematicCharacterController;
+use rapier3d::control::{DynamicRayCastVehicleController, KinematicCharacterController};
 use rapier3d::prelude::*;
 use std::collections::HashMap;
 
@@ -38,6 +38,8 @@ pub struct PhysicsWorld {
     pub impulse_controllers: std::collections::HashSet<i32>,
     /// App joint id → Rapier impulse joint handle.
     pub joint_map: HashMap<i32, ImpulseJointHandle>,
+    /// App vehicle id → raycast vehicle controller.
+    pub vehicle_map: HashMap<i32, DynamicRayCastVehicleController>,
     pub ccd_solver: CCDSolver,
     /// Persistent integration params — dt is stored here so `setIntegrationDt`
     /// matches the WASM backend's semantics (step() reads the stored dt).
@@ -63,6 +65,7 @@ impl PhysicsWorld {
             controller_map: HashMap::new(),
             impulse_controllers: std::collections::HashSet::new(),
             joint_map: HashMap::new(),
+            vehicle_map: HashMap::new(),
             ccd_solver: CCDSolver::new(),
             integration_params: IntegrationParameters::default(),
         }

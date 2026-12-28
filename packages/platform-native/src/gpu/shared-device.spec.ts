@@ -9,6 +9,7 @@ import { ptr } from "../ffi/ffi-adapter";
 import {
     borrowGpuBuffer,
     borrowGpuTexture,
+    cloneGpuTexture,
     importGpuTexture,
 } from "./borrow";
 import { GpuPassMailbox } from "./pass-channel";
@@ -231,9 +232,59 @@ describe.skipIf(!GPU_OK)("GpuShareBroker", () => {
     expect(v1.isValid()).toBe(false);
     expect(v2.isValid()).toBe(false);
   });
+
+  it("cloneTextureForWorker exports an alias that outlives the source handle", () => {
+    const { device } = makeDevice();
+    const broker = new GpuShareBroker(device);
+    const tex = device.createTexture({
+      size: [8, 8, 1], format: "rgba8unorm", usage: 0x02 | 0x04,
+    });
+    const alias = broker.cloneTextureForWorker(tex as unknown as WgpuTexture);
+    expect(alias).not.toBeNull();
+    tex.destroy();
+    alias!.transfer();
+
+    // The receiving side owns the alias as soon as transfer() runs — even
+    // after the host source handle is gone, writes through it must reference
+    // a live Arc-backed wgpu texture rather than a recycled box.
+    const imported = importGpuTexture(alias!.ptr, { width: 8, height: 8, format: "rgba8unorm" });
+    device.queue.writeTexture(
+      { texture: imported as unknown as GPUTexture },
+      new Uint8Array(8 * 8 * 4),
+      { bytesPerRow: 8 * 4, rowsPerImage: 8 },
+      { width: 8, height: 8, depthOrArrayLayers: 1 },
+    );
+    imported.destroy();
+    device.destroy();
+  });
 });
 
 describe.skipIf(!GPU_OK)("borrow/import GPU resources", () => {
+  it("cloned texture aliases remain valid after the source handle is destroyed", () => {
+    const { device } = makeDevice();
+    const tex = device.createTexture({
+      size: [16, 16, 1], format: "rgba8unorm", usage: 0x02 | 0x04, // COPY_DST | TEXTURE_BINDING
+    });
+    const clone = cloneGpuTexture(tex as unknown as WgpuTexture);
+    expect(clone).not.toBeNull();
+
+    // This is the cross-thread handoff invariant: the source box can die
+    // immediately after cloning because the clone owns another Arc-backed
+    // alias of the same wgpu texture.
+    tex.destroy();
+    const px = new Uint8Array(16 * 16 * 4);
+    px[0] = 255;
+    px[3] = 255;
+    device.queue.writeTexture(
+      { texture: clone as unknown as GPUTexture },
+      px,
+      { bytesPerRow: 16 * 4, rowsPerImage: 16 },
+      { width: 16, height: 16, depthOrArrayLayers: 1 },
+    );
+    clone!.destroy();
+    device.destroy();
+  });
+
   it("borrowed wrappers never release the owner's handle", () => {
     const { device } = makeDevice();
     const tex = device.createTexture({

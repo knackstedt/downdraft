@@ -1,0 +1,19 @@
+{
+  "name": "devtools-target",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "draft dev",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@downdraft/cli": "workspace:*",
+    "@downdraft/engine": "workspace:*",
+    "@downdraft/platform-native": "workspace:*",
+    "@downdraft/devtools": "workspace:*"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "typescript": "^5.6.0"
+  }
+}

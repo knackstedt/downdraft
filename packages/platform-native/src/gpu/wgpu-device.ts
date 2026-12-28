@@ -9,6 +9,8 @@
 // ============================================================================
 
 import { createLogger } from "@downdraft/engine/util/logger";
+import { existsSync } from "node:fs";
+import { dirname, join } from "node:path";
 import type { ptr } from "../ffi/ffi-adapter";
 import { resolveGpuPolicy, type GpuBackend } from "./adapter-policy";
 import {
@@ -35,7 +37,7 @@ import {
 import { flushPipelineCache, initPipelineCache } from "./pipeline-cache";
 import { trackForRelease, untrack } from "./registry";
 import { WgpuCommandEncoder } from "./wgpu-encoder";
-import { loadWgpuAsync, loadWgpuEx, wgpu } from "./wgpu-ffi";
+import { loadWgpuAsync, loadWgpuEx, loadWgpuSurfaceAdapter, wgpu } from "./wgpu-ffi";
 import {
     WgpuBindGroup,
     WgpuBindGroupLayout,
@@ -52,6 +54,35 @@ import {
 } from "./wgpu-resources";
 
 const log = createLogger("info");
+
+/** Packaged Windows apps can borrow the SwiftShader Vulkan ICD staged with
+ *  the optional CEF runtime. This is the stable software-rendering path on
+ *  Windows: wgpu otherwise lands on D3D12 WARP in GPU-less VMs, where the
+ *  warp.dll rasterizer has proven crashy under sustained rendering. Returns
+ *  the ICD manifest when both it and the ICD dll are present. */
+export function bundledVulkanSwiftShaderManifest(): string | null {
+  if (process.platform !== "win32") return null;
+  const nativeDir = join(dirname(process.execPath), "native");
+  const manifest = join(nativeDir, "vk_swiftshader_icd.json");
+  return existsSync(manifest) && existsSync(join(nativeDir, "vk_swiftshader.dll"))
+    ? manifest
+    : null;
+}
+
+/** Make the packaged SwiftShader ICD visible to the Vulkan loader without
+ *  hiding real hardware drivers. VK_ADD_DRIVER_FILES is additive, unlike
+ *  VK_DRIVER_FILES; an explicit user/driver configuration always wins. */
+export function configureBundledVulkanSwiftShader(): void {
+  const manifest = bundledVulkanSwiftShaderManifest();
+  if (!manifest) return;
+  if (process.env.VK_DRIVER_FILES || process.env.VK_ICD_FILENAMES) return;
+  const existing = process.env.VK_ADD_DRIVER_FILES;
+  if (!existing) process.env.VK_ADD_DRIVER_FILES = manifest;
+  else if (!existing.split(";").includes(manifest)) {
+    process.env.VK_ADD_DRIVER_FILES = `${existing};${manifest}`;
+  }
+}
+
 
 /**
  * One macrotask yield for the async GPU-request poll loop. Routes through
@@ -152,6 +183,7 @@ export class WgpuGPU {
    *  @param opts.software — include software ICDs in this instance's Vulkan
    *  driver set; the software-fallback tier creates its instance with it. */
   constructor(backend?: GpuBackend, opts?: { software?: boolean }) {
+    configureBundledVulkanSwiftShader();
     // Backend restriction (gpu.backend / DOWNDRAFT_GPU_BACKEND) must happen at
     // instance creation — the adapter set is enumerated from it. "auto" and
     // libs that predate the _ex export take the original env-driven path
@@ -198,7 +230,7 @@ export class WgpuGPU {
   }
 
   async requestAdapter(
-    options?: GPURequestAdapterOptions & { forceFallbackAdapter?: boolean },
+    options?: GPURequestAdapterOptions & { forceFallbackAdapter?: boolean; surfacePtr?: ptr },
   ): Promise<WgpuAdapter | null> {
     const powerPref = options?.powerPreference === "low-power" ? 1 : 2;
     // Per-request software-adapter flag — the software-fallback retry in
@@ -206,18 +238,41 @@ export class WgpuGPU {
     // them; on older libs the flag is silently dropped (the spawn-time
     // DOWNDRAFT_GPU env still forces fallback inside the shim).
     const forceFallback = options?.forceFallbackAdapter ? 1 : 0;
+    // A live window surface turns on the native surface-aware request: wgpu
+    // filters incompatible adapters, and the Rust shim applies the
+    // Linux/Wayland output-GPU override rules.
+    // Only pass surfaces owned by THIS instance (adapter-boot passes 0 for
+    // secondary-backend instances while the window surface is still bound to
+    // the primary instance).
+    const surfacePtr = options?.surfacePtr ?? 0;
     let adapterPtr: ptr = 0;
     const ex = loadWgpuEx();
+    const surfaceAware = surfacePtr ? loadWgpuSurfaceAdapter() : null;
     const asyncShim = loadWgpuAsync();
-    if (ex && asyncShim) {
+    if (surfaceAware && asyncShim) {
       // Async path: the GPU wait runs on a detached Rust thread — this
       // promise genuinely yields so module load and the event pump keep
       // running instead of blocking inside a synchronous FFI spin.
+      const token = surfaceAware.wgpu_shim_request_adapter_for_surface_async(
+        this.instancePtr,
+        surfacePtr,
+        powerPref,
+        forceFallback,
+      );
+      adapterPtr = (await awaitGpuOp(token, this.instancePtr)) ?? 0;
+    } else if (ex && asyncShim) {
       const token = ex.wgpu_shim_request_adapter_async_ex(this.instancePtr, powerPref, forceFallback);
       adapterPtr = (await awaitGpuOp(token, this.instancePtr)) ?? 0;
     } else if (asyncShim) {
       const token = asyncShim.wgpu_shim_request_adapter_async(this.instancePtr, powerPref);
       adapterPtr = (await awaitGpuOp(token, this.instancePtr)) ?? 0;
+    } else if (surfaceAware) {
+      adapterPtr = surfaceAware.wgpu_shim_request_adapter_for_surface(
+        this.instancePtr,
+        surfacePtr,
+        powerPref,
+        forceFallback,
+      );
     } else if (ex) {
       adapterPtr = ex.wgpu_shim_request_adapter_ex(this.instancePtr, powerPref, forceFallback);
     } else {

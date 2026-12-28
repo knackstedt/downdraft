@@ -58,11 +58,11 @@ export interface LaunchOptions {
   extraEnv?: Record<string, string>;
   /** Additional error patterns to ignore (regexes, matched against console output). */
   ignoreErrorPatterns?: RegExp[];
-  /** Deprecated alias for `app` — a path whose `apps/<name>/` or
-   *  `examples/<name>/` segment supplies the app name. */
+  /** Deprecated alias for `app` — a path whose `dev/apps/<name>/` (or legacy
+   *  `apps|examples/<name>/`) segment supplies the app name. */
   configPath?: string;
   /** Override for the native entry point (default: src/native-entry.ts
-   *  inside the app dir, or apps/<app>/src/native-entry.ts when running
+   *  inside the app dir, or dev/apps/<app>/src/native-entry.ts when running
    *  from the monorepo root). */
   nativeEntry?: string;
 }
@@ -130,15 +130,15 @@ export async function sleep(ms: number): Promise<void> {
 
 /**
  * Does a runnable app exist for `name`? Looks for `downdraft.config.json` or
- * `src/native-entry.ts` under `apps/<name>`, `games/<name>` (local clones),
- * and `examples/<name>` relative to the repo root. App repos may live outside
+ * `src/native-entry.ts` under `dev/apps/<name>` or `games/<name>`
+ * (local clones) relative to the repo root. App repos may live outside
  * this repo — specs should guard with
  * `describe.skipIf(!appAvailable("x"))` so the suite passes on checkouts
  * without them.
  */
 export function appAvailable(name: string): boolean {
   const root = resolve(import.meta.dir, "..", "..");
-  for (const base of ["apps", "games", "examples"].values()) {
+  for (const base of ["dev/apps", "games"].values()) {
     const dir = join(root, base, name);
     if (existsSync(join(dir, "downdraft.config.json")) || existsSync(join(dir, "src", "native-entry.ts"))) {
       return true;
@@ -155,9 +155,9 @@ export { findFreePort };
 
 export async function launchApp(opts: LaunchOptions = {}): Promise<AppProcess> {
   // Infer the app name from configPath when not given — legacy specs pass a
-  // `apps/<name>/...` path whose first segment names the app.
+  // `dev/apps/<name>/...` path whose final container segment names the app.
   const app = opts.app
-    ?? opts.configPath?.match(/(?:^|\/)(?:apps|examples)\/([^/]+)\//)?.[1]
+    ?? opts.configPath?.match(/(?:^|\/)(?:dev\/apps|apps|examples)\/([^/]+)\//)?.[1]
     ?? "packaging-smoke";
 
   const launched = await launchAppProcess({

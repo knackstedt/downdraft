@@ -19,6 +19,8 @@
 //     --node-bin=<path>         node binary to ship (default: PATH lookup)
 //     --deno-bin=<path>         deno binary to ship (default: PATH lookup)
 //     --mcp                     retain the MCP automation endpoint
+//     --bytecode                embed pre-compiled bytecode in the bun binary (default — the flag is a no-op kept for compatibility)
+//     --no-bytecode             opt out of bytecode embedding (smaller binary, slower cold start)
 //
 // Runtime matrix — what the "binary" actually is per --runtime:
 //   bun   → `bun build --compile` via package-native.mjs — one self-contained
@@ -74,7 +76,7 @@ import { tmpdir } from "node:os";
 import { basename, dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { engineConditions } from "./engine-source.mjs";
-import { resolvePlatLibDir } from "./native-lib-fetch.mjs";
+import { platformLibCandidates, resolvePlatLibDir } from "./native-lib-fetch.mjs";
 
 // ── Args ──
 
@@ -114,6 +116,11 @@ for (const f of formats.values()) {
 }
 const mode = flagValue("mode") ?? "prod";
 const retainMcp = hasFlag("mcp");
+// Bytecode embedding is package-native.mjs's default for the bun runtime —
+// --bytecode is a compatibility no-op, --no-bytecode opts back out.
+// Meaningless for node/deno trees.
+const useBytecode = hasFlag("bytecode");
+const noBytecode = hasFlag("no-bytecode");
 
 const titleize = (s) => String(s).replace(/-/g, " ").replace(/\b\w/g, (c) => c.toUpperCase());
 const productName = flagValue("product-name") ?? pkg.productName ?? build.productName ?? titleize(pkg.name ?? basename(appDir));
@@ -210,6 +217,24 @@ function resolveSpec(spec, importer) {
 function bundlePath(absPath) {
   return relative(repoRoot, absPath).replace(/\\/g, "/").replace(/\.[jt]sx?$/, ".mjs")
     .split("/").map((s) => (s === ".." ? "_.._" : s)).join("/");
+}
+
+// ESM entry shim shared by the bundle-tree runtimes (node/deno). The
+// compile-cache prelude MUST run before the dynamic import so the whole
+// module graph is covered — a static import would hoist past it.
+// enableCompileCache is feature-detected (node >= 22.8 API; absent on older
+// node and deno) and never throws, but the import itself is guarded for
+// runtimes without node:module. No directory argument: the default
+// ($TMPDIR/node-compile-cache or NODE_COMPILE_CACHE) is version-keyed and
+// self-limiting — the first launch after boot pays full compile, later
+// launches skip it. NODE_DISABLE_COMPILE_CACHE=1 is the kill switch.
+function entryShim(entryRel) {
+  return `try {
+  const { enableCompileCache } = await import("node:module");
+  enableCompileCache?.();
+} catch { /* runtime without compile-cache support — best effort */ }
+await import("./${entryRel}");
+`;
 }
 
 function assetRel(absPath) {
@@ -523,20 +548,16 @@ async function pkgRoot(name) {
 
 async function stageEngineLibs(nativeDir) {
   mkdirSync(nativeDir, { recursive: true });
-  // Same probe order as package-native.mjs — platform dir, installed
-  // platform-native, per-target npm platform package.
+  // Same probe order as package-native.mjs — monorepo platform dir, then
+  // the per-target npm platform package.
   const platPkg = await pkgRoot("@downdraft/platform-native");
   const platNpm = await pkgRoot(`@downdraft/native-${platKey}`);
   const engineRoot = await pkgRoot("@downdraft/engine");
-  // <platPkg>/<platKey> is fetch-native's postinstall dest and only ever
-  // holds libdowndraft_platform — probe it last so it can't shadow the full
-  // @downdraft/native-<plat>-<arch> bundle (see package-native.mjs).
-  const platLibCandidates = [...new Set([
-    join(repoRoot, "packages/platform-native/native", platKey),
-    platPkg && join(platPkg, "native", platKey),
-    platNpm && join(platNpm, "lib"),
-    platPkg && join(platPkg, platKey),
-  ].filter(Boolean))];
+  // <platPkg>/native/<platKey> is fetch-native's postinstall dest and only
+  // holds the platform sidecars — probe it after the full
+  // @downdraft/native-<plat>-<arch> bundle so it can't shadow the engine
+  // cdylibs (see package-native.mjs).
+  const platLibCandidates = platformLibCandidates(platKey, repoRoot, platPkg, platNpm);
   // Foreign-platform optional deps aren't installed on this host — fetch
   // the @downdraft/native-<plat>-<arch> tarball from npm into a cache.
   const platPkgVersion = platPkg &&
@@ -557,7 +578,7 @@ async function stageEngineLibs(nativeDir) {
   } catch { /* published package — probed via node resolution below */ }
   const libFileName = (n) => platKey.startsWith("win32") ? `${n}.dll`
     : platKey.startsWith("darwin") ? `lib${n}.dylib` : `lib${n}.so`;
-  for (const crate of CRATES.filter((c) => c.pkg !== "downdraft-platform")) {
+  for (const crate of CRATES.filter((c) => !["downdraft-platform", "downdraft-webui-cef"].includes(c.pkg))) {
     const file = libFileName(crate.lib);
     const pkgRel = crate.dir.replace(/^packages\/engine\//, "");
     const candidates = [
@@ -574,12 +595,31 @@ async function stageEngineLibs(nativeDir) {
       if (existsSync(p)) { copyFileSync(p, join(nativeDir, file)); break; }
     }
   }
+
+  if (platKey.startsWith("linux-") || platKey.startsWith("win32-")) {
+    const implName = `@downdraft/native-webui-cef-${platKey}`;
+    const implRoot = await pkgRoot(implName);
+    if (implRoot) {
+      const runtimeDir = join(implRoot, "lib");
+      const cefLib = join(runtimeDir, libFileName("downdraft_webui_cef"));
+      const chromiumLib = join(runtimeDir, platKey.startsWith("win32-") ? "libcef.dll" : "libcef.so");
+      const helper = join(runtimeDir, platKey.startsWith("win32-") ? "downdraft_cef_helper.exe" : "downdraft_cef_helper");
+      if (existsSync(cefLib) && existsSync(chromiumLib) && existsSync(helper)) {
+        cpSync(runtimeDir, nativeDir, { recursive: true });
+        console.log(`staged optional CEF runtime (${implName})`);
+      } else {
+        console.warn(`warning: ${implName} resolved without a complete CEF runtime — packaged CEF webviews will be unavailable`);
+      }
+    } else if (await pkgRoot("@downdraft/webui-cef")) {
+      console.warn(`warning: @downdraft/webui-cef is installed but ${implName} did not resolve — packaged CEF webviews will be unavailable`);
+    }
+  }
 }
 
 /** App-owned native artifacts: <app>/native/dist/<plat>/ → appdir/native/.
  *  Covers .so cdylibs AND .node napi addons (all three desktop runtimes can
  *  load napi). The convention app-side loaders resolve — see
- *  apps/<name>/src/tests/native/native-bridge-lib.ts. */
+ *  <app>/src/tests/native/native-bridge-lib.ts. */
 function stageAppNative(nativeDir) {
   const dist = join(appDir, "native", "dist", platKey);
   if (!existsSync(dist)) return;
@@ -605,6 +645,8 @@ if (runtime === "bun") {
     `--product-name=${productName}`,
     `--product-version=${version}`,
     ...(retainMcp ? ["--mcp"] : []),
+    ...(useBytecode ? ["--bytecode"] : []),
+    ...(noBytecode ? ["--no-bytecode"] : []),
     resolve(entry),
     join(appdir, exeName),
   ], { cwd: repoRoot });
@@ -633,7 +675,7 @@ if (runtime === "bun") {
 
   // Entry shim + type:module marker (same pattern as package-mobile).
   const entryRel = bundlePath(resolve(entry));
-  writeFileSync(join(bundleDir, "index.js"), `await import("./${entryRel}");\n`);
+  writeFileSync(join(bundleDir, "index.js"), entryShim(entryRel));
   writeFileSync(join(bundleDir, "package.json"), JSON.stringify({ type: "module" }) + "\n");
 
   // koffi + platform prebuild — node's FFI fallback needs real files.

@@ -15,6 +15,7 @@
 //! - `Rect` — pixel-space rect + the packed-u64 ABI encoding
 //!   (x<<48|y<<32|w<<16|h — same packing `dd_osr_frame_rect` uses).
 
+#![deny(clippy::print_stdout, clippy::print_stderr)]
 use std::collections::HashSet;
 use std::os::raw::c_int;
 use std::sync::atomic::{AtomicBool, Ordering};

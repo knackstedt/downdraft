@@ -1,155 +1,155 @@
 # DownDraft Engine — API Reference for AI Companions
 
-## Architecture
+DownDraft is a TypeScript-first app engine on the native winit + wgpu runtime. Applications run in one native process; Bun, Node, or Deno can host the JavaScript. There is no Electron shell, browser preload boundary, or browser-facing Vite server.
 
-DownDraft is a TypeScript-first app engine built on winit + wgpu (a single native process, hosted under Bun, Node, or Deno — Bun is the default) + WebGPU, with an MCP server enabling AI agents to design, build, debug, and manage apps via natural language.
+Use this file as a starting point, not as a substitute for the installed type definitions. The exact API for the app's dependency version is in `node_modules/@downdraft/*/`. Public documentation is at <https://downdraft.dev/>.
 
-**Execution contexts:**
-1. **Native host (main thread)** — App module, renderer, render loop, engine orchestrator, MCP server, asset manager
-2. **Sim worker** — ECS world, app systems, physics, AI, modules (SharedArrayBuffer channels for frame sync)
-3. **DB worker** — Persistence layer with schema versioning
+## Runtime architecture
 
-## ECS (Entity Component System)
+1. **Main thread / native host** — `src/native-entry.ts` boots through `runNativeAppModule()`. The host owns the winit window, wgpu device/surface, `downdraft` bridge, renderer, input capture, save-store facade, devtools overlay, and MCP server.
+2. **Simulation worker** — game/app simulation normally runs in a dedicated worker created with `createSimWorker()`. It owns ECS world state and fixed-step simulation.
+3. **Services worker** — blocking host services such as file-backed saves and the SQLite import cache run behind the host services boundary.
+4. **Optional workers** — html-ui raster workers, task workers, plugin workers, and GPU-producing workers may exist depending on the app.
 
-- **Entity**: `{ index: u32, generation: u32 }` — generational indices prevent stale-handle corruption
-- **Component**: Plain data class implementing `Component` interface, registered with `ComponentId`
-- **Archetype**: Set of component types, SoA column storage for cache-friendly iteration
-- **Query**: Declares read/write access to component types, returns matching archetypes
-- **System**: Function `(query, resources, commands) => void`
-- **Schedule**: Single-threaded by default, dependency-ordered. Multi-threading via module/SAB.
-- **Events**: Double-buffered channels (written this tick, readable next tick)
-- **Commands**: Deferred operations (spawn/despawn, add/remove component) applied at stage boundaries
+High-frequency renderer↔sim state uses SharedArrayBuffer channels. Control, events, saves, and RPC use worker messaging. Do not serialize hot per-frame state through `postMessage`.
 
-### Hierarchy
-- Parent/child tree stored in side table (not archetype columns) — avoids archetype moves on reparenting
-- Dirty-flag propagation: parent Transform change marks children dirty (O(depth))
-- Lazy world matrix: computed on read when dirty
+## App boot contract
 
-### Change Detection
-- Per-component `lastChanged` tick counter — O(1) check for consumers
-- Cross-thread: `Atomics` on SAB headers for frame sync
+```ts
+// src/native-entry.ts
+import { runNativeAppModule } from "@downdraft/platform-native";
+import { appModule } from "./app-module";
 
-## Core API
-
-```typescript
-import { World, Camera, MeshBuilder, Component, system, createLogger } from "@downdraft/engine";
-
-// Define components
-const Health = Component.register<{ current: number; max: number }>("Health", { current: 100, max: 100 });
-
-// Define a system
-const damageSystem = system(
-  (w: World, dt: number) => {
-    const view = w.view([Health]);
-    for (const ent of view) {
-      const health = w.getComponent(ent, Health);
-      if (health && health.data.current <= 0) {
-        w.despawn(ent);
-      }
-    }
-  }
-);
-
-// Setup
-const world = new World();
-const camera = new Camera();
-camera.setAspect(16, 9);
-world.setResource("camera", camera);
-
-// Spawn entities
-const entity = world.spawn();
-world.addComponent(entity, Health.create({ current: 50, max: 100 }));
-
-// Procedural meshes
-const cube = MeshBuilder.cube(1);
-const sphere = MeshBuilder.sphere(0.5, 16, 16);
+await runNativeAppModule(appModule, {
+  title: "My App",
+  appId: "downdraft-my-app",
+});
 ```
 
-## Module System
+`appId` is required and stable: it scopes user data, saves, caches, window state, and the optional single-instance lock. `desktopAppId` is separate Linux desktop/window identity and defaults to `appId`.
 
-Modules are loadable packages that register systems, components, resources, and assets.
+The declarative module shape is:
 
-```typescript
-import { Module } from "@downdraft/engine";
+```ts
+import type { AppModule } from "@downdraft/engine/app/main";
 
-const myModule: Module = {
-  name: "my-module",
-  register(ctx: ModuleContext) {
-    // Register components, systems, resources
+export const appModule: AppModule = {
+  renderer: (surface) => new AppRenderer(surface),
+  sim: () => new MyWorkerHost(),       // omit for renderer-only apps
+  events: {
+    example_event: (data, ctx) => {},
   },
+  save: { engineVersion: "0.1.0" },
+  onReady(ctx) {},
+  onDispose(ctx) {},
 };
-
-world.registerModule(myModule);
 ```
 
-### Engine Libraries (`@downdraft/engine/libraries/*`)
-- `@downdraft/engine/libraries/water` — Gerstner waves, refraction, reflection
-- `@downdraft/engine/libraries/physics-rapier` — Rapier physics backend
-- `@downdraft/engine/libraries/physics-native` — Pure-TS physics backend
-- `@downdraft/engine/libraries/marching-cubes` — Volumetric deformable terrain
-- `@downdraft/engine/libraries/surface-nets` — Surface nets mesh extraction
-- `@downdraft/engine/libraries/models` — GLTF/GLB/PLY/3DS model loading
-- `@downdraft/engine/libraries/audio-kira` — Kira audio backend
-- `@downdraft/engine/libraries/entities` — Generic model renderer
-- `@downdraft/engine/libraries/lighting` — Lighting system
-- `@downdraft/engine/libraries/weather` — Weather simulation
-- `@downdraft/engine/libraries/weatherfx` — Cloud particle effects
-- `@downdraft/engine/libraries/navmesh` — Navigation meshes
-- `@downdraft/engine/libraries/persistence` — Save system (directory-handle + file stores)
-- `@downdraft/engine/libraries/networking` — Multiplayer networking
-- `@downdraft/engine/libraries/gaussian-splats` — Gaussian splat rendering
-- `@downdraft/engine/libraries/sand` — Falling-sand simulation
-- `@downdraft/engine/libraries/stickman` — Stickman skeleton rendering
+Renderer-owned workers use `simFromRenderer: (renderer) => renderer.getWorkerHost()` instead of `sim`; never write a no-op sim adapter.
 
-### Engine Modules (`@downdraft/engine/modules/*`)
-- `@downdraft/engine/modules/debug` — DevTools panel, scene inspector, GPU debugging
-- `@downdraft/engine/modules/camera-controls` — Camera input handling
-- `@downdraft/engine/modules/terrain` — Terrain composition (marching-cubes + LOD)
-- `@downdraft/engine/modules/movement-3d` — 3D player movement
-- `@downdraft/engine/modules/movement-2d` — 2D grid-based movement
-- `@downdraft/engine/modules/sailing` — Sailing mechanics (wind, buoyancy, steering)
-- `@downdraft/engine/modules/mcp` — MCP automation server
-- `@downdraft/engine/modules/xr` — WebXR support
+## Simulation workers
 
-### App Modules (to-the-ocean example: `@to-the-ocean/module-*`)
-- `@to-the-ocean/module-crafting` — Crafting recipes and system
-- `@to-the-ocean/module-inventory` — Inventory system
-- `@to-the-ocean/module-wildlife` — Wildlife AI (fish, sharks, eels, etc.)
-- `@to-the-ocean/module-buoyancy` — Water buoyancy physics
-- `@to-the-ocean/module-collision` — Entity collision detection
+Worker entry:
 
-### App Libraries (to-the-ocean example: `@to-the-ocean/library-*`)
-- `@to-the-ocean/library-items` — Item definitions and management
-- `@to-the-ocean/library-fishing` — Fishing mechanics
-- `@to-the-ocean/library-economy` — Market/trading system
-- `@to-the-ocean/library-survival` — Survival stats (hunger, thirst, oxygen)
-- `@to-the-ocean/library-boats` — Boat building and piloting
+```ts
+import { createSimWorker } from "@downdraft/engine";
 
-## Builder Modes
-
-| Mode | Use case |
-|---|---|
-| **dev** | Full DevTools, hot-reload, telemetry. Fastest iteration. |
-| **debug** | Local verification on the production native runtime. |
-| **prod** | Optimized production build. No devtools/debug overhead. |
-
-## CLI Commands
-
-```
-draft new [path] [options]      Scaffold a new app project
-draft dev [options]             Start dev server with HMR
-draft debug [options]           Run engine in debug mode
-draft release [options]         Unified build + package + sign pipeline
-                                (--stage=build|package|release, --target=win|linux|mac|all)
-draft assets <cmd>              Manage remote asset packs
+createSimWorker({
+  fixedDt: 1 / 60,
+  seed: 12345,
+  onInit(sab, control, config) {},
+  onTick(dt, ctx) {
+    // Use ctx.rng(), never Math.random(), for sim randomness.
+  },
+});
 ```
 
-## MCP Tools (for AI agents)
+Main-thread host:
 
-The MCP server exposes tools for scene management, entity operations, component manipulation, material/shader editing, mesh import, animation, lighting, camera, physics, audio, scripting, asset management, debugging, checkpoints, and build/export.
+```ts
+import { SimWorkerHost, allocateSimBuffer } from "@downdraft/engine";
 
-## Conventions
+export class MyWorkerHost extends SimWorkerHost<MyApi> {
+  constructor() { super(allocateSimBuffer()); }
 
-- **Logging**: No manual `[module]` prefixes — automatic source attribution
-- **Loops**: Prefer indexed `for` loops over `for..of`
-- **Package manager**: Bun (workspace protocol for internal deps)
+  // Keep this exact inline shape; Vite must statically rewrite it.
+  protected createWorker(): Worker {
+    return new Worker(new URL("./my-worker.ts", import.meta.url), { type: "module" });
+  }
+}
+```
+
+Useful host methods include `pause()`, `resume()`, `step()`, `setSpeed()`, `getStats()`, `writeInput()`, `writeInputF32()`, `onSimEvent()`, `save()`, `load()`, and `captureState()`.
+
+## ECS
+
+The ECS is archetype-based and single-threaded. Components are definitions created with defaults:
+
+```ts
+import { component, queryFromDefs, Stage, system, World } from "@downdraft/engine";
+import { c, spawn } from "@downdraft/engine/scene";
+
+const Position = component("Position", { x: 0, y: 0 });
+const Velocity = component("Velocity", { x: 0, y: 0 });
+
+const world = new World();
+const entity = spawn(world, c(Position, { x: 3 }), c(Velocity, { x: 1 }));
+
+const movement = queryFromDefs(Position, Velocity);
+world.schedule.addSystem(system("movement", Stage.Update, (ctx) => {
+  movement.iterate(ctx.tick, (entity, [pos, vel]) => {
+    pos.x += vel.x * ctx.dt;
+    pos.y += vel.y * ctx.dt;
+  });
+}, { queries: [movement] }));
+```
+
+Important semantics:
+
+- Entities are generational handles; stale handles fail validation.
+- Structural mutations are deferred and flushed at step boundaries.
+- Events are double-buffered: written this tick, read next tick.
+- Change detection is opt-in through `ChangeTracker`; it is not automatic.
+- Systems are dependency-ordered within stages, not parallel-scheduled.
+
+## Input, saves, and UI
+
+- Input is captured by the renderer/main thread and written into the input SAB for the sim. Use the input guide and `InputBufferWriter`/`InputBufferReader` types from the installed version.
+- Saves are normally wired through `AppModule.save`, worker-side `save` verbs, and `createSaveSystem`/`createGridSaveSystem` where applicable. Use `ctx.save`/`ctx.load`; do not write directly to ad-hoc files.
+- `html-ui` is the normal HTML/CSS application UI tier. It rasterizes documents in a worker and composites them as native textures. `native-osr` is world-space UI; `webui` is the optional heavyweight browser-backed tier.
+
+## Modules and libraries
+
+The **Module System** uses typed dependency injection. Engine libraries are declared in `AppModule.libraries`; renderer modules are registered with `ctx.renderer.useRendererModule?.(...)`. Inspect `packages`/`node_modules` for the exact library exports available in the app's engine version.
+
+Common library families include physics (`physics-rapier`, `physics-native`), audio (`audio-kira`), models, lighting, water, terrain, weather, persistence, networking, navigation, particles/weather effects, and html-ui kit helpers. Do not assume a library exists merely because it is listed in older documentation — verify the export before using it.
+
+## CLI commands
+
+Use the local package binary through `bunx` unless already inside a `bun run` script:
+
+```bash
+bunx draft dev                 # native window + tiered HMR
+bunx draft dev --runtime=node  # Node+tsx host
+bunx draft devtools            # standalone devtools viewer
+bunx draft release             # build and package
+bunx draft mcp instances       # running app instances
+bunx draft mcp tools           # automation tools exposed by the running app
+```
+
+`draft debug` is currently a diagnostic shell, not an app launcher.
+
+## MCP automation workflow
+
+The `.devin/config.json` MCP server is a stdio bridge to an already-running app's automation endpoint. Start the app first (`bunx draft dev` or the harness being debugged), then use the MCP tools. Always list tools before calling them; app-specific tools vary.
+
+Standard tools commonly include screenshot capture, input injection, key/click dispatch, condition waits, semantic state reads, UI state reads, and inspectable get/set. The bridge auto-discovers running instances; use explicit app/pid selectors only when multiple apps are running.
+
+## Conventions and pitfalls
+
+- Never assume `Bun.*`, `bun:ffi`, or `bun:test` in runtime code; Bun, Node, and Deno are supported hosts.
+- Use `ctx.rng` in sim code. Avoid `Date.now()` for simulation decisions.
+- Do not request a second GPU device in app code; use the host device or documented worker-sharing APIs.
+- Do not create a `document` or DOM canvas assumption; native apps use `RenderSurface`.
+- Follow the logging and loop rules in `.devin/rules/`.
+- Verify APIs against the installed `@downdraft/*` version before editing. The engine is `0.x` and APIs can change.

@@ -25,7 +25,6 @@ export interface CommandEntry {
 // Mobile target vocabulary: android | ios | all
 // ---------------------------------------------------------------------------
 
-const DESKTOP_TARGETS = ["win", "linux", "mac", "all"] as const;
 const RELEASE_TARGETS = ["win", "linux", "mac", "android", "all"] as const;
 const RELEASE_STAGES = ["build", "package", "release"] as const;
 const RENDERER_TARGETS = ["gpu", "cpu"] as const;
@@ -42,7 +41,7 @@ export const COMMANDS: CommandEntry[] = [
     summary: "Native build + package pipeline — compiles the app to a standalone binary via scripts/package-native.mjs",
     schema: {
       flags: [
-        { name: "app", alias: "g", type: "string", description: "App to release (apps/<app>). For multiple apps, use --apps. If omitted, infers from the current directory, or defaults to the only app in apps/." },
+        { name: "app", alias: "g", type: "string", description: "App to release (dev/apps/<app> in the engine repo). For multiple apps, use --apps. If omitted, infers from the current directory, or defaults to the only app in dev/apps/." },
         { name: "apps", type: "string", description: "Comma-separated app names (e.g. app-a,app-b)" },
         { name: "target", alias: "t", type: "string", default: "all", enum: [...RELEASE_TARGETS], description: "Target platform(s): win, linux, mac, android, or all (android can't mix with desktop targets)" },
         { name: "format", type: "string", description: "Package format(s), comma-separated: dir, deb, appimage, flatpak, rpm (linux only; default: build.linux.target in package.json, else dir)" },
@@ -51,6 +50,11 @@ export const COMMANDS: CommandEntry[] = [
         { name: "mode", type: "string", default: "prod", enum: [...BUILD_MODES], description: "Build mode" },
         { name: "abi", type: "string", default: "arm64-v8a", description: "Android ABI(s): arm64-v8a, x86_64, or all (android target only)" },
         { name: "min-sdk", type: "string", description: "Android minimum SDK (default 30; android target only)" },
+        { name: "icon", type: "string", description: "App icon image (Android launcher icon; default: build.icon, assets/icon.png, or the embedded default)" },
+        { name: "keystore", type: "string", description: "Android signing keystore path (or DOWNDRAFT_ANDROID_KEYSTORE; default: ~/.android/debug.keystore)" },
+        { name: "keystore-pass", type: "string", description: "Android keystore password (prefer DOWNDRAFT_ANDROID_KEYSTORE_PASS to keep it out of the command line)" },
+        { name: "keystore-alias", type: "string", description: "Android signing key alias (or DOWNDRAFT_ANDROID_KEYSTORE_ALIAS; default androiddebugkey)" },
+        { name: "key-pass", type: "string", description: "Android signing key password when different from the keystore password (prefer DOWNDRAFT_ANDROID_KEY_PASS)" },
         { name: "node-flavor", type: "string", description: "Embedded Node build flavor: full (default) or lite — lite drops intl/inspector/sqlite/amaro (android target only)" },
         { name: "libs", type: "string", description: "Force-include optional engine cdylibs, comma-separated (android target only)" },
         { name: "exclude-libs", type: "string", description: "Exclude optional engine cdylibs, comma-separated (android target only)" },
@@ -59,6 +63,8 @@ export const COMMANDS: CommandEntry[] = [
         { name: "skip-build", type: "boolean", description: "Alias for --stage=package" },
         { name: "build-only", type: "boolean", description: "Alias for --stage=build" },
         { name: "mcp", type: "boolean", description: "Retain the MCP automation endpoint in the packaged binary" },
+        { name: "bytecode", type: "boolean", description: "Embed pre-compiled bytecode in the bun-compiled binary — this is now the default; the flag is a no-op kept for compatibility (bun runtime only)" },
+        { name: "no-bytecode", type: "boolean", description: "Opt out of bytecode embedding — smaller binary, slower cold start (bun runtime only)" },
         { name: "webui", type: "string", enum: ["cef", "wpe", "none", "auto"], description: "Heavyweight web UI backend to stage: cef (Chromium — desktop default), wpe (embedded WebKit — linux/android), none, or auto (default: webui.backend in downdraft.config.json, else auto)" },
         { name: "verbose", alias: "v", type: "boolean", description: "Verbose logging" },
       ],
@@ -71,7 +77,7 @@ export const COMMANDS: CommandEntry[] = [
     schema: {
       positionals: [{ name: "path", description: "Target directory (default: current dir)" }],
       flags: [
-        { name: "template", type: "string", default: "minimal", description: "Project template (minimal | physics | full | appmodule)" },
+        { name: "template", type: "string", default: "minimal", description: "Project template (minimal | physics | full | appmodule | app)" },
         { name: "name", type: "string", description: "Project name (defaults to directory basename)" },
         { name: "description", type: "string", description: "Project description" },
         { name: "author", type: "string", description: "Author name (written as { name } in package.json)" },
@@ -122,7 +128,7 @@ export const COMMANDS: CommandEntry[] = [
   {
     name: "debug",
     usage: "draft debug [path] [options]",
-    summary: "Run the engine in debug mode with profiling/visualization",
+    summary: "Debug-mode diagnostic shell (currently does not launch the app)",
     schema: {
       positionals: [{ name: "path", description: "Project path (default: current dir)" }],
       flags: [
@@ -165,14 +171,57 @@ export const COMMANDS: CommandEntry[] = [
         { name: "out", type: "string", description: "Write image/binary result blocks to file(s)" },
         { name: "max-bytes", type: "number", description: "Cap printed output in bytes (default 262144)" },
         { name: "schema", type: "string", description: "tools action: print one tool's inputSchema JSON" },
-        { name: "app", alias: "g", type: "string", description: "run action: app name (apps/<name>)" },
+        { name: "app", alias: "g", type: "string", description: "run action: app name (dev/apps/<name>)" },
         { name: "entry", type: "string", description: "run action: explicit native entry file" },
         { name: "headed", type: "boolean", description: "run action: show the app window" },
-        { name: "gpu", type: "string", enum: ["auto", "hardware", "swiftshader"], description: "run action: WebGPU backend (default: swiftshader)" },
+        { name: "gpu", type: "string", enum: ["auto", "hardware", "swiftshader"], description: "run action: WebGPU backend (default: auto)" },
         { name: "deterministic", type: "boolean", description: "run action: DOWNDRAFT_DETERMINISTIC=1 (fixed seed, paused render loop)" },
         { name: "port", alias: "p", type: "number", description: "run action: pin the MCP port (default: auto)" },
         { name: "timeout", type: "number", description: "Per-request timeout ms; readiness budget for run" },
         { name: "verbose", alias: "v", type: "boolean", description: "Verbose logging" },
+      ],
+    },
+  },
+  {
+    name: "plugin",
+    usage: "draft plugin <new|list> [args] [options]",
+    summary: "Manage user-authored plugins (scaffold plugin.json manifests or list discovered plugins/mods)",
+    schema: {
+      positionals: [
+        { name: "command", required: true, description: "new | list" },
+        { name: "args", variadic: true, description: "new: <name>; list: optional app filter" },
+      ],
+      flags: [
+        { name: "format", type: "string", enum: ["worker-js", "quickjs", "wasm", "asset"], description: "Plugin format for new (default: worker-js)" },
+        { name: "app", type: "string", description: "Target app appId (required for new)" },
+        { name: "name", type: "string", description: "Display name (default: derived from id)" },
+        { name: "version", type: "string", default: "1.0.0", description: "Plugin version" },
+        { name: "author", type: "string", description: "Author name" },
+        { name: "description", type: "string", description: "Short description" },
+        { name: "target", type: "string", description: "Target directory (default: current dir)" },
+        { name: "force", type: "boolean", description: "Overwrite if the target directory exists" },
+      ],
+    },
+  },
+  {
+    name: "mod",
+    usage: "draft mod <new|list> [args] [options]",
+    summary: "Manage user-authored mods (alias for draft plugin; scaffolds mod.json manifests)",
+    schema: {
+      positionals: [
+        { name: "command", required: true, description: "new | list" },
+        { name: "args", variadic: true, description: "new: <name>; list: optional app filter" },
+      ],
+      flags: [
+        { name: "format", type: "string", enum: ["worker-js", "quickjs", "wasm", "asset"], description: "Plugin format for new (default: asset)" },
+        { name: "app", type: "string", description: "Target app appId (required for new)" },
+        { name: "name", type: "string", description: "Display name (default: derived from id)" },
+        { name: "version", type: "string", default: "1.0.0", description: "Plugin version" },
+        { name: "author", type: "string", description: "Author name" },
+        { name: "description", type: "string", description: "Short description" },
+        { name: "target", type: "string", description: "Target directory (default: current dir)" },
+        { name: "force", type: "boolean", description: "Overwrite if the target directory exists" },
+        { name: "with", type: "string", enum: ["assets", "maps", "physics", "shader-postfx", "shader-material"], description: "Include extension bucket (repeatable)" },
       ],
     },
   },
@@ -182,7 +231,7 @@ export const COMMANDS: CommandEntry[] = [
     summary: "Run e2e tests via bun:test (SwiftShader + deterministic by default; default specs use the in-app MCP RPC harness)",
     schema: {
       flags: [
-        { name: "app", alias: "g", type: "string", required: true, description: "App to test (apps/<app>)" },
+        { name: "app", alias: "g", type: "string", required: true, description: "App to test (dev/apps/<app>)" },
         { name: "spec", alias: "s", type: "string", description: "Spec file to run (default: tests/e2e/<app>-smoke.spec.ts)" },
         { name: "port", alias: "p", type: "number", default: 0, description: "MCP port (0 = auto-assign a free port)" },
         { name: "renderer", alias: "r", type: "string", default: "cpu", enum: [...RENDERER_TARGETS], description: "WebGPU backend: cpu=SwiftShader, gpu=hardware" },

@@ -68,22 +68,7 @@ impl PendingInput {
         text: Option<String>,
     ) -> blitz_traits::events::BlitzKeyEvent {
         use blitz_traits::events::{BlitzKeyEvent, KeyState};
-        let key = match key {
-            "Escape" => Key::Escape,
-            "Enter" => Key::Enter,
-            "Tab" => Key::Tab,
-            "Backspace" => Key::Backspace,
-            "Delete" => Key::Delete,
-            "ArrowUp" => Key::ArrowUp,
-            "ArrowDown" => Key::ArrowDown,
-            "ArrowLeft" => Key::ArrowLeft,
-            "ArrowRight" => Key::ArrowRight,
-            "Alt" => Key::Alt,
-            "Shift" => Key::Shift,
-            "Control" => Key::Control,
-            "Meta" => Key::Meta,
-            other => Key::Character(other.to_string()),
-        };
+        let key = Key::from_str(key).unwrap_or_else(|_| Key::Character(key.to_string()));
         BlitzKeyEvent {
             key,
             code: Code::from_str(code).unwrap_or(Code::Unidentified),

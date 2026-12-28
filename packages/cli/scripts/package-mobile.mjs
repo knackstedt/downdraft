@@ -21,10 +21,11 @@
 //   import.meta.dir/.url rewrites resolve under $DOWNDRAFT_BUNDLE_DIR/
 //   dd-assets/…; Worker() spawns resolve real extracted files.
 //
-// APK assembly uses Android build-tools directly (aapt2 → zip jniLibs →
-// zipalign → apksigner debug sign) — the app is hasCode=false so no dex or
-// Gradle is required. packages/android-shell/gradle/ is the equivalent
-// Android Studio skeleton.
+// APK assembly uses Android build-tools directly (javac/d8 → aapt2 → zip
+// jniLibs+classes.dex → zipalign → apksigner debug sign) — no Gradle is
+// required. The tiny dex'd shell layer owns Android IME focus/input; the
+// engine, winit event loop, wgpu stack, and embedded libnode remain native.
+// packages/android-shell/gradle/ is the equivalent Android Studio skeleton.
 //
 // Mirrors the bundling rules in package-native.mjs — keep the regexes and
 // rewrite semantics in sync.
@@ -40,6 +41,7 @@ import { tmpdir } from "node:os";
 import { basename, dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { engineConditions } from "./engine-source.mjs";
+import { resolveNpmLibDir } from "./native-lib-fetch.mjs";
 
 // ── args ──
 
@@ -96,7 +98,7 @@ const envPairs = argv.filter((a) => a.startsWith("--env=")).map((a) => a.slice(6
 const positional = argv.filter((a) => !a.startsWith("--"));
 const [entry, outfileArg] = positional;
 if (!entry || !outfileArg) {
-  console.error("usage: bun package-mobile.mjs [--abi=...] [--mode=...] [--app-id=...] [--app-name=...] [--version=...] [--min-sdk=...] [--node-flavor=full|lite] [--libs=a,b] [--exclude-libs=a,b] [--no-strip] [--env KEY=VAL]... [--install|--launch] [--mcp] <entry.ts> <out.apk>");
+  console.error("usage: bun package-mobile.mjs [--abi=...] [--mode=...] [--app-id=...] [--app-name=...] [--version=...] [--icon=png] [--min-sdk=...] [--node-flavor=full|lite] [--libs=a,b] [--exclude-libs=a,b] [--no-strip] [--keystore=path --keystore-pass=pass --keystore-alias=name --key-pass=pass] [--env KEY=VAL]... [--install|--launch] [--mcp] <entry.ts> <out.apk>");
   process.exit(1);
 }
 
@@ -112,6 +114,15 @@ const engineConds = engineConditions(argv, resolve(entry));
 const scriptDir = dirname(fileURLToPath(import.meta.url));
 const monorepoRoot = resolve(scriptDir, "../../..");
 const appDir = dirname(dirname(resolve(entry)));
+// In the engine checkout package-mobile can rebuild and read the scattered
+// crate dist/ trees directly. In a published @downdraft/cli install those
+// paths do not exist; Android artifacts then come from the lockstep npm
+// binary packages (fetched manually because npm os/cpu filtering never
+// selects android packages on a desktop host).
+const monorepoTree = existsSync(join(monorepoRoot, "scripts/build-native.mjs")) &&
+  existsSync(join(monorepoRoot, "packages/android-shell"));
+const cliVersion = JSON.parse(readFileSync(join(scriptDir, "..", "package.json"), "utf-8")).version ?? null;
+const artifactCacheRoot = join(appDir, "node_modules", ".cache");
 
 // Branding: flags → app package.json → defaults.
 let pkg = {};
@@ -132,6 +143,18 @@ const appName = flagValue("app-name") ?? pkg.productName ?? pkg.build?.productNa
 const versionName = flagValue("version") ?? pkg.version ?? "0.0.1";
 const verParts = (versionName.match(/\d+/g) ?? ["0"]).map(Number);
 const versionCode = Math.max(1, (verParts[0] ?? 0) * 10000 + (verParts[1] ?? 0) * 100 + (verParts[2] ?? 0));
+
+const DEFAULT_ICON = fileURLToPath(new URL("./default-icon.png", import.meta.url));
+function resolveIcon() {
+  const explicit = flagValue("icon") ?? pkg.build?.icon;
+  const candidates = [
+    explicit ? resolve(appDir, explicit) : null,
+    join(appDir, "assets/icon.png"),
+    join(appDir, "icon.png"),
+  ].filter(Boolean);
+  return candidates.find((p) => existsSync(p)) ?? (existsSync(DEFAULT_ICON) ? DEFAULT_ICON : null);
+}
+const iconPath = resolveIcon();
 
 // ── Android SDK / build-tools discovery ──
 
@@ -207,6 +230,24 @@ function resolveSpec(spec, importer) {
 function bundlePath(absPath) {
   return relative(repoRoot, absPath).replace(/\\/g, "/").replace(/\.[jt]sx?$/, ".mjs")
     .split("/").map((s) => (s === ".." ? "_.._" : s)).join("/");
+}
+
+// ESM entry shim shared by the bundle-tree runtimes (node/deno). The
+// compile-cache prelude MUST run before the dynamic import so the whole
+// module graph is covered — a static import would hoist past it.
+// enableCompileCache is feature-detected (node >= 22.8 API; absent on older
+// node and deno) and never throws, but the import itself is guarded for
+// runtimes without node:module. No directory argument: the default
+// ($TMPDIR/node-compile-cache or NODE_COMPILE_CACHE) is version-keyed and
+// self-limiting — the first launch after boot pays full compile, later
+// launches skip it. NODE_DISABLE_COMPILE_CACHE=1 is the kill switch.
+function entryShim(entryRel) {
+  return `try {
+  const { enableCompileCache } = await import("node:module");
+  enableCompileCache?.();
+} catch { /* runtime without compile-cache support — best effort */ }
+await import("./${entryRel}");
+`;
 }
 
 function assetRel(absPath) {
@@ -525,8 +566,7 @@ if (!build.success) {
 // Entry shim: the shell always runs bundle/index.js (CJS-safe dynamic
 // import — no type:module package.json needed for the .mjs outputs).
 const entryRel = bundlePath(resolve(entry));
-writeFileSync(join(bundleDir, "index.js"),
-  `await import("./${entryRel}");\n`);
+writeFileSync(join(bundleDir, "index.js"), entryShim(entryRel));
 writeFileSync(join(bundleDir, "package.json"), JSON.stringify({ type: "module" }) + "\n");
 
 // ── node_modules: koffi + the ABI-matched @koromix/koffi-android-* prebuild ──
@@ -648,6 +688,111 @@ if (envPairs.length) {
   if (staged) console.log(`[package-mobile] staged ${staged} app-native addon(s) into bundle/native/`);
 }
 
+// libnode.so — node-mobile build tree or npm platform package. Resolved
+// BEFORE build-native/artifact staging because the ICU data lives beside it.
+// --node-flavor=<f> looks in dist/android-<f>/ first. Published npm artifacts
+// are full-flavor only; lite remains a local node-mobile build option.
+const libnodeCache = new Map();
+function resolveLibnode(abi) {
+  const cached = libnodeCache.get(abi);
+  if (cached) return cached;
+  const promise = (async () => {
+    const arch = abi.startsWith("arm64") ? "arm64" : "x64";
+    const pkgName = `@downdraft/native-mobile-android-${arch}`;
+    const libnodeCandidates = [
+      nodeFlavor !== "full"
+        ? join(monorepoRoot, `packages/node-mobile/build/dist/android-${nodeFlavor}`, abi, "libnode.so")
+        : null,
+      join(monorepoRoot, "packages/node-mobile/build/dist/android", abi, "libnode.so"),
+      join(monorepoRoot, `packages/native-mobile-android-${arch}/lib/libnode.so`),
+    ].filter(Boolean);
+    let libnode = libnodeCandidates.find(existsSync);
+    const pkgCandidates = [];
+    try {
+      pkgCandidates.push(join(dirname(appRequire.resolve(`${pkgName}/package.json`)), "lib"));
+    } catch { /* absent */ }
+    if (!libnode) {
+      const hit = pkgCandidates.map((d) => join(d, "libnode.so")).find(existsSync);
+      if (hit) libnode = hit;
+    }
+    if (!libnode && nodeFlavor === "full") {
+      const libDir = await resolveNpmLibDir(pkgName, `mobile-android-${arch}`,
+        pkgCandidates, artifactCacheRoot, cliVersion);
+      if (libDir) libnode = join(libDir, "libnode.so");
+    }
+    if (!libnode || !existsSync(libnode)) {
+      const flavorNote = nodeFlavor === "full"
+        ? `or make ${pkgName}@${cliVersion} reachable on npm`
+        : "non-full flavors must be built locally";
+      throw new Error(`libnode.so for ${abi} not found — build via packages/node-mobile/scripts/build-android.mjs ${flavorNote}`);
+    }
+    return libnode;
+  })();
+  libnodeCache.set(abi, promise);
+  return promise;
+}
+
+// Android engine artifacts (shell + optional cdylibs) are flat lib/ dirs in
+// @downdraft/native-android-<arch>. npm never installs them as host optional
+// deps (os=android), so resolve an explicitly installed copy first and then
+// fetch the lockstep tarball into the app's cache.
+async function resolveAndroidArtifactDir(abi) {
+  const arch = abi.startsWith("arm64") ? "arm64" : "x64";
+  const platKey = `android-${arch}`;
+  const pkgName = `@downdraft/native-${platKey}`;
+  const candidates = [join(monorepoRoot, "packages", `native-${platKey}`, "lib")];
+  try {
+    candidates.push(join(dirname(appRequire.resolve(`${pkgName}/package.json`)), "lib"));
+  } catch { /* absent */ }
+  return resolveNpmLibDir(pkgName, platKey, candidates, artifactCacheRoot, cliVersion);
+}
+
+function resolveWpeAndroidVendor() {
+  const candidates = [
+    join(monorepoRoot, "packages/engine/libraries/webui/vendor/wpe-android"),
+  ];
+  try {
+    const engineRoot = dirname(appRequire.resolve("@downdraft/engine/package.json"));
+    candidates.push(join(engineRoot, "libraries/webui/vendor/wpe-android"));
+  } catch { /* engine package absent */ }
+  return candidates.find((d) => existsSync(join(d, "classes.jar"))) ?? null;
+}
+
+function requireWpeAndroidVendor() {
+  const vendor = resolveWpeAndroidVendor();
+  if (vendor) return vendor;
+  throw new Error(
+    "wpe-android runtime missing — run packages/engine/libraries/webui/scripts/fetch-wpe-android.mjs " +
+    "in the engine checkout, or stage the extracted wpeview AAR at " +
+    "<app>/node_modules/@downdraft/engine/libraries/webui/vendor/wpe-android. " +
+    "The large WPE runtime is not currently carried by the npm Android artifact packages.",
+  );
+}
+
+// small-icu full-flavor libnode needs the exact-version external ICU data
+// for break iteration (Intl.Segmenter). build-android.mjs stages icudt*l.dat
+// beside libnode; carry it inside the extracted bundle so android-shell can
+// point NODE_ICU_DATA at it before node::Start. The data is endian-tagged
+// little-endian and shared by every Android ABI here, so stage one copy.
+if (nodeFlavor === "full") {
+  let stagedIcu = false;
+  for (let i = 0; i < abis.length; i++) {
+    if (stagedIcu) continue;
+    const abi = abis[i];
+    const dir = dirname(await resolveLibnode(abi));
+    const dat = readdirSync(dir).find((f) => /^icudt\d+l\.dat$/.test(f));
+    if (!dat) {
+      console.warn(`[package-mobile] ${abi}: no icudt*l.dat beside libnode — Intl.Segmenter remains crash-prone`);
+      continue;
+    }
+    const dest = join(bundleDir, "icu", dat);
+    mkdirSync(dirname(dest), { recursive: true });
+    copyFileSync(join(dir, dat), dest);
+    stagedIcu = true;
+    console.log(`[package-mobile] staged ICU data ${dat} → bundle/icu/`);
+  }
+}
+
 // manifest.txt — the shell's extractor follows this verbatim (AAssetDir
 // can't enumerate subdirectories). aapt2 silently drops asset paths with
 // dot-prefixed segments (.bun, .gitignore), so each line is
@@ -708,33 +853,15 @@ for (const abi of abis.values()) {
   const libDir = join(nativeStage, abi);
   mkdirSync(libDir, { recursive: true });
 
-  // libnode.so — node-mobile build tree or npm platform package. Resolved
-  // BEFORE build-native: the shell crate links against it (DT_NEEDED) via
-  // DOWNDRAFT_LIBNODE_DIR. --node-flavor=<f> looks in dist/android-<f>/ first.
-  const libnodeCandidates = [
-    nodeFlavor !== "full"
-      ? join(monorepoRoot, `packages/node-mobile/build/dist/android-${nodeFlavor}`, abi, "libnode.so")
-      : null,
-    join(monorepoRoot, "packages/node-mobile/build/dist/android", abi, "libnode.so"),
-    join(monorepoRoot, `packages/native-mobile-android-${abi.startsWith("arm64") ? "arm64" : "x64"}/lib/libnode.so`),
-  ].filter(Boolean);
-  let libnode = libnodeCandidates.find(existsSync);
-  if (!libnode) {
-    try { libnode = join(dirname(appRequire.resolve(`@downdraft/native-mobile-android-${abi.startsWith("arm64") ? "arm64" : "x64"}/package.json`)), "lib/libnode.so"); } catch { /* absent */ }
-  }
-  if (!libnode || !existsSync(libnode)) {
-    throw new Error(`libnode.so for ${abi} not found — build via packages/node-mobile/scripts/build-android.mjs`);
-  }
+  const libnode = await resolveLibnode(abi);
 
   // WPE runtime — the whole AAR jni/<abi>/ tree (libWPEWebKit-2.0, libwpe,
   // libWPEBackend-android, glib/soup/gstreamer, libc++_shared, …) rides in
   // jniLibs so every soname resolves from the app's native lib dir.
   if (wpeAndroid) {
-    const wpeJni = join(monorepoRoot,
-      "packages/engine/libraries/webui/vendor/wpe-android/jni", abi);
+    const wpeJni = join(requireWpeAndroidVendor(), "jni", abi);
     if (!existsSync(wpeJni)) {
-      throw new Error(`wpe-android runtime missing at ${wpeJni} — run ` +
-        `packages/engine/libraries/webui/scripts/fetch-wpe-android.mjs`);
+      throw new Error(`wpe-android runtime incomplete — missing jni/${abi} under ${dirname(wpeJni)}`);
     }
     for (const f of readdirSync(wpeJni).filter((f) => f.endsWith(".so"))) {
       copyFileSync(join(wpeJni, f), join(libDir, f));
@@ -742,14 +869,27 @@ for (const abi of abis.values()) {
     console.log(`[package-mobile] staged wpe-android runtime → lib/${abi}/`);
   }
 
-  // Ensure the engine crates are built for this target.
-  run("node", [join(monorepoRoot, "scripts/build-native.mjs"), `--target=${triple}`, "--profile=release"], {
-    cwd: monorepoRoot,
-    env: { ...process.env, DOWNDRAFT_LIBNODE_DIR: dirname(libnode) },
-  });
+  const nodePlat = `android-${abi.startsWith("arm64") ? "arm64" : "x64"}`;
+  let artifactLibDir = null;
+  let shellSo;
+  if (monorepoTree) {
+    // Monorepo development path — rebuild the scattered crate dist/ trees.
+    run("node", [join(monorepoRoot, "scripts/build-native.mjs"), `--target=${triple}`, "--profile=release"], {
+      cwd: monorepoRoot,
+      env: { ...process.env, DOWNDRAFT_LIBNODE_DIR: dirname(libnode) },
+    });
+    shellSo = join(monorepoRoot, "packages/android-shell/dist", nodePlat, "libdowndraft_android.so");
+  } else {
+    // Published CLI path — the lockstep npm artifact package carries one
+    // flat lib/ dir containing the shell plus all Android engine cdylibs.
+    artifactLibDir = await resolveAndroidArtifactDir(abi);
+    if (!artifactLibDir) {
+      throw new Error(`Android native artifacts for ${nodePlat} not found — expected @downdraft/native-${nodePlat}@${cliVersion} on npm`);
+    }
+    shellSo = join(artifactLibDir, "libdowndraft_android.so");
+  }
 
   // libdowndraft_android.so — the shell (platform statics inside).
-  const shellSo = join(monorepoRoot, "packages/android-shell/dist", `android-${abi.startsWith("arm64") ? "arm64" : "x64"}`, "libdowndraft_android.so");
   if (!existsSync(shellSo)) throw new Error(`shell lib missing: ${shellSo}`);
   copyFileSync(shellSo, join(libDir, "libdowndraft_android.so"));
 
@@ -773,21 +913,34 @@ for (const abi of abis.values()) {
 
   // Optional engine cdylibs — stage only what the bundle references (or
   // --libs= forces). JS resolves them by soname via the app lib dir.
-  const crates = await import(fileURLToPath(new URL("../../../scripts/native-crates.mjs", import.meta.url)));
-  const nodePlat = `android-${abi.startsWith("arm64") ? "arm64" : "x64"}`;
-  for (const crate of crates.CRATES.values()) {
-    if (crate.androidOnly || crate.noAndroid) continue;
-    const name = crate.lib.replace(/^downdraft_/, "");
-    if (excludeLibs.includes(name) || excludeLibs.includes(crate.lib)) continue;
-    const wanted = forceLibs.includes(name) || forceLibs.includes(crate.lib) ||
-      bundleText.includes(crate.lib);
-    if (!wanted) {
-      console.log(`[package-mobile] skipping ${crate.lib} — not referenced by bundle`);
-      continue;
+  const wantedLib = (token) => {
+    const name = token.replace(/^downdraft_/, "");
+    if (excludeLibs.includes(name) || excludeLibs.includes(token)) return false;
+    return forceLibs.includes(name) || forceLibs.includes(token) || bundleText.includes(token);
+  };
+  if (artifactLibDir) {
+    readdirSync(artifactLibDir)
+      .filter((f) => /^libdowndraft_.+\.so$/.test(f) && f !== "libdowndraft_android.so")
+      .forEach((f) => {
+        const token = f.slice(3, -3);
+        if (!wantedLib(token)) {
+          console.log(`[package-mobile] skipping ${token} — not referenced by bundle`);
+          return;
+        }
+        copyFileSync(join(artifactLibDir, f), join(libDir, f));
+      });
+  } else {
+    const crates = await import(fileURLToPath(new URL("../../../scripts/native-crates.mjs", import.meta.url)));
+    for (const crate of crates.CRATES.values()) {
+      if (crate.androidOnly || crate.noAndroid) continue;
+      if (!wantedLib(crate.lib)) {
+        console.log(`[package-mobile] skipping ${crate.lib} — not referenced by bundle`);
+        continue;
+      }
+      const file = `lib${crate.lib}.so`;
+      const src = join(monorepoRoot, crate.dest, nodePlat, file);
+      if (existsSync(src)) copyFileSync(src, join(libDir, file));
     }
-    const file = `lib${crate.lib}.so`;
-    const src = join(monorepoRoot, crate.dest, nodePlat, file);
-    if (existsSync(src)) copyFileSync(src, join(libDir, file));
   }
 
   // App-native cdylibs — <app>/native/dist/android-<arch>/lib*.so ride in
@@ -816,22 +969,205 @@ for (const abi of abis.values()) {
 
 // ── APK assembly ──
 
+// Shell Java runtime — a tiny always-present dex layer. NativeActivity's
+// private content view is not a text editor and does not implement
+// onCreateInputConnection, so Android's IME has no editable target. These
+// classes provide a focusable transparent view plus an InputConnection whose
+// native methods inject committed text/key events into the platform queue.
+const javaSrcRoot = join(stageRoot, "dd-java-src");
+const javaSrcFiles = [];
+const writeJava = (fqcn, body) => {
+  const pkg = fqcn.slice(0, fqcn.lastIndexOf("."));
+  const cls = fqcn.slice(fqcn.lastIndexOf(".") + 1);
+  const dir = join(javaSrcRoot, ...pkg.split("."));
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, `${cls}.java`), body);
+  javaSrcFiles.push(join(dir, `${cls}.java`));
+};
+writeJava("com.downdraft.shell.NativeShell",
+`package com.downdraft.shell;
+
+import android.app.Activity;
+import android.content.Context;
+import android.view.View;
+import android.view.ViewGroup;
+import android.view.inputmethod.InputMethodManager;
+
+/** Install/focus the IME target without subclassing android.app.NativeActivity. */
+public final class NativeShell {
+    private NativeShell() {}
+
+    private static NativeContentView install(Activity activity) {
+        ViewGroup content = activity.findViewById(android.R.id.content);
+        for (int i = 0; i < content.getChildCount(); i++) {
+            View child = content.getChildAt(i);
+            if (child instanceof NativeContentView) return (NativeContentView) child;
+        }
+        NativeContentView view = new NativeContentView(activity);
+        content.addView(view, new ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+        return view;
+    }
+
+    public static boolean focusAndShow(Activity activity) {
+        NativeContentView view = install(activity);
+        view.setFocusable(true);
+        view.setFocusableInTouchMode(true);
+        boolean focused = view.requestFocus();
+        InputMethodManager imm = (InputMethodManager)
+                activity.getSystemService(Context.INPUT_METHOD_SERVICE);
+        boolean shown = imm.showSoftInput(view, 0);
+        return focused && shown;
+    }
+
+    public static boolean hide(Activity activity) {
+        InputMethodManager imm = (InputMethodManager)
+                activity.getSystemService(Context.INPUT_METHOD_SERVICE);
+        return imm.hideSoftInputFromWindow(
+                activity.getWindow().getDecorView().getWindowToken(), 0);
+    }
+}
+`);
+writeJava("com.downdraft.shell.NativeContentView",
+`package com.downdraft.shell;
+
+import android.content.Context;
+import android.text.InputType;
+import android.view.View;
+import android.view.inputmethod.EditorInfo;
+import android.view.inputmethod.InputConnection;
+
+/** Transparent focusable editor target for the NativeActivity surface. */
+public class NativeContentView extends View {
+    public NativeContentView(Context context) {
+        super(context);
+        setFocusable(true);
+        setFocusableInTouchMode(true);
+        setWillNotDraw(true);
+    }
+
+    @Override
+    public boolean onCheckIsTextEditor() {
+        return true;
+    }
+
+    @Override
+    public InputConnection onCreateInputConnection(EditorInfo outAttrs) {
+        outAttrs.inputType = InputType.TYPE_CLASS_TEXT
+                | InputType.TYPE_TEXT_FLAG_MULTI_LINE;
+        outAttrs.imeOptions = EditorInfo.IME_ACTION_NONE
+                | EditorInfo.IME_FLAG_NO_FULLSCREEN;
+        return new NativeInputConnection(this);
+    }
+}
+`);
+writeJava("com.downdraft.shell.NativeInputConnection",
+`package com.downdraft.shell;
+
+import android.view.KeyEvent;
+import android.view.View;
+import android.view.inputmethod.BaseInputConnection;
+import android.view.inputmethod.EditorInfo;
+
+/**
+ * InputConnection bridge into the native event queue. BaseInputConnection
+ * keeps a small local editable for the IME's surrounding-text queries; the
+ * authoritative document remains in JS. Committed text is injected as
+ * textinput, while command keys are injected as key down/up pairs.
+ */
+public class NativeInputConnection extends BaseInputConnection {
+    static {
+        // NativeActivity dlopens the shell itself rather than loading it
+        // through the application ClassLoader, so JNI lookup cannot see its
+        // methods until the same .so is registered here. dlopen of the same
+        // installed path reuses the existing handle — platform statics stay
+        // singleton.
+        System.loadLibrary("downdraft_android");
+    }
+
+    public NativeInputConnection(View targetView) {
+        super(targetView, true);
+    }
+
+    private static native void nativeCommitText(String text);
+    private static native void nativeKeyEvent(int keyCode, int unicodeChar, boolean down);
+
+    @Override
+    public boolean commitText(CharSequence text, int newCursorPosition) {
+        if (text != null && text.length() > 0) {
+            nativeCommitText(text.toString());
+        }
+        return super.commitText(text, newCursorPosition);
+    }
+
+    @Override
+    public boolean setComposingText(CharSequence text, int newCursorPosition) {
+        // There is no composing-region API in the engine yet. Keeping the
+        // composition in the fallback editable lets the IME complete it;
+        // commitText above is what reaches the document.
+        return super.setComposingText(text, newCursorPosition);
+    }
+
+    @Override
+    public boolean deleteSurroundingText(int beforeLength, int afterLength) {
+        int before = Math.min(Math.max(beforeLength, 0), 256);
+        int after = Math.min(Math.max(afterLength, 0), 256);
+        for (int i = 0; i < before; i++) {
+            nativeKeyEvent(KeyEvent.KEYCODE_DEL, 0, true);
+            nativeKeyEvent(KeyEvent.KEYCODE_DEL, 0, false);
+        }
+        for (int i = 0; i < after; i++) {
+            nativeKeyEvent(KeyEvent.KEYCODE_FORWARD_DEL, 0, true);
+            nativeKeyEvent(KeyEvent.KEYCODE_FORWARD_DEL, 0, false);
+        }
+        return super.deleteSurroundingText(beforeLength, afterLength);
+    }
+
+    @Override
+    public boolean sendKeyEvent(KeyEvent event) {
+        if (event.getAction() == KeyEvent.ACTION_DOWN
+                || event.getAction() == KeyEvent.ACTION_UP) {
+            nativeKeyEvent(event.getKeyCode(), event.getUnicodeChar(),
+                    event.getAction() == KeyEvent.ACTION_DOWN);
+            return true;
+        }
+        if (event.getAction() == KeyEvent.ACTION_MULTIPLE
+                && event.getCharacters() != null) {
+            nativeCommitText(event.getCharacters());
+            return true;
+        }
+        return super.sendKeyEvent(event);
+    }
+
+    @Override
+    public boolean performEditorAction(int actionCode) {
+        if (actionCode == EditorInfo.IME_ACTION_DONE
+                || actionCode == EditorInfo.IME_ACTION_GO
+                || actionCode == EditorInfo.IME_ACTION_SEND
+                || actionCode == EditorInfo.IME_ACTION_NEXT) {
+            nativeKeyEvent(KeyEvent.KEYCODE_ENTER, 10, true);
+            nativeKeyEvent(KeyEvent.KEYCODE_ENTER, 10, false);
+            return true;
+        }
+        return super.performEditorAction(actionCode);
+    }
+}
+`);
+
 // WPE Java runtime — dex the AAR's classes.jar (WKRuntime bootstrap,
 // WPEServices, the WPEApplication class the manifest names) and stage its
 // AssetManager payload (gio modules, fontconfig, injected-bundles —
 // WKRuntime.initialize copies them to filesDir at first run).
 let wpeServicesXml = "";
 const wpeResZip = join(stageRoot, "wpe-res.zip");
+const d8 = join(bt, "d8");
+if (!existsSync(d8)) throw new Error(`missing build-tool d8 in ${bt}`);
+const dexInputs = [];
 if (wpeAndroid) {
-  const vendor = join(monorepoRoot, "packages/engine/libraries/webui/vendor/wpe-android");
-  if (!existsSync(join(vendor, "classes.jar"))) {
-    throw new Error(`wpe-android classes.jar missing at ${vendor} — run ` +
-      `packages/engine/libraries/webui/scripts/fetch-wpe-android.mjs`);
-  }
-  const d8 = join(bt, "d8");
-  if (!existsSync(d8)) throw new Error(`missing build-tool d8 in ${bt}`);
-  const dexInputs = [join(vendor, "classes.jar")];
-  // Java support classes compiled alongside the AAR dex:
+  const vendor = requireWpeAndroidVendor();
+  dexInputs.push(join(vendor, "classes.jar"));
+  // Java support classes compiled alongside the shell dex:
   //   - WpeAppComponentFactory: libWPEAndroidCommon.so embeds a full static
   //     libc++ and exports all 915 of its symbols. WPEApplication's static
   //     init System.loadLibrary("WPEAndroidRuntime") pulls it into the
@@ -845,16 +1181,6 @@ if (wpeAndroid) {
   //   - optional stub Application (--wpe-app-class): keeps WPE packaged
   //     but inert for bisecting (DD_LIB_PRELOAD in the shell then drives
   //     the load order manually).
-  const javaSrcRoot = join(stageRoot, "dd-java-src");
-  const javaSrcFiles = [];
-  const writeJava = (fqcn, body) => {
-    const pkg = fqcn.slice(0, fqcn.lastIndexOf("."));
-    const cls = fqcn.slice(fqcn.lastIndexOf(".") + 1);
-    const dir = join(javaSrcRoot, ...pkg.split("."));
-    mkdirSync(dir, { recursive: true });
-    writeFileSync(join(dir, `${cls}.java`), body);
-    javaSrcFiles.push(join(dir, `${cls}.java`));
-  };
   writeJava("org.downdraft.webui.WpeAppComponentFactory",
 `package org.downdraft.webui;
 public class WpeAppComponentFactory extends android.app.AppComponentFactory {
@@ -875,12 +1201,17 @@ public class WpeAppComponentFactory extends android.app.AppComponentFactory {
       `extends android.app.Application {}\n`);
     console.log(`[package-mobile] wpe-android: stub application class ${wpeAppClass}`);
   }
-  const javaOut = join(stageRoot, "dd-java-classes");
-  run("javac", ["-cp", androidJar, "-d", javaOut, ...javaSrcFiles]);
-  run("jar", ["cf", join(stageRoot, "dd-java.jar"), "-C", javaOut, "."]);
-  dexInputs.push(join(stageRoot, "dd-java.jar"));
-  run(d8, ["--release", "--min-api", minSdk, "--lib", androidJar,
-    "--output", stageRoot, ...dexInputs]);
+}
+
+const javaOut = join(stageRoot, "dd-java-classes");
+run("javac", ["--release", "11", "-cp", androidJar, "-d", javaOut, ...javaSrcFiles]);
+run("jar", ["cf", join(stageRoot, "dd-java.jar"), "-C", javaOut, "."]);
+dexInputs.push(join(stageRoot, "dd-java.jar"));
+run(d8, ["--release", "--min-api", minSdk, "--lib", androidJar,
+  "--output", stageRoot, ...dexInputs]);
+
+if (wpeAndroid) {
+  const vendor = requireWpeAndroidVendor();
   cpSync(join(vendor, "assets"), join(stageRoot, "assets"), { recursive: true });
   // WPEServices WebProcess/NetworkProcess slot declarations, verbatim from
   // the AAR manifest — the service subprocesses are how WPEWebKit isolates
@@ -896,7 +1227,41 @@ public class WpeAppComponentFactory extends android.app.AppComponentFactory {
     `runtime assets + ${wpeServicesXml.split("<service").length - 1} service slots`);
 }
 
-const manifestTpl = readFileSync(join(monorepoRoot, "packages/android-shell/AndroidManifest.xml"), "utf-8");
+async function compileIconResources() {
+  if (!iconPath) return null;
+  const resRoot = join(stageRoot, "dd-icon-res");
+  const sizes = [["mdpi", 48], ["hdpi", 72], ["xhdpi", 96], ["xxhdpi", 144], ["xxxhdpi", 192]];
+  let img = null;
+  try {
+    const { Jimp } = await import("jimp");
+    img = await Jimp.read(iconPath);
+  } catch { /* unreadable — png fallback below */ }
+  if (img) {
+    for (const [density, px] of sizes.values()) {
+      const dir = join(resRoot, `mipmap-${density}`);
+      mkdirSync(dir, { recursive: true });
+      await img.clone().resize({ w: px, h: px }).write(join(dir, "ic_launcher.png"));
+    }
+  } else if (/\.png$/i.test(iconPath)) {
+    const dir = join(resRoot, "mipmap-nodpi");
+    mkdirSync(dir, { recursive: true });
+    copyFileSync(iconPath, join(dir, "ic_launcher.png"));
+  } else {
+    console.warn(`[package-mobile] icon ${iconPath} is not decodable as a bitmap — APK launcher icon omitted`);
+    return null;
+  }
+  const out = join(stageRoot, "icon-res.zip");
+  run(join(bt, "aapt2"), ["compile", "--dir", resRoot, "-o", out]);
+  return out;
+}
+const iconResZip = await compileIconResources();
+
+const manifestTplPath = [
+  join(monorepoRoot, "packages/android-shell/AndroidManifest.xml"),
+  join(scriptDir, "../templates/android/AndroidManifest.xml"),
+].find(existsSync);
+if (!manifestTplPath) throw new Error("AndroidManifest.xml template missing from @downdraft/cli");
+const manifestTpl = readFileSync(manifestTplPath, "utf-8");
 const manifest = manifestTpl
   .replaceAll("@APP_ID@", appId)
   .replaceAll("@APP_NAME@", appName.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll('"', "&quot;"))
@@ -904,7 +1269,7 @@ const manifest = manifestTpl
   .replaceAll("@VERSION_NAME@", versionName.replaceAll("&", "&amp;").replaceAll("<", "&lt;"))
   .replaceAll("@MIN_SDK@", minSdk)
   .replaceAll("@DEBUGGABLE@", modeArg === "dev" ? "true" : "false")
-  .replaceAll("@HAS_CODE@", wpeAndroid ? "true" : "false")
+  .replaceAll("@HAS_CODE@", "true")
   // WPEApplication's static init detects process kind (main/web/network)
   // and loads the right per-process libs — required for service spawning.
   .replaceAll("@APPLICATION_NAME_ATTR@",
@@ -913,6 +1278,7 @@ const manifest = manifestTpl
   // libWPEAndroidCommon's embedded-libc++ exports (see dd-java comment).
   .replaceAll("@APP_COMPONENT_FACTORY_ATTR@",
     wpeAndroid ? 'android:appComponentFactory="org.downdraft.webui.WpeAppComponentFactory"' : "")
+  .replaceAll("@APP_ICON_ATTR@", iconResZip ? 'android:icon="@mipmap/ic_launcher"' : "")
   .replaceAll("@EXTRA_APPLICATION_XML@", wpeServicesXml);
 writeFileSync(join(stageRoot, "AndroidManifest.xml"), manifest);
 
@@ -925,35 +1291,50 @@ run(join(bt, "aapt2"), [
   "-I", androidJar,
   "--manifest", join(stageRoot, "AndroidManifest.xml"),
   "-A", join(stageRoot, "assets"),
+  ...(iconResZip ? ["-R", iconResZip] : []),
   ...(existsSync(wpeResZip) ? ["-R", wpeResZip] : []),
   "--auto-add-overlay",
 ]);
 
 // jniLibs → lib/<abi>/*.so inside the APK (extractNativeLibs=true allows
-// compressed storage — plain zip is correct here). classes.dex goes in as
-// a raw root entry when the WPE backend ships its Java bootstrap.
-const zipEntries = ["lib", ...(wpeAndroid ? ["classes.dex"] : [])];
+// compressed storage — plain zip is correct here). classes.dex is a raw
+// root entry: the small shell IME layer always ships; WPE adds its runtime
+// bootstrap to the same dex when enabled.
+const zipEntries = ["lib", "classes.dex"];
 run("zip", ["-qr", unsigned, ...zipEntries], { cwd: stageRoot });
 run(join(bt, "zipalign"), ["-f", "-p", "4", unsigned, aligned]);
 
 // Sign with the standard Android debug key unless a keystore is provided.
-const keystore = flagValue("keystore") ?? join(process.env.HOME ?? "", ".android/debug.keystore");
-const ksPass = flagValue("keystore-pass") ?? "android";
-const ksAlias = flagValue("keystore-alias") ?? "androiddebugkey";
+const envValue = (name) => process.env[name] || undefined;
+const explicitKeystore = flagValue("keystore") ?? envValue("DOWNDRAFT_ANDROID_KEYSTORE");
+const keystore = resolve(explicitKeystore ?? join(process.env.HOME ?? "", ".android/debug.keystore"));
+const ksPassFlag = flagValue("keystore-pass");
+const keyPassFlag = flagValue("key-pass");
+const ksPass = ksPassFlag ?? envValue("DOWNDRAFT_ANDROID_KEYSTORE_PASS") ?? "android";
+const keyPass = keyPassFlag ?? envValue("DOWNDRAFT_ANDROID_KEY_PASS") ?? ksPass;
+const ksAlias = flagValue("keystore-alias") ?? envValue("DOWNDRAFT_ANDROID_KEYSTORE_ALIAS") ?? "androiddebugkey";
+const ksPassSpec = ksPassFlag !== undefined
+  ? `pass:${ksPassFlag}`
+  : envValue("DOWNDRAFT_ANDROID_KEYSTORE_PASS") ? "env:DOWNDRAFT_ANDROID_KEYSTORE_PASS" : `pass:${ksPass}`;
+const keyPassSpec = keyPassFlag !== undefined
+  ? `pass:${keyPassFlag}`
+  : envValue("DOWNDRAFT_ANDROID_KEY_PASS") ? "env:DOWNDRAFT_ANDROID_KEY_PASS" : ksPassSpec;
 if (!existsSync(keystore)) {
+  if (explicitKeystore) throw new Error(`Android signing keystore not found: ${keystore}`);
   console.log("[package-mobile] no debug keystore — generating one");
   mkdirSync(dirname(keystore), { recursive: true });
   run("keytool", [
     "-genkeypair", "-v", "-keystore", keystore,
-    "-storepass", ksPass, "-alias", ksAlias, "-keypass", ksPass,
+    ...(keyPass !== ksPass ? ["-storetype", "JKS"] : []),
+    "-storepass", ksPass, "-alias", ksAlias, "-keypass", keyPass,
     "-keyalg", "RSA", "-keysize", "2048", "-validity", "10000",
     "-dname", "CN=Android Debug,O=Downdraft,C=US",
   ]);
 }
 mkdirSync(dirname(outfile), { recursive: true });
 run(join(bt, "apksigner"), [
-  "sign", "--ks", keystore, "--ks-pass", `pass:${ksPass}`,
-  "--ks-key-alias", ksAlias, "--key-pass", `pass:${ksPass}`,
+  "sign", "--ks", keystore, "--ks-pass", ksPassSpec,
+  "--ks-key-alias", ksAlias, "--key-pass", keyPassSpec,
   "--out", outfile, aligned,
 ]);
 
