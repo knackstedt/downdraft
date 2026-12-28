@@ -32,7 +32,7 @@
 use std::collections::VecDeque;
 use std::ffi::{c_char, c_int, c_void, CString};
 use std::ptr;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 #[cfg(not(target_os = "android"))]
 use crate::window::events::{self, Ev};
@@ -207,9 +207,9 @@ pub(crate) mod imp {
     pub(crate) fn ensure_event_handler() {
         static ONCE: Once = Once::new();
         ONCE.call_once(|| {
-            MenuEvent::set_event_handler(Some(|ev: MenuEvent| {
+            MenuEvent::set_event_handler(Some(Arc::new(|ev: MenuEvent| {
                 super::push_action(ev.id.0.clone());
-            }));
+            })));
         });
     }
 
