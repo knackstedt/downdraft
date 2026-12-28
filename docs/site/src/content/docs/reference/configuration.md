@@ -43,10 +43,12 @@ crash-latch state in `<userData>/gpu/gpu-state.json`.
 | `backend` | `"auto" \| "vulkan" \| "gl" \| "metal" \| "dx12"` | Restrict the wgpu instance to one backend. `gl` (virgl/GLES) is experimental — presents on Wayland with caveats (no view-format reinterpretation, no `captureScreenshot`, narrower features) |
 | `softwareFallback` | boolean | `auto` mode: retry on the software adapter when the hardware attempt fails, is denied, or crashed last boot (default `true`) |
 | `glFallback` | boolean | `auto`+`backend:auto`: retry on the GLES backend before dropping to software (set by `mode:"stability"`) |
+| `memoryHints` | `"memoryusage" \| "performance"` | wgpu device allocator mode. `memoryusage` (default) keeps GPU heap reservations small; `performance` restores the old large-block allocator for allocation-heavy apps. Aliases such as `memory-usage`/`MemoryUsage` are accepted |
 | `deny` | string[] | Extra adapter denylist substrings, matched case-insensitively against `driver\|name\|backend`. The built-in denylist is `venus`, `gfxstream` — drivers that `abort()` inside `requestDevice` |
 
 Apps without a config file (test-beds, bespoke `createNativeHost` callers)
-get the defaults wholesale: `auto` adapter with `softwareFallback` on.
+get the defaults wholesale: `auto` adapter with `softwareFallback` on and
+`memoryHints:"memoryusage"`.
 
 Repeated hardware-boot crashes latch the app onto the software adapter via
 `<userData>/gpu/gpu-state.json`; the latch self-heals when the driver stack
@@ -175,7 +177,7 @@ CLI flags override these values (`--runtime`, `--format`, …). See the
 | `DOWNDRAFT_GPU_DENY` | csv substrings | Extend the built-in adapter denylist (`venus`, `gfxstream`) |
 | `DOWNDRAFT_GPU_TIMESTAMPS` | `1` | Enable extended wgpu timestamp features on non-CPU adapters — off by default (device loss on lavapipe-class rasterizers and some discrete Vulkan drivers) |
 | `DOWNDRAFT_VULKAN_ICD` | `all` \| csv names \| `a:b` paths | Restrict the Vulkan loader's ICD set (Linux) — memory-footprint knob for multi-GPU hosts |
-| `DOWNDRAFT_GPU_MEMORY_HINTS` | `performance` \| `perf` \| `memory` \| `memoryusage` \| `memory-usage` | wgpu device allocator mode (case-insensitive). `MemoryUsage` is the default — smaller GPU heap reservations with little/no frame-time cost for typical apps. `performance`/`perf` restores the old large-block allocator; the memory aliases remain accepted for compatibility |
+| `DOWNDRAFT_GPU_MEMORY_HINTS` | `performance` \| `perf` \| `memory` \| `memoryusage` \| `memory-usage` | Spawn-time override for config `gpu.memoryHints` (case-insensitive). `memoryusage` is the default — smaller GPU heap reservations with little/no frame-time cost for typical apps. `performance`/`perf` restores the old large-block allocator |
 
 ### Window / process behavior
 

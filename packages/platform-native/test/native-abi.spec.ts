@@ -166,6 +166,8 @@ const GROUPS: Record<string, string[]> = {
     "wgpu_shim_release_queue",
   ],
   // Phase 6: dd_wgsl_validate
+  // Optional process-wide device allocator override used by gpu.memoryHints.
+  gpuMemoryHints: ["wgpu_shim_set_memory_hints"],
   // Desktop-window controls (optional FFI group winDesktop): primary create
   // options + handle-addressed runtime ops — handle 0 resolves to the
   // primary window. dd_window_secondary_* prefixes name the family, not

@@ -401,6 +401,21 @@ export interface WgpuExSymbols {
   wgpu_shim_set_icd_allowlist: (list: ptr, len: number) => void;
 }
 
+// ── Device memory-hints override ──
+// Optional process-wide allocator override applied to subsequently created
+// devices. This is the runtime transport for gpu.memoryHints in
+// downdraft.config.json — unlike spawn-time env vars, JS process.env writes
+// do not reliably reach the native library's environ after boot. Kept as a
+// separate optional group so older platform libs only lose this config path.
+const WGPU_MEMORY_HINTS_SPEC: Record<string, CFunction> = {
+  // -1 = clear to env/default, 0 = MemoryUsage, 1 = Performance.
+  wgpu_shim_set_memory_hints: { args: ["i32"], returns: "void" },
+};
+
+export interface WgpuMemoryHintsSymbols {
+  wgpu_shim_set_memory_hints: (mode: number) => void;
+}
+
 // ── Surface-aware adapter request symbols ──
 // Optional additions. These pass the window surface into wgpu's compatibility
 // filter and let the native side apply the Linux/Wayland output-GPU override
@@ -522,6 +537,7 @@ export interface WgpuAsyncSymbols {
 let _wgpu: WgpuShimSymbols | null = null;
 let _wgpuAsync: WgpuAsyncSymbols | null | undefined;
 let _wgpuEx: WgpuExSymbols | null | undefined;
+let _wgpuMemoryHints: WgpuMemoryHintsSymbols | null | undefined;
 let _wgpuSurfaceAdapter: WgpuSurfaceAdapterSymbols | null | undefined;
 let _wgpuVello: WgpuVelloSymbols | null | undefined;
 let _wgpuTextureClone: WgpuTextureCloneSymbols | null | undefined;
@@ -573,6 +589,21 @@ export function loadWgpuEx(): WgpuExSymbols | null {
     _wgpuEx = null;
   }
   return _wgpuEx;
+}
+
+/**
+ * The optional memory-hints override, or null when the resolved platform
+ * library predates it.
+ */
+export function loadWgpuMemoryHints(): WgpuMemoryHintsSymbols | null {
+  if (_wgpuMemoryHints !== undefined) return _wgpuMemoryHints;
+  try {
+    const { symbols } = dlopen(wgpuShimPath(), WGPU_MEMORY_HINTS_SPEC);
+    _wgpuMemoryHints = symbols as unknown as WgpuMemoryHintsSymbols;
+  } catch {
+    _wgpuMemoryHints = null;
+  }
+  return _wgpuMemoryHints;
 }
 
 /**

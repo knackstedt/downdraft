@@ -24,6 +24,7 @@ const ENV_KEYS = [
   "DOWNDRAFT_GPU_BACKEND",
   "DOWNDRAFT_GPU_FALLBACK",
   "DOWNDRAFT_GPU_DENY",
+  "DOWNDRAFT_GPU_MEMORY_HINTS",
   "DD_APP_DIR",
   "XDG_CONFIG_HOME",
 ];
@@ -67,6 +68,7 @@ describe("resolveGpuPolicy", () => {
     const p = resolveGpuPolicy({ appId: APP });
     expect(p.adapter).toBe("auto");
     expect(p.backend).toBe("auto");
+    expect(p.memoryHints).toBe("memoryusage");
     expect(p.softwareFallback).toBe(true);
     expect(p.explicitAdapter).toBe(false);
   });
@@ -80,6 +82,37 @@ describe("resolveGpuPolicy", () => {
     expect(p.softwareFallback).toBe(false);
     expect(p.deny).toContain("foo");
     expect(p.explicitAdapter).toBe(true);
+  });
+
+  it("reads gpu.memoryHints from downdraft.config.json", () => {
+    const dir = mkdtempSync(join(tmpdir(), "gpu-cfg-"));
+    writeConfig(dir, { memoryHints: "performance" });
+    const p = resolveGpuPolicy({ appId: APP, appDir: dir });
+    expect(p.memoryHints).toBe("performance");
+    expect(p.source).toContain("memoryHints=performance");
+  });
+
+  it("normalizes memory-hints aliases in config", () => {
+    const dir = mkdtempSync(join(tmpdir(), "gpu-cfg-"));
+    writeConfig(dir, { memoryHints: "Memory-Usage" });
+    expect(resolveGpuPolicy({ appId: APP, appDir: dir }).memoryHints).toBe("memoryusage");
+  });
+
+  it("ignores invalid gpu.memoryHints values", () => {
+    const dir = mkdtempSync(join(tmpdir(), "gpu-cfg-"));
+    writeConfig(dir, { memoryHints: "turbo" });
+    const p = resolveGpuPolicy({ appId: APP, appDir: dir });
+    expect(p.memoryHints).toBe("memoryusage");
+    expect(p.source).not.toContain("memoryHints=turbo");
+  });
+
+  it("DOWNDRAFT_GPU_MEMORY_HINTS outranks gpu.memoryHints", () => {
+    const dir = mkdtempSync(join(tmpdir(), "gpu-cfg-"));
+    writeConfig(dir, { memoryHints: "performance" });
+    process.env.DOWNDRAFT_GPU_MEMORY_HINTS = "memory-usage";
+    const p = resolveGpuPolicy({ appId: APP, appDir: dir });
+    expect(p.memoryHints).toBe("memoryusage");
+    expect(p.source).toContain("DOWNDRAFT_GPU_MEMORY_HINTS=memoryusage");
   });
 
   it("mode=performance presets hardware-only — no fallback chain (apps)", () => {

@@ -27,7 +27,7 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::{c_char, c_void, CStr};
 use std::future::Future;
 use std::ptr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 use std::sync::{mpsc, LazyLock, Mutex};
 use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
 use wgpu::*;
@@ -88,6 +88,11 @@ const WHOLE_SIZE: u64 = u64::MAX;
 static G_INSTANCES: LazyLock<Mutex<Vec<(usize, Instance)>>> =
     LazyLock::new(|| Mutex::new(Vec::new()));
 static G_DEVICE: Mutex<Option<Device>> = Mutex::new(None);
+/// Process-wide allocator override for subsequently created devices:
+/// -1 = follow DOWNDRAFT_GPU_MEMORY_HINTS/default, 0 = MemoryUsage,
+/// 1 = Performance. JS uses wgpu_shim_set_memory_hints to carry the
+/// resolved gpu.memoryHints policy (config or env override) into device creation.
+static G_MEMORY_HINTS_OVERRIDE: AtomicI32 = AtomicI32::new(-1);
 /// SurfaceTexture stashed between getCurrentTexture → present, keyed by the
 /// surface handle value. Mirrors the C model where wgpuSurfacePresent works
 /// on "whatever the last get_current_texture acquired".
@@ -1034,9 +1039,27 @@ fn parse_memory_hints(value: Option<&str>) -> MemoryHints {
     }
 }
 
+fn memory_hints_with_override(value: Option<&str>, override_mode: i32) -> MemoryHints {
+    match override_mode {
+        0 => MemoryHints::MemoryUsage,
+        1 => MemoryHints::Performance,
+        _ => parse_memory_hints(value),
+    }
+}
+
+/// Optional FFI extension: override the allocator mode for subsequently
+/// created devices. -1 clears the override (env/default), 0 selects
+/// MemoryUsage, 1 selects Performance; other values are ignored.
+#[no_mangle]
+pub extern "C" fn wgpu_shim_set_memory_hints(mode: i32) {
+    if (-1..=1).contains(&mode) {
+        G_MEMORY_HINTS_OVERRIDE.store(mode, Ordering::Relaxed);
+    }
+}
+
 #[cfg(test)]
 mod memory_hint_tests {
-    use super::parse_memory_hints;
+    use super::{memory_hints_with_override, parse_memory_hints};
     use wgpu::MemoryHints;
 
     #[test]
@@ -1080,6 +1103,22 @@ mod memory_hint_tests {
         ));
         assert!(matches!(
             parse_memory_hints(Some("perf")),
+            MemoryHints::Performance
+        ));
+    }
+
+    #[test]
+    fn ffi_override_wins_over_the_env_default() {
+        assert!(matches!(
+            memory_hints_with_override(Some("performance"), 0),
+            MemoryHints::MemoryUsage
+        ));
+        assert!(matches!(
+            memory_hints_with_override(None, 1),
+            MemoryHints::Performance
+        ));
+        assert!(matches!(
+            memory_hints_with_override(Some("performance"), -1),
             MemoryHints::Performance
         ));
     }
@@ -1151,8 +1190,10 @@ unsafe fn parse_device_desc(
         }
     }
 
-    let memory_hints =
-        parse_memory_hints(std::env::var("DOWNDRAFT_GPU_MEMORY_HINTS").ok().as_deref());
+    let memory_hints = memory_hints_with_override(
+        std::env::var("DOWNDRAFT_GPU_MEMORY_HINTS").ok().as_deref(),
+        G_MEMORY_HINTS_OVERRIDE.load(Ordering::Relaxed),
+    );
 
     DeviceDescriptor {
         label: None,

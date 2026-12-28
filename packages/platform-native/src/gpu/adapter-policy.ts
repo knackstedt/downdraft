@@ -20,6 +20,7 @@
 //                   "backend": "auto"|"vulkan"|"gl",
 //                   "softwareFallback": true|false,
 //                   "glFallback": true|false,
+//                   "memoryHints": "memoryusage"|"performance",
 //                   "deny": ["driver-substring", ...] } }
 //      "mode" is the coarse app knob — a preset: "performance" (apps)
 //      means hardware-only, never silently degrade; "stability" (desktop
@@ -86,9 +87,15 @@ export type GpuBackend = "auto" | "vulkan" | "gl" | "metal" | "dx12";
  *                  backend, then the GL backend (virgl), then software. */
 export type GpuMode = "performance" | "stability";
 
+/** wgpu device allocator mode. Canonical config spelling is lowercase
+ *  "memoryusage"; the parser also accepts the legacy env aliases. */
+export type GpuMemoryHints = "memoryusage" | "performance";
+
 export interface GpuPolicy {
   adapter: GpuAdapterMode;
   backend: GpuBackend;
+  /** wgpu device allocator mode — memoryusage unless overridden by config/env. */
+  memoryHints: GpuMemoryHints;
   /** auto mode: retry on the software adapter when the hardware attempt
    *  fails, is denied, or crashed last boot. */
   softwareFallback: boolean;
@@ -342,11 +349,23 @@ function parseBool(v: unknown): boolean | undefined {
   return undefined;
 }
 
+/** Normalize the memory-hints spellings accepted in config and env. The
+ *  separator-less lowercase form is canonical; hyphen/underscore/case
+ *  variants keep the original env spellings working. */
+function parseMemoryHints(v: unknown): GpuMemoryHints | undefined {
+  if (typeof v !== "string") return undefined;
+  const normalized = v.trim().toLowerCase().replace(/[-_]/g, "");
+  if (normalized === "performance" || normalized === "perf") return "performance";
+  if (normalized === "memory" || normalized === "memoryusage") return "memoryusage";
+  return undefined;
+}
+
 export function resolveGpuPolicy(input: GpuPolicyInput = {}): GpuPolicy {
   const source: string[] = ["defaults"];
   const policy: GpuPolicy = {
     adapter: "auto",
     backend: "auto",
+    memoryHints: "memoryusage",
     softwareFallback: true,
     glFallback: false,
     deny: [],
@@ -372,6 +391,11 @@ export function resolveGpuPolicy(input: GpuPolicyInput = {}): GpuPolicy {
   if (cfgFallback !== undefined) policy.softwareFallback = cfgFallback;
   const cfgGl = parseBool(cfg.glFallback);
   if (cfgGl !== undefined) policy.glFallback = cfgGl;
+  const cfgMemoryHints = parseMemoryHints(cfg.memoryHints);
+  if (cfgMemoryHints) {
+    policy.memoryHints = cfgMemoryHints;
+    source.push(`memoryHints=${cfgMemoryHints}`);
+  }
   if (Array.isArray(cfg.deny)) {
     policy.deny.push(...cfg.deny.filter((d): d is string => typeof d === "string"));
   }
@@ -393,6 +417,11 @@ export function resolveGpuPolicy(input: GpuPolicyInput = {}): GpuPolicy {
   }
   const envFallback = parseBool(process.env.DOWNDRAFT_GPU_FALLBACK);
   if (envFallback !== undefined) { policy.softwareFallback = envFallback; source.push("DOWNDRAFT_GPU_FALLBACK"); }
+  const envMemoryHints = parseMemoryHints(process.env.DOWNDRAFT_GPU_MEMORY_HINTS);
+  if (envMemoryHints) {
+    policy.memoryHints = envMemoryHints;
+    source.push(`DOWNDRAFT_GPU_MEMORY_HINTS=${envMemoryHints}`);
+  }
   const envDeny = process.env.DOWNDRAFT_GPU_DENY;
   if (envDeny) {
     policy.deny.push(...envDeny.split(",").map((d) => d.trim()).filter(Boolean));

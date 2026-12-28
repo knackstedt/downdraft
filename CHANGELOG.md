@@ -57,7 +57,7 @@ All notable changes to this project will be documented in this file. See [standa
 
 ### Changed
 
-- **wgpu devices now default to `MemoryHints::MemoryUsage`** — the allocator uses much smaller device/host memory blocks, avoiding large retained GPU heap reservations in typical apps. `DOWNDRAFT_GPU_MEMORY_HINTS=performance` (or `perf`) opts back into the old large-block allocator; the previous `memory`/`memory-usage` values remain accepted.
+- **wgpu devices now default to `MemoryHints::MemoryUsage`** — the allocator uses much smaller device/host memory blocks, avoiding large retained GPU heap reservations in typical apps. Set `"gpu": { "memoryHints": "performance" }` in `downdraft.config.json` to opt an allocation-heavy app back into the old large-block allocator; `DOWNDRAFT_GPU_MEMORY_HINTS=performance` (or `perf`) remains the spawn-time override, and the previous `memory`/`memory-usage` values remain accepted.
 - **`focused` default in `runNativeAppModule`** — the window now requests activation on launch for packaged apps (`isPackaged()`); `draft dev` still maps inactive so dev-shell restarts never steal focus. Explicit `focused:` overrides either way.
 
 - **`DOWNDRAFT_GPU=auto` is the default adapter mode** — hardware-first with automatic software failover; `draft test`'s `--renderer=cpu|gpu` mapping is unchanged.

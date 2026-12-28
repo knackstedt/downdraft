@@ -23,10 +23,11 @@
 
 import { createLogger } from "@downdraft/engine/util/logger";
 import type { ptr } from "../ffi/ffi-adapter";
-import { denyReasonForAdapter, planGpuBoot, recordHardwareAttempt, type GpuBootPlan, type GpuPolicyInput } from "./adapter-policy";
+import { denyReasonForAdapter, planGpuBoot, recordHardwareAttempt, type GpuBootPlan, type GpuMemoryHints, type GpuPolicyInput } from "./adapter-policy";
 import { computeDeviceDescriptor } from "./device-request";
 import { clearIcdAllowlist, icdFilterNarrowed } from "./icd-sticky";
 import { bundledVulkanSwiftShaderManifest, WgpuGPU, type NativeAdapterInfo, type WgpuAdapter, type WgpuDevice } from "./wgpu-device";
+import { loadWgpuMemoryHints } from "./wgpu-ffi";
 
 const log = createLogger("info");
 
@@ -57,6 +58,14 @@ export interface AcquiredGpu {
   plan: GpuBootPlan;
 }
 
+/** Push the resolved allocator mode into the native shim before the first
+ *  requestDevice. This is a runtime FFI override rather than a process.env
+ *  write because JS env mutation does not reliably reach the already-loaded
+ *  native library; the optional export simply disappears on stale libs. */
+function applyMemoryHints(mode: GpuMemoryHints): void {
+  loadWgpuMemoryHints()?.wgpu_shim_set_memory_hints(mode === "performance" ? 1 : 0);
+}
+
 export async function acquireAdapterAndDevice(
   gpu: WgpuGPU,
   opts: AcquireGpuOptions = {},
@@ -65,10 +74,12 @@ export async function acquireAdapterAndDevice(
   const describe = opts.describeDevice ?? computeDeviceDescriptor;
   const plan = planGpuBoot({ appId: opts.appId, appDir: opts.appDir });
   const { policy } = plan;
+  applyMemoryHints(policy.memoryHints);
 
   log.debug("gpu",
     `gpu policy: adapter=${policy.adapter} backend=${policy.backend} ` +
-    `softwareFallback=${policy.softwareFallback} glFallback=${policy.glFallback} (${policy.source})`);
+    `memoryHints=${policy.memoryHints} softwareFallback=${policy.softwareFallback} ` +
+    `glFallback=${policy.glFallback} (${policy.source})`);
 
   // The primary instance owns the window surface at this point. Passing it
   // into the adapter request lets wgpu reject incompatible adapters and lets
