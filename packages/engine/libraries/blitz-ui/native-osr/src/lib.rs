@@ -2752,3 +2752,141 @@ pub const DD_OSR_ABI_VERSION: u32 = 2;
 pub extern "C" fn dd_abi_version() -> u32 {
     DD_OSR_ABI_VERSION
 }
+
+#[cfg(test)]
+mod svg_clip_tests {
+    use super::*;
+
+    fn render(html: &str, w: u32, h: u32) -> Vec<u8> {
+        let mut doc = build_doc(w, h, 1.0, html, Arc::new(AtomicBool::new(false)));
+        let mut inner = doc.inner_mut();
+        inner.resolve(0.0);
+        let scale = inner.viewport().scale_f64();
+        let mut renderer = VelloCpuImageRenderer::new(w, h);
+        let mut full = Vec::new();
+        renderer.render_to_vec(
+            |scene| paint_scene(scene, &mut inner, scale, w, h, 0.0, 0.0),
+            &mut full,
+        );
+        full
+    }
+
+    fn px(buf: &[u8], w: u32, x: u32, y: u32) -> [u8; 4] {
+        let o = (y * w + x) as usize * 4;
+        [buf[o], buf[o + 1], buf[o + 2], buf[o + 3]]
+    }
+
+    // The svg element box is document x 50..150, y 20..80. Its viewBox is
+    // mapped 1:1, but the rect geometry spans viewBox x -30..130 — 30 units
+    // of overshoot past both viewport sides. Per the SVG spec, viewport-
+    // establishing elements clip their content (overflow hidden is their
+    // initial value), so the overshoot must never reach the raster.
+    fn overshoot_html(extra_style: &str) -> String {
+        format!(
+            r##"<!doctype html><html><body style="margin:0;background:#223;">
+            <svg width="100" height="60" viewBox="0 0 100 60" preserveAspectRatio="none"
+                 style="position:absolute;left:50px;top:20px;{extra_style}">
+              <rect x="-30" y="15" width="160" height="30" fill="#ff0000"/>
+            </svg>
+            </body></html>"##
+        )
+    }
+
+    #[test]
+    fn svg_content_clips_to_viewport_by_default() {
+        let buf = render(&overshoot_html(""), 200, 100);
+        // Inside the element box the rect paints opaque red.
+        let inside = px(&buf, 200, 100, 50);
+        assert!(
+            inside[0] > 200 && inside[3] == 255,
+            "inside not red: {inside:?}"
+        );
+        // Left of the element box (x 20..49 is inside the rect's geometry)
+        // the body background must survive — no spill.
+        for x in [25u32, 40, 49] {
+            assert_eq!(
+                px(&buf, 200, x, 50),
+                [34, 34, 51, 255],
+                "left spill at x{x}"
+            );
+        }
+        // Right of the element box likewise.
+        for x in [151u32, 160, 175] {
+            assert_eq!(
+                px(&buf, 200, x, 50),
+                [34, 34, 51, 255],
+                "right spill at x{x}"
+            );
+        }
+    }
+
+    #[test]
+    fn svg_overflow_visible_opts_out_of_viewport_clip() {
+        let buf = render(&overshoot_html("overflow:visible;"), 200, 100);
+        // With an explicit overflow:visible the overshoot geometry paints
+        // outside the element box, matching replaced-element overflow
+        // semantics everywhere else.
+        let left = px(&buf, 200, 40, 50);
+        assert!(left[0] > 200, "overflow:visible spill missing: {left:?}");
+        let right = px(&buf, 200, 160, 50);
+        assert!(right[0] > 200, "overflow:visible spill missing: {right:?}");
+    }
+
+    #[test]
+    fn svg_letterboxed_content_does_not_spill_into_letterbox() {
+        // object-fit:contain letterboxes the viewport inside the content
+        // box (intrinsic 200x60 in a 100x60 css box → paint rect 100x30,
+        // centered vertically). The rect geometry overshoots the viewBox
+        // vertically, so it covers the letterbox bands in device space —
+        // the padding-box scrollport clip alone would let it show there.
+        // The precise viewport clip must confine paint to the paint rect.
+        let html = r##"<!doctype html><html><body style="margin:0;background:#223;">
+            <svg width="200" height="60" viewBox="0 0 100 60" preserveAspectRatio="none"
+                 style="position:absolute;left:50px;top:20px;width:100px;height:60px;object-fit:contain;">
+              <rect x="0" y="-20" width="100" height="100" fill="#ff0000"/>
+            </svg>
+            </body></html>"##;
+        let buf = render(html, 200, 100);
+        // Center of the paint rect: red.
+        let inside = px(&buf, 200, 100, 50);
+        assert!(inside[0] > 200, "inside not red: {inside:?}");
+        // Letterbox band inside the element box but outside the paint rect
+        // (paint rect is document y 35..65): must stay background even
+        // though the geometry covers it.
+        for y in [25u32, 30, 70, 75] {
+            assert_eq!(
+                px(&buf, 200, 100, y),
+                [34, 34, 51, 255],
+                "letterbox spill at y{y}"
+            );
+        }
+    }
+
+    #[test]
+    fn svg_slice_overscale_clips_to_viewport() {
+        // preserveAspectRatio slice scales the viewBox to COVER the
+        // viewport: viewBox content inside the coordinate range can spill
+        // outside the element box even without negative coordinates. The
+        // clip must catch it — object-fit geometry alone cannot, because
+        // the paint rect exactly matches the content box here.
+        let html = r##"<!doctype html><html><body style="margin:0;background:#223;">
+            <svg width="100" height="60" viewBox="0 0 100 100" preserveAspectRatio="xMidYMid slice"
+                 style="position:absolute;left:50px;top:20px;">
+              <rect x="0" y="0" width="100" height="100" fill="#ff0000"/>
+            </svg>
+            </body></html>"##;
+        let buf = render(html, 200, 100);
+        // Inside the element box: red.
+        let inside = px(&buf, 200, 100, 50);
+        assert!(inside[0] > 200, "inside not red: {inside:?}");
+        // Below the element box (y > 80): the slice-overscaled rect must be
+        // clipped away, leaving the body background.
+        for y in [81u32, 90, 99] {
+            assert_eq!(
+                px(&buf, 200, 100, y),
+                [34, 34, 51, 255],
+                "slice spill at y{y}"
+            );
+        }
+    }
+}
