@@ -99,7 +99,7 @@ export type { TerrainUniforms } from "./passes/terrain";
 export { TransparentPass } from "./passes/transparent";
 export type { TransparentRenderItem } from "./passes/transparent";
 export { UnderwaterFogPass } from "./passes/underwater-fog";
-export { VideoTextureSource } from "./passes/video-texture";
+export { isVideoTextureSupported, VideoTextureSource } from "./passes/video-texture";
 export type { VideoTextureConfig } from "./passes/video-texture";
 export { VolumetricLightingPass } from "./passes/volumetric-pass";
 export { computeExtinction, computeFroxelCount, computeFroxelGridBufferSize, computeFroxelLightIndexListSize, computeMiePhase, computeOpticalDepth, computeTransmittance, DEFAULT_FROXEL_CONFIG, DEFAULT_VOLUMETRIC_FOG, froxelDepthToSlice, froxelIndex3D, froxelSliceToFar, froxelSliceToNear, packVolumetricUniforms, screenPosToFroxelXY } from "./passes/volumetric-types";

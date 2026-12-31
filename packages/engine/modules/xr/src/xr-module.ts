@@ -9,7 +9,7 @@
 // docs/site/src/content/docs/guides/plugins.md.
 // ============================================================================
 
-import type { InputState, RendererModule, RendererModuleContext } from "@downdraft/engine";
+import { getHostCapabilities, type InputState, type RendererModule, type RendererModuleContext } from "@downdraft/engine";
 import { XRCameraRig } from "./camera-rig";
 import { XRFrameLoop, type XRFrameLoopOptions } from "./frame-loop";
 import { XRInputMapper } from "./input";
@@ -88,14 +88,19 @@ export class XRModule implements RendererModule {
   // ── Public API (called by the app after registration) ──
 
   async isSupported(): Promise<boolean> {
+    if (getHostCapabilities().runtime === "native") return false;
     return await isVRSupported();
   }
 
   isAvailable(): boolean {
+    if (getHostCapabilities().runtime === "native") return false;
     return isXRGPUBindingAvailable();
   }
 
   async enterVR(config?: XRSessionConfig): Promise<void> {
+    if (getHostCapabilities().runtime === "native") {
+      throw new Error("XR is not supported on the native runtime — the XR module currently requires browser WebXR/XRGPUBinding");
+    }
     if (!isXRGPUBindingAvailable()) {
       throw new Error("XRGPUBinding not available — enable chrome://flags/#webxr-incubations");
     }

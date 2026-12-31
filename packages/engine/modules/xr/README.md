@@ -2,6 +2,8 @@
 
 XR/WebXR module — camera rig, frame loop, input mapping, and support detection for VR/AR.
 
+**Runtime support:** browser WebXR/XRGPUBinding only. XR is not currently supported on the native winit/wgpu runtime; support probes return false and `enterVR()` fails explicitly there.
+
 ## Install
 
 ```sh

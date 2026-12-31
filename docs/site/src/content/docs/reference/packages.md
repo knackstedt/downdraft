@@ -151,7 +151,7 @@ tokens; apps register them via `moduleHost.useModules([...])`.
 | `modules/terrain` | Terrain system |
 | `modules/vitals` | Vitals (health/stamina/etc.) system |
 | `modules/webui` | Webui views as an engine feature module |
-| `modules/xr` | WebXR / VR support |
+| `modules/xr` | Browser-only WebXR / VR prototype (unsupported on native) |
 
 ## Native Rust crates
 

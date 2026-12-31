@@ -89,7 +89,7 @@ single module.
 | vitals | `@downdraft/engine/modules/vitals` | Health/damage/death/respawn/meters system |
 | mcp | `@downdraft/engine/modules/mcp` | Editor MCP endpoint backed by the live world — see [MCP](/guides/mcp/) |
 | editor | `@downdraft/engine/modules/editor` | Editor shell, viewport, selection, commands |
-| xr | `@downdraft/engine/modules/xr` | WebXR VR/AR support |
+| xr | `@downdraft/engine/modules/xr` | Browser-only WebXR VR/AR prototype (unsupported on native) |
 
 ## Writing your own module
 

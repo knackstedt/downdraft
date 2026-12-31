@@ -1,3 +1,11 @@
+/** True only in browser-like runtimes with a real HTMLVideoElement. The
+ * native winit/wgpu host has no DOM video element or decoded-frame upload
+ * source yet, so this legacy helper fails explicitly there instead of dying
+ * later inside copyExternalImageToTexture with a platform-dependent error. */
+export function isVideoTextureSupported(): boolean {
+  return typeof (globalThis as { HTMLVideoElement?: unknown }).HTMLVideoElement === "function";
+}
+
 export interface VideoTextureConfig {
   video: HTMLVideoElement | null;
   device: GPUDevice | null;
@@ -15,6 +23,11 @@ export class VideoTextureSource {
   private lastVideoTime: number = -1;
 
   constructor(config: Partial<VideoTextureConfig> & { device: GPUDevice }) {
+    if (!isVideoTextureSupported()) {
+      throw new Error(
+        "VideoTextureSource requires a browser HTMLVideoElement runtime; native decoded video frames are not implemented yet",
+      );
+    }
     this.config = {
       video: null,
       format: "rgba8unorm",
