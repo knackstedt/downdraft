@@ -5,6 +5,7 @@
 @namespace url(http://www.w3.org/1999/xhtml);
 /* set default namespace to HTML */
 @namespace xul url(http://www.mozilla.org/keymaster/gatekeeper/there.is.only.xul);
+@namespace svg url(http://www.w3.org/2000/svg);
 
 @font-face {
     font-family: -moz-bullet-font;
@@ -898,6 +899,19 @@ details[open]>summary:first-of-type {
  * else (including any additional summaries) is hidden. */
 details:not([open])>:not(summary:first-of-type) {
     display: none !important;
+}
+
+/* SVG elements establish a viewport and clip their content to it: the
+ * SVG spec makes `overflow: hidden` the initial value for viewport-
+ * establishing elements, unlike the CSS-wide initial `visible`. Without
+ * this rule, path geometry outside the viewBox (negative or beyond-extent
+ * coordinates — legitimate in SVG) paints outside the element's box, and
+ * preserveAspectRatio slice overscaling spills past the viewport. Authors
+ * can still opt out with an explicit `overflow: visible`. The unprefixed
+ * type selectors above live in the default (XHTML) namespace, so this one
+ * must be namespace-qualified to match inline SVG in HTML documents. */
+svg|svg {
+    overflow: hidden;
 }
 
 /* media elements */

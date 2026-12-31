@@ -360,16 +360,29 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             .element_data()
             .and_then(|el| el.text_input_data())
             .is_some();
+        // SVG elements are exempt from the overflow-driven scrollport clip:
+        // their content is a single image-like paint whose viewport geometry
+        // (object-fit, viewBox mapping) only exists inside `draw_svg`, which
+        // applies the precise clip itself — and skips it entirely when the
+        // tree's cached content bounds stay inside the viewport. Routing the
+        // default `overflow: hidden` through the generic scrollport would
+        // instead cost a clip layer for every conforming icon and sparkline.
+        // `contain: paint` still clips here; it is not content-aware.
+        let is_svg = node
+            .element_data()
+            .and_then(|el| el.image_data())
+            .is_some_and(|data| matches!(data, blitz_dom::node::ImageData::Svg(_)));
         // The root element's overflow is propagated to the viewport (which is clipped by the
         // window/surface bounds), so the root element must not clip its own overflow.
         let is_root_element = self.root_element_id == Some(node_id);
+        let overflow_clips = !matches!(overflow_x, Overflow::Visible)
+            || !matches!(overflow_y, Overflow::Visible);
         let should_clip = !is_root_element
             && (is_image
                 || is_sub_doc
                 || is_text_input
                 || contain_paint
-                || !matches!(overflow_x, Overflow::Visible)
-                || !matches!(overflow_y, Overflow::Visible));
+                || (overflow_clips && !is_svg));
 
         // Apply padding/border offset to inline root
         let taffy::Layout {
@@ -691,6 +704,35 @@ fn to_image_quality(image_rendering: ImageRendering) -> peniko::ImageQuality {
 fn svg_viewport_affine(svg: &blitz_dom::node::SvgImageData, width: f32, height: f32) -> Affine {
     let t = svg.viewport_transform(width, height);
     Affine::new([t.sx, t.ky, t.kx, t.sy, t.tx, t.ty].map(f64::from))
+}
+
+/// Whether the SVG's cached content bounds, mapped through the viewport
+/// transform and translated into element-local space, stay inside the clip
+/// rect. A small tolerance forgives float rounding at exact-fit edges — at
+/// worst a sub-pixel fringe of anti-aliased coverage escapes unclipped.
+/// Non-finite bounds or transforms conservatively answer `false`.
+#[cfg(feature = "svg")]
+fn svg_content_within(
+    svg: &blitz_dom::node::SvgImageData,
+    viewport: Affine,
+    x: f64,
+    y: f64,
+    clip_rect: Rect,
+) -> bool {
+    const EPS: f64 = 0.05;
+    let bounds = svg.content_bounds();
+    let tree_rect = Rect::new(
+        f64::from(bounds.left()),
+        f64::from(bounds.top()),
+        f64::from(bounds.right()),
+        f64::from(bounds.bottom()),
+    );
+    let mapped = viewport.transform_rect_bbox(tree_rect);
+    let elt = Rect::new(mapped.x0 + x, mapped.y0 + y, mapped.x1 + x, mapped.y1 + y);
+    elt.x0 >= clip_rect.x0 - EPS
+        && elt.y0 >= clip_rect.y0 - EPS
+        && elt.x1 <= clip_rect.x1 + EPS
+        && elt.y1 <= clip_rect.y1 + EPS
 }
 
 /// Ensure that the `resized_image` field has a correctly sized image
@@ -1148,18 +1190,45 @@ impl ElementCx<'_, '_> {
         let viewport = svg_viewport_affine(svg, paint_size.width, paint_size.height);
         let transform = (self.transform * viewport).then_translate(Vec2 { x, y });
 
-        // `preserveAspectRatio="… slice"` crops inside the SVG viewport after
-        // the CSS object-fit sizing above. The oversized intermediate viewport
-        // is invisible in `paint_size`/`x_offset`/`y_offset`, so force the
-        // replaced-content clip for slice even when those values appear exact.
-        let force_clip = svg.intrinsic_dimensions.preserve_aspect_ratio.slice;
-        self.with_replaced_content_clip(
+        // SVG content is clipped to the viewport unless the author opts out
+        // with `overflow: visible` — the SVG spec makes `overflow: hidden`
+        // the initial value on viewport-establishing elements, which the UA
+        // stylesheet carries. Unlike raster images, clipping cannot be
+        // inferred from the object-fit geometry: path coordinates may
+        // legitimately extend outside the viewBox on any side even when the
+        // object-fit rect exactly matches the content box, and
+        // `preserveAspectRatio="… slice"` deliberately overscales content
+        // inside the viewport. The clip is the intersection of the content
+        // box with the object-fit paint rect — the paint rect is where the
+        // viewBox is mapped (letterboxed content must not spill into the
+        // letterbox margins), and the content box bounds replaced content
+        // when object-fit sizing overflows it.
+        //
+        // The clip layer is skipped when the tree's cached content bounds —
+        // stroke- and filter-aware — provably land inside the clip rect, so
+        // conforming SVGs (the overwhelming majority: icons, charts) cost no
+        // more than they did unclipped. Non-finite math conservatively keeps
+        // the clip.
+        let box_overflow = self.style.get_box();
+        let viewport_clipped = !matches!(box_overflow.overflow_x, Overflow::Visible)
+            || !matches!(box_overflow.overflow_y, Overflow::Visible);
+        let paint_rect = Rect::new(
+            x,
+            y,
+            x + f64::from(paint_size.width),
+            y + f64::from(paint_size.height),
+        );
+        let clip_rect = self.frame.content_box.intersect(paint_rect);
+        let needs_clip = viewport_clipped && !svg_content_within(svg, viewport, x, y, clip_rect);
+        let clip_path = clip_rect.to_path(0.1);
+        self.context.layer_manager.maybe_with_layer(
             scene,
-            container_size,
-            paint_size,
-            x_offset.px(),
-            y_offset.px(),
-            force_clip,
+            needs_clip,
+            1.0,
+            self.transform,
+            &clip_path,
+            None,
+            None,
             |scene| {
                 anyrender_svg::render_svg_tree(scene, &svg.tree, transform);
             },
