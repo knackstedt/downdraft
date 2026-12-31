@@ -157,9 +157,13 @@ Debian's `libWPEWebKit` spawns `WPEWebProcess` / `WPENetworkProcess` /
 `WPEGPUProcess` from a path baked in at build time
 (`/usr/lib/x86_64-linux-gnu/wpe-webkit-2.0`), and no
 `WEBKIT_EXEC_PATH`-style override exists. `scripts/run-wpe.sh` wraps any
-command in a user+mount namespace (`unshare -rm --propagation private`)
-with read-only **overlay** mounts merging the staged `libexec/` and
-`share/` trees over the system dirs — nothing is created on the host:
+command in a uid-preserving user+mount namespace (`unshare -m
+--map-current-user --keep-caps --propagation private`) with read-only
+**overlay** mounts merging the staged `libexec/` and `share/` trees over
+the system dirs — nothing is created on the host. The current-user mapping
+is deliberate: payload processes still see host file ownership numerically;
+mapping the caller to namespace root would make helper daemons such as
+virtiofsd export uid-1000 host files as root-owned:
 
 ```sh
 scripts/run-wpe.sh <wpe-dist-dir> <command...>
