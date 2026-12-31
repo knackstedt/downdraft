@@ -8,12 +8,25 @@ implemented — things to know before committing to the engine.
 
 ## Accessibility
 
-App UI (html-ui, world-space OSR panels) renders to GPU textures — there is
-**no DOM and therefore no accessibility tree**. Screen readers, focus
-traversal for assistive tech, and OS-level text-input services (IME on some
-paths) are not wired. Keyboard/controller navigation inside documents exists
-(`html-ui-kit` nav router, virtual cursor, OSK), but AT-SPI/UIA/NSAccessibility
-integration is a known gap with no current implementation.
+App UI (html-ui, world-space OSR panels) renders to GPU textures, but it is
+no longer semantic-less: on all three desktop platforms html-ui can expose
+panel documents through AccessKit. Linux uses AT-SPI through the optional
+`libdowndraft_accessibility` cdylib; Windows uses UI Automation and macOS
+uses NSAccessibility through adapters compiled into the core platform
+library (they must subclass the window before it is first shown). The bridge
+composes mounted panels into one window tree and routes basic actions
+(click, focus/blur, scroll-into-view/offset, and text `setValue`) back into
+the documents.
+
+This is still not full accessibility parity: Android Accessibility is not
+implemented; text runs do not yet carry precise per-glyph/selection geometry;
+CSS transforms are not represented in exposed bounds; and custom canvas/WebUI
+content remains opaque unless that tier provides its own accessibility tree;
+the separate world-space `modules/native-osr` panel stack is not bridged yet.
+Windows/macOS do not report assistive-technology disconnection through the
+AccessKit adapters, so once activated there extraction remains enabled for
+the process lifetime. Keyboard/controller navigation inside documents exists
+independently (`html-ui-kit` nav router, virtual cursor, OSK).
 
 ## Plugin isolation
 
@@ -65,30 +78,39 @@ The desktop surface (windows, menus, tray, dialogs, settings — see
   is pure DBus (no GTK install needed), but a session without an SNI
   watcher (bare WM, minimal DE) makes `tray.create` return `false`.
   Flatpak packages need `--talk-name=org.kde.StatusNotifierWatcher`.
-- **Single primary window.** `AppWindow.create` opens secondary windows,
-  but the process-oriented primary boot path means document-style multi-window
-  apps (one OS window per document) aren't a first-class shape yet.
-- **No taskbar progress / dock badge**, no file-association or URL-scheme
-  registration in the packaging pipeline yet.
-- **IME is commit-only** — editable focus arms native text input and
-  anchors the candidate window, but preedit/marked text isn't rendered.
+- **The primary window remains process-special.** Document-style apps use
+  `DocumentWindowManager` with the primary hidden + omitted from the taskbar
+  as a lifecycle anchor; user-visible documents are secondary windows. The
+  manager covers close/quit lifecycle, but per-document state ownership and
+  rendering each window's independent surface remain app responsibilities.
+- **Badge/progress support is platform-asymmetric.** macOS supports dock
+  badges but not the simple progress API; Windows supports taskbar progress
+  but not numeric badges; Linux uses the best-effort Unity launcher DBus API
+  and depends on the desktop shell listening for it.
+- **macOS URL schemes/file associations are not available yet.** Durable
+  macOS integration requires Info.plist declarations inside a `.app` bundle,
+  while current macOS packaging emits a bare executable. Windows/Linux have
+  declarative packaging metadata plus per-user runtime registration.
+- **Wayland global shortcuts are compositor-mediated.** Registration uses
+  the XDG GlobalShortcuts portal; the compositor may show consent UI, deny a
+  chord, or remap it asynchronously. A successful registration object is not
+  proof the exact accelerator will fire, so apps need an in-app fallback.
 
 ## Feature implementation gaps
 
 These APIs exist but have incomplete implementations today:
 
-- **Spatial audio attenuation is not implemented.** Sources and listeners
-  carry positions and distance-model fields, but the Kira backend does not
-  yet compute distance attenuation or automatic panning from them. Apps can
-  still set volume/pan explicitly. Mixer effects are also stubbed in the
-  Kira backend (`addEffect` returns `-1`).
-- **The core particle GPU-compute path is not a complete rendering path.**
-  `useGPUCompute: true` updates GPU state but the stock renderer reads the
-  CPU particle buffer, so compute-only particles do not appear. Use the CPU
-  simulation path or treat the compute passes as building blocks (the
-  `weatherfx` library has the complete GPU implementation).
-- **Animation transition `exitTime` is metadata only.** It is stored on
-  transitions but not evaluated by the state machine.
+- **XR is browser-only and unsupported on the native runtime.** The
+  `modules/xr` implementation is built around browser WebXR and
+  `XRGPUBinding`; the native winit/wgpu host does not provide those APIs or
+  an OpenXR backend. `XRModule.isSupported()`/`isAvailable()` return false
+  on native and `enterVR()` fails explicitly.
+- **`VideoTextureSource` is browser-only and unsupported on the native
+  runtime.** It requires `HTMLVideoElement` plus
+  `copyExternalImageToTexture`; the native host has neither a DOM video
+  element nor a decoded-frame video pipeline yet. The constructor fails
+  explicitly on native rather than surfacing a lower-level WebGPU upload
+  error.
 - **`draft debug` is a diagnostic shell, not an app launcher.** Use
   `draft dev` for interactive debugging or `draft release --mode=debug`
   for a debug build.

@@ -127,6 +127,47 @@ this packaging id.
 }
 ```
 
+## URL schemes and file associations
+
+`build.protocols` and `build.fileAssociations` follow electron-builder's
+metadata shape:
+
+```jsonc
+{
+  "build": {
+    "protocols": [{ "schemes": ["myapp"] }],
+    "fileAssociations": [{
+      "ext": "ddscene",
+      "name": "Scene",
+      "mimeType": "application/x-ddscene"  // optional for private formats
+    }]
+  }
+}
+```
+
+Linux installable formats (deb/rpm/AppImage/Flatpak) turn both declarations
+into the `.desktop` entry's `MimeType=` list:
+`x-scheme-handler/myapp` plus each association MIME type. Private
+`application/x-*` types also emit a shared-mime-info XML package with the
+`*.ext` glob so file managers can recognize the format. Association-opened
+files and scheme URLs are passed in argv (`%U`) and surface through
+`downdraft.getLaunchContext()` / `onLaunchInputs()`.
+
+Windows single-binary packages have no installer transaction in which to
+register handlers, so `package-native.mjs` emits
+`<exe>.integrations.reg` beside the executable. It contains per-user HKCU
+URL-scheme and ProgID/file-extension entries; an installer can import it, or
+an app can use the runtime `downdraft.registerUrlScheme` /
+`registerFileType` APIs on first run.
+
+macOS URL schemes and document types are deliberately absent today: durable
+macOS registration belongs in `Info.plist`, and the current macOS package is
+a bare executable rather than a `.app` bundle.
+
+Flatpak note: the declarations are packaged into the exported desktop/MIME
+metadata, but runtime registration APIs write per-user host state and are
+not a substitute for portal/desktop-entry integration inside a sandbox.
+
 ## Formats
 
 ### `dir`

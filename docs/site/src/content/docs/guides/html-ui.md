@@ -72,7 +72,13 @@ default true on native), `zoomKeys` (Ctrl+=/Ctrl+-/Ctrl+0 app zoom),
 - `docH`/`docW` + `setSrcRect` — layout the doc taller/wider than its
   display rect, then scroll by moving the texture sub-region: **scrolling
   without repainting**. Pair with the `onWheel` spec hook (return true to
-  consume before the doc scrolls internally).
+  consume before the doc scrolls internally). Texture windows are
+  texel-snapped by default because an unsnapped fractional `srcRect` is
+  linearly resampled, which can make small text look structurally corrupted
+  rather than merely blurry. Use `setSrcRect(src, { snap: "y" })` to keep
+  x continuous (or `snap: "x"` to keep y continuous), or
+  `{ fractional: true }` / `{ snap: false }` when smooth subpixel sampling
+  is intentional on both axes.
 - `maxFps` — raster-rate cap for animating docs; static docs repaint on
   demand regardless.
 - `interactive: false` — overlay/HUD layers that must not eat clicks.
@@ -139,7 +145,8 @@ them); any valid selector works, and numeric node handles from
 `queryAll`/`navSnapshot` skip selector matching entirely.
 
 Other handle verbs: `setRect`/`setZ`/`setInteractive` (compositor state —
-no repaint), `setSrcRect` (repaint-free scrolling), `scrollIntoView`/
+no repaint), `setSrcRect` (repaint-free, texel-aligned-by-default scrolling),
+`scrollIntoView`/
 `scrollTo`, `focus`, `click`/`sendKey`/`sendPointer` (synthetic input),
 `getRect`/`queryAll`/`watchRects` + `trackedRect` (layout readback),
 `navSnapshot` (controller-nav enumeration). See the `UiPanelHandle` type

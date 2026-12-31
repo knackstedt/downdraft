@@ -35,6 +35,40 @@ HtmlUiHost ── protocol msgs ──►      DocBackend (worker or local fallb
 
 On native, the ui worker can attach the shared device (see [GPU in Workers](/architecture/gpu-worker-sharing/)) and `queue.writeTexture` dirty rectangles **straight into panel textures** — the pixel data never round-trips through the main thread. The host mints an owning Arc-backed alias of each panel texture for the worker, so resizing or disposing the host texture cannot dangling-reference a worker FFI call; `texBind`/`texAck` remains as bind/drop bookkeeping. The fallback path posts frames for the host to upload.
 
+### Accessibility bridge
+
+GPU rasterization means there is no browser DOM for the platform to inspect,
+so html-ui maintains a parallel semantic tree. The OSR cdylib serializes each
+Blitz document as an AccessKit `TreeUpdate` (roles, labels, state, bounds,
+focus, input values, scroll metadata). `AccessibilityBridge` on the main
+thread assigns every panel a stable subtree id, grafts panel subtrees beneath
+one synthetic window root, and applies a scale/translation transform that maps
+document CSS px — including `srcRect` texture-window scroll offsets — into
+physical window coordinates. Supersample raster scale is deliberately not part
+of that transform: it changes texel density, not semantic geometry.
+
+Linux adapts that neutral boundary to AT-SPI through `accesskit_unix` in
+the optional `libdowndraft_accessibility` cdylib. It is separate for the
+same reason as secrets/controller: zbus/AT-SPI dependencies must never become
+load-time dependencies of the core platform library. Windows UIA and macOS
+NSAccessibility are different: correct integration requires subclassing the
+window before its first show, so those lightweight adapters live inside the
+core platform library and expose the same serialized `TreeUpdate`/polled-event
+boundary. Platform callbacks run on Rust/UIA/AppKit/zbus threads, so activation
+and action requests are queued and drained through FFI rather than calling JS
+directly. Tree extraction is lazy: the ui worker serializes accessibility
+trees only after an assistive-technology client activates the adapter. AT-SPI
+deactivation turns extraction off again; UIA/NSAccessibility do not provide
+an equivalent deactivation callback.
+
+AccessKit actions are translated back into ordinary document operations where
+html-ui has an equivalent: click, focus/blur, scroll into view, absolute
+scroll offsets, and text-input `setValue` (the `value` attribute for
+single-line inputs, text content for textareas). Actions without a faithful
+implementation currently no-op, as AccessKit permits. Known fidelity gaps:
+text runs do not expose per-glyph/selection geometry, CSS transforms are not
+represented in node bounds, and Android accessibility is future work.
+
 ### Compositing
 
 `PanelBlitPass` (`composite.ts`) draws panel textures inside `AppRenderer`'s end-of-frame surface pass:
@@ -42,7 +76,7 @@ On native, the ui worker can attach the shared device (see [GPU in Workers](/arc
 - panels sample through `-srgb` views in **linear** space and the shader re-encodes on write (the swapchain is gamma-space `*8unorm`); `unorm` views pass through — the `flags.x` uniform selects, which is required on `STORAGE_BINDING` textures where wgpu rejects srgb view formats;
 - blending is premultiplied-alpha;
 - the compositor operates in buffer pixels — zoom/scale bookkeeping stays in the host;
-- `srcUV` subrects implement repaint-free GPU scrolling.
+- `srcUV` subrects implement repaint-free GPU scrolling; html-ui texel-snaps those windows by default because fractional linear sampling visibly degrades small text.
 
 ### Input routing
 
@@ -53,6 +87,26 @@ Input claims are priority-ordered on the renderer input bus:
 - app-side raw DOM listeners don't see bus-level `stopPropagation` — gates acting on raw events (click→pointer-lock, wheel→zoom, keydown→hotkeys) should consult `inputBus.wasPointerDownConsumed()` / `wasWheelConsumed()` / `wasKeyDownConsumed()`.
 
 `createHtmlUi` also wires controller/keyboard navigation (`UiNavRouter`): every mounted panel auto-attaches, the topmost panel captures input, and confirming an editable node with a gamepad opens the on-screen keyboard. Opt out with `nav: false`.
+
+### Text input and IME
+
+Editable focus in an html-ui document arms the native window's text-input
+mode and positions the IME candidate window at the focused element; subsequent
+caret updates keep that anchor tied to the editing caret. Printable text is
+insertion-shaped input, not keydown text: native keydown events handle editing
+commands/navigation, while `textinput` commits insert text through Blitz's IME
+commit path. This keeps ordinary characters, dead keys, Android soft-keyboard
+input, and CJK composition commits on one path.
+
+`Ime::Preedit` events carry the live marked composition and UTF-8 byte cursor
+range through the native event boundary into the owning panel. Blitz stores
+that as Parley compose state, so preedit is visible with the composition
+underline and is excluded from the input's committed value and DOM `input`
+events. A commit retires the composition even when a platform omits the usual
+terminal empty preedit; blur or text-input shutdown clears any in-flight
+composition. Committed text and preedit strings use an out-of-band payload
+channel rather than the fixed 64-byte event record, so long Unicode input is
+not truncated.
 
 ## webui — the heavyweight tier
 

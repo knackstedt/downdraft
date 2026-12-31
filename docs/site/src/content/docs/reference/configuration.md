@@ -68,6 +68,8 @@ adopted by the entry's own `createNativeHost()` call. Apps without a
 |---|---|---|
 | `appId` | string | Per-app identifier (`downdraft-<app>`) — scopes the userData dir (saves, import cache, GPU crash latch) and the single-instance lock |
 | `desktopAppId` | string | Linux desktop-entry identity (Wayland app_id / X11 WM_CLASS) when it intentionally differs from `appId` |
+| `hidden` | boolean | Mirror of the entry option for the dev shell's early window boot — important for document-style hidden primary anchors |
+| `skipTaskbar` | boolean | Mirror of the entry option for the dev shell's early window boot |
 | `title` | string | Window title (fallback: `name`, then `"Downdraft"`) |
 | `width` / `height` | number | Window size (default 1280×720) |
 | `focused` | boolean | Request window activation on launch |
@@ -109,6 +111,8 @@ early boot).
 | `appId` | string | Per-app identifier — **required**: scopes the userData dir (saves, import cache, localStorage) and enables the bridge |
 | `desktopAppId` | string | Desktop-entry identity (Wayland app_id / X11 WM_CLASS); defaults to `appId`. Set to the packaged desktop-file id (e.g. `com.example.app`) when the storage id differs |
 | `width` / `height` | number | Window size (default 1280×720) |
+| `hidden` | boolean | Create the primary window invisible. Document-style apps pair this with `skipTaskbar` so the process-special primary is only a lifecycle anchor |
+| `skipTaskbar` | boolean | Omit the primary window from taskbar/dock window lists where the WM supports utility windows |
 | `focused` | boolean | Request activation on launch. Default: `true` for packaged apps, `false` under `draft dev` (dev restarts must not steal focus) |
 | `closePolicy` | `"lastWindow" \| "explicit"` | `"lastWindow"` (default): an accepted close request quits the process. `"explicit"`: close only hides the window — the process stays alive until `downdraft.quit()` (tray/background apps) |
 | `onCloseRequest` | `(win) => boolean \| Promise<boolean>` | Close veto — resolve `false` to keep the window mapped. Arms the native close intercept |
@@ -133,6 +137,12 @@ with `downdraft.config.json`.
     "runtime": "bun",                  // bun | node | deno — embedded JS runtime
     "executableName": "my-app",
     "files": ["extra/path"],           // additional paths copied into the appdir
+    "protocols": [{ "schemes": ["myapp"] }],       // URL-scheme handlers
+    "fileAssociations": [{                       // document types owned by the app
+      "ext": "ddscene",
+      "name": "Scene",
+      "mimeType": "application/x-ddscene"
+    }],
     "linux": {
       "target": ["deb", "appimage", "flatpak"],  // default --format set
       "category": "Development",
@@ -148,7 +158,12 @@ with `downdraft.config.json`.
 }
 ```
 
-CLI flags override these values (`--runtime`, `--format`, …). See the
+CLI flags override these values (`--runtime`, `--format`, …). `protocols`
+and `fileAssociations` follow electron-builder's shape. Linux installable
+formats receive the desktop-entry `MimeType=` list plus shared-mime-info XML
+for private `application/x-*` types; Windows single-binary packaging emits a
+per-user `<exe>.integrations.reg` installer/first-run artifact. macOS bundle
+integration is deferred until macOS packaging produces a real `.app`. See the
 [Packaging & Distribution guide](/guides/packaging/) for the full matrix.
 
 ## Environment variables
@@ -192,6 +207,8 @@ CLI flags override these values (`--runtime`, `--format`, …). See the
 | `DOWNDRAFT_CLI_STRICT` | `1` | Hard-error on unknown CLI flags (warns by default) |
 | `DOWNDRAFT_STRICT_DIAGNOSTICS` | `0` \| `1` | Runtime: force-disable/enable module DI validation (default follows dev mode) |
 | `DOWNDRAFT_MCP` | `1` | Route logs to stderr, keeping stdout clean for MCP JSON-RPC |
+| `DOWNDRAFT_NO_ACCESSIBILITY` | `1` | Do not enable desktop accessibility adapters (Linux AT-SPI, Windows UIA, macOS NSAccessibility) |
+| `DD_ACCESSIBILITY_LIB` | path | Development override pointing at a specific Linux `libdowndraft_accessibility` build |
 
 ### MCP transport & client discovery
 

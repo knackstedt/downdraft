@@ -141,6 +141,147 @@ handle once the host is up. Window position/size/maximized state persist to
   pending, then follows the policy (close under `lastWindow`, hide under
   `explicit`).
 
+## Document-style multi-window apps
+
+The primary window is process-special: the host boot blocks on it and its
+unvetoed close is the normal application-exit path. Document-centric apps
+(one OS window per document) therefore use the primary as a hidden
+lifecycle anchor and open every user-visible document as a secondary window
+through `DocumentWindowManager`:
+
+```ts
+// src/native-entry.ts
+await runNativeAppModule(appModule, {
+  title: "Editor",
+  appId: "downdraft-editor",
+  desktopAppId: "com.example.editor",
+  hidden: true,
+  skipTaskbar: true,
+  focusOnSecondInstance: false,
+});
+```
+
+Mirror `hidden` and `skipTaskbar` in `downdraft.config.json`'s `native`
+block so the dev shell's early window boot does not flash the anchor:
+
+```json
+{
+  "native": {
+    "appId": "downdraft-editor",
+    "desktopAppId": "com.example.editor",
+    "hidden": true,
+    "skipTaskbar": true
+  }
+}
+```
+
+Then own the document set explicitly:
+
+```ts
+import { DocumentWindowManager } from "@downdraft/platform-native";
+
+const documents = new DocumentWindowManager(); // quit on last document by default
+
+function openDocument(title: string) {
+  const win = documents.open({
+    title,
+    width: 900,
+    height: 700,
+    onCloseRequest: async () => confirmDiscardIfDirty(),
+  });
+  // Rendering is intentionally app-owned: attach your document renderer/UI
+  // to win.surface. Each window has an independent NativeSurface.
+  return win;
+}
+
+downdraft.onSecondInstance(() => {
+  documents.focusLatest();
+});
+```
+
+The manager composes per-document close vetoes, tracks direct and requested
+closes, emits `onWindowClosed`/`onLastWindowClosed`, and requests the normal
+process quit when the final document closes. Set `quitOnLastWindow: false`
+for tray-resident apps or macOS-style apps that remain alive with no open
+documents. It is a lifecycle primitive, not a document model or multi-window
+renderer: dirty-state tracking, per-window rendering, and file ownership
+remain app responsibilities.
+
+## Deep links, file associations, and launch inputs
+
+Linux/Windows deep links and association-opened files arrive as argv. The
+host parses them into a stable `AppLaunchContext` — custom schemes become
+`{ type:"url" }`, `file://` URLs and path-like positional arguments become
+`{ type:"file" }` resolved against the launching cwd, and flags are ignored:
+
+```ts
+const initial = downdraft.getLaunchContext?.();
+for (const input of initial?.inputs ?? []) openInput(input);
+
+downdraft.onLaunchInputs?.(({ inputs, secondInstance }) => {
+  // Usually a single-instance handoff after startup.
+  for (const input of inputs) openInput(input);
+});
+```
+
+Packaged Linux apps should normally declare integration in `package.json`'s
+electron-builder-style `build` block; `draft release` writes the desktop
+entry `MimeType=` list and private shared-mime-info XML into deb/AppImage/
+Flatpak/RPM payloads:
+
+```json
+{
+  "build": {
+    "protocols": [{ "schemes": ["myapp"] }],
+    "fileAssociations": [{
+      "ext": "ddscene",
+      "name": "Scene",
+      "mimeType": "application/x-ddscene"
+    }]
+  }
+}
+```
+
+Windows single-binary packaging has no installer hook, so the packager emits
+`<exe>.integrations.reg` beside the executable; installers or first-run setup
+can import its per-user HKCU scheme/ProgID entries. Runtime registration is
+also available for dynamic schemes or installer-less builds:
+
+```ts
+await downdraft.registerUrlScheme?.({ scheme: "myapp", displayName: "My App" });
+await downdraft.registerFileType?.({ extension: "ddscene", displayName: "Scene" });
+```
+
+Runtime registration is best-effort and per-user on Windows/Linux. macOS URL
+schemes and document types remain packaging-time Info.plist declarations and
+are intentionally unsupported until the macOS `.app` bundle path exists.
+
+## Badge, progress, and global hotkeys
+
+`downdraft.setBadgeCount(count|null)` uses the macOS dock badge and the
+best-effort Unity launcher DBus API on supporting Linux desktops. Windows has
+no simple numeric badge equivalent and returns `false`.
+`downdraft.setTaskbarProgress(0..1|null, state)` uses `ITaskbarList3` on
+Windows and the same best-effort Linux launcher API; macOS returns `false`.
+Both APIs report whether the platform accepted the request — always clear
+progress/badge state yourself rather than assuming a WM did it.
+
+Global shortcuts use Electron-style accelerators:
+
+```ts
+const unregister = downdraft.registerGlobalHotkey?.("CmdOrCtrl+Shift+Space", () => {
+  togglePalette();
+}, { description: "Toggle command palette" });
+```
+
+Linux/X11 uses `XGrabKey`; Wayland uses the XDG GlobalShortcuts portal;
+Windows and macOS use native hotkey registration. Wayland consent/binding is
+asynchronous and compositor-controlled: a non-null registration means the
+shortcut set was accepted by the portal actor, not that the exact chord has
+already been granted. Treat activation as best-effort and provide an in-app
+fallback command. `downdraft.globalHotkeySupported?.()` reports native FFI
+availability, not portal permission.
+
 ## Menus
 
 `downdraft.setMenu(model)` installs a real OS menu on Windows (HMENU) and
