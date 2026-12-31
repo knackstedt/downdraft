@@ -119,8 +119,6 @@ export interface PhysicsLib {
   setMinIslandSize?(realmId: number, size: number): void;
   setCCDEnabled(realmId: number, bodyId: number, enabled: boolean): void;
   getIslands(realmId: number): IslandInfo[];
-  serializeRealm(realmId: number): Uint8Array;
-  deserializeRealm(realmId: number, data: Uint8Array): void;
   destroy(): void;
 }
 
@@ -288,6 +286,13 @@ async function doLoadPhysicsLib(): Promise<PhysicsLib> {
           z: desc.rotation[2],
           w: desc.rotation[3],
         });
+        if (desc.linearVelocity) {
+          rbDesc.setLinvel(desc.linearVelocity[0], desc.linearVelocity[1], desc.linearVelocity[2]);
+        }
+        if (desc.angularVelocity) {
+          rbDesc.setAngvel({ x: desc.angularVelocity[0], y: desc.angularVelocity[1], z: desc.angularVelocity[2] });
+        }
+        if (desc.sleeping) rbDesc.setSleeping(true);
 
         if (desc.mass) rbDesc.setAdditionalMass(desc.mass);
         if (desc.linearDamping) rbDesc.setLinearDamping(desc.linearDamping);
@@ -922,25 +927,6 @@ async function doLoadPhysicsLib(): Promise<PhysicsLib> {
         }
         return result;
       },
-      serializeRealm(realmId) {
-        const world = realms.get(realmId);
-        if (!world) return new Uint8Array(0);
-        try {
-          return world.takeSnapshot();
-        } catch {
-          return new Uint8Array(0);
-        }
-      },
-      deserializeRealm(realmId, data) {
-        // Rapier 0.19.x: create a world from snapshot. The world must be re-created.
-        try {
-          const world = rapier.World.restoreSnapshot(data);
-          realms.set(realmId, world);
-        } catch {
-          // Snapshot restore may fail on incompatible versions — skip silently
-        }
-      },
-
       // --- Raw fast paths (scalar methods, zero JS object alloc) ---
       // NOTE: bodyId here is the app's PhysicsBody.id, NOT the Rapier handle.
       // We must look up the Rapier RigidBody from bodyMaps to get body.handle.

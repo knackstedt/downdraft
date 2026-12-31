@@ -34,7 +34,14 @@ interface RealmState {
   nextControllerId: number;
   nextJointId: number;
   nextVehicleId: number;
-  vehicles: Map<number, { body: PhysicsBody; wheelCount: number }>;
+  controllers: Map<number, { desc: CharacterControllerDesc; entity: Entity; position?: [number, number, number] }>;
+  joints: Map<number, { parentBodyId: number; childBodyId: number; desc: JointDesc }>;
+  vehicles: Map<number, { body: PhysicsBody; wheelCount: number; desc?: VehicleControllerDesc; wheels: VehicleWheelDesc[] }>;
+  solverIterations?: number;
+  sleepLinearThreshold?: number;
+  sleepAngularThreshold?: number;
+  minIslandSize?: number;
+  integrationDt?: number;
   /** Scratch buffers for the batched awake-body readback path in step(). */
   readbackIds: Uint32Array;
   readbackStates: Float32Array;
@@ -49,6 +56,147 @@ interface BodyState {
   linearVelocity: [number, number, number];
   angularVelocity: [number, number, number];
   sleeping: boolean;
+}
+
+type SerializedColliderShape =
+  | { type: "box"; halfExtents: [number, number, number] }
+  | { type: "sphere"; radius: number }
+  | { type: "capsule"; halfHeight: number; radius: number }
+  | { type: "mesh"; vertices: number[]; indices: number[] }
+  | { type: "convex"; vertices: number[] }
+  | { type: "heightfield"; nrows: number; ncols: number; heights: number[]; scale: [number, number, number] };
+
+type SerializedColliderDesc = Omit<ColliderDesc, "shape"> & { shape: SerializedColliderShape };
+
+interface SerializedPhysicsRealm {
+  magic: "dd-physics-realm";
+  version: 1;
+  nextBodyId: number;
+  nextControllerId: number;
+  nextJointId: number;
+  nextVehicleId: number;
+  nextColliderId: number;
+  gravity: [number, number, number];
+  solverIterations?: number;
+  sleepLinearThreshold?: number;
+  sleepAngularThreshold?: number;
+  minIslandSize?: number;
+  integrationDt?: number;
+  bodies: Array<{
+    id: number;
+    entity: Entity;
+    desc: BodyDesc;
+    colliders: Array<{ id: number; desc: SerializedColliderDesc }>;
+  }>;
+  controllers: Array<{ id: number; entity: Entity; desc: CharacterControllerDesc; position?: [number, number, number] }>;
+  joints: Array<{ id: number; parentBodyId: number; childBodyId: number; desc: JointDesc }>;
+  vehicles: Array<{ id: number; bodyId: number; desc?: VehicleControllerDesc; wheels: VehicleWheelDesc[] }>;
+}
+
+function cloneColliderShape(shape: ColliderShape): ColliderShape {
+  switch (shape.type) {
+    case "box":
+      return { ...shape, halfExtents: [...shape.halfExtents] as [number, number, number] };
+    case "mesh":
+      return { ...shape, vertices: new Float32Array(shape.vertices), indices: new Uint32Array(shape.indices) };
+    case "convex":
+      return { ...shape, vertices: new Float32Array(shape.vertices) };
+    case "heightfield":
+      return {
+        ...shape,
+        heights: new Float32Array(shape.heights),
+        scale: [...shape.scale] as [number, number, number],
+      };
+    default:
+      return { ...shape };
+  }
+}
+
+function cloneBodyDesc(desc: BodyDesc): BodyDesc {
+  const clone: BodyDesc = {
+    ...desc,
+    position: [...desc.position] as [number, number, number],
+    rotation: [...desc.rotation] as [number, number, number, number],
+  };
+  if (desc.linearVelocity) clone.linearVelocity = [...desc.linearVelocity] as [number, number, number];
+  if (desc.angularVelocity) clone.angularVelocity = [...desc.angularVelocity] as [number, number, number];
+  if (desc.lockedAxes) {
+    clone.lockedAxes = {
+      translation: desc.lockedAxes.translation ? [...desc.lockedAxes.translation] as [boolean, boolean, boolean] : undefined,
+      rotation: desc.lockedAxes.rotation ? [...desc.lockedAxes.rotation] as [boolean, boolean, boolean] : undefined,
+    };
+  }
+  return clone;
+}
+
+function cloneColliderDesc(desc: ColliderDesc): ColliderDesc {
+  const clone: ColliderDesc = { ...desc, shape: cloneColliderShape(desc.shape) };
+  if (desc.translation) clone.translation = [...desc.translation] as [number, number, number];
+  if (desc.rotation) clone.rotation = [...desc.rotation] as [number, number, number, number];
+  return clone;
+}
+
+function cloneCharacterControllerDesc(desc: CharacterControllerDesc): CharacterControllerDesc {
+  return {
+    ...desc,
+    offset: [...desc.offset] as [number, number, number],
+    autostep: { ...desc.autostep },
+    parentless: desc.parentless
+      ? { ...desc.parentless, position: [...desc.parentless.position] as [number, number, number] }
+      : undefined,
+  };
+}
+
+function cloneJointDesc(desc: JointDesc): JointDesc {
+  return {
+    ...desc,
+    anchorA: [...desc.anchorA] as [number, number, number],
+    anchorB: [...desc.anchorB] as [number, number, number],
+    axis: desc.axis ? [...desc.axis] as [number, number, number] : undefined,
+    limits: desc.limits ? { ...desc.limits } : undefined,
+  };
+}
+
+function cloneVehicleWheelDesc(desc: VehicleWheelDesc): VehicleWheelDesc {
+  return {
+    ...desc,
+    chassisConnection: [...desc.chassisConnection] as [number, number, number],
+    direction: [...desc.direction] as [number, number, number],
+  };
+}
+
+function serializeColliderShape(shape: ColliderShape): SerializedColliderShape {
+  switch (shape.type) {
+    case "mesh":
+      return { ...shape, vertices: Array.from(shape.vertices), indices: Array.from(shape.indices) };
+    case "convex":
+      return { ...shape, vertices: Array.from(shape.vertices) };
+    case "heightfield":
+      return { ...shape, heights: Array.from(shape.heights) };
+    default:
+      return shape;
+  }
+}
+
+function deserializeColliderShape(shape: SerializedColliderShape): ColliderShape {
+  switch (shape.type) {
+    case "mesh":
+      return { ...shape, vertices: new Float32Array(shape.vertices), indices: new Uint32Array(shape.indices) };
+    case "convex":
+      return { ...shape, vertices: new Float32Array(shape.vertices) };
+    case "heightfield":
+      return { ...shape, heights: new Float32Array(shape.heights) };
+    default:
+      return shape;
+  }
+}
+
+function serializeColliderDesc(desc: ColliderDesc): SerializedColliderDesc {
+  return { ...desc, shape: serializeColliderShape(desc.shape) };
+}
+
+function deserializeColliderDesc(desc: SerializedColliderDesc): ColliderDesc {
+  return { ...desc, shape: deserializeColliderShape(desc.shape) };
 }
 
 export class RapierPhysicsBackend implements PhysicsBackend {
@@ -106,6 +254,8 @@ export class RapierPhysicsBackend implements PhysicsBackend {
       nextControllerId: 1,
       nextJointId: 1,
       nextVehicleId: 1,
+      controllers: new Map(),
+      joints: new Map(),
       vehicles: new Map(),
       readbackIds: new Uint32Array(0),
       readbackStates: new Float32Array(0),
@@ -139,11 +289,12 @@ export class RapierPhysicsBackend implements PhysicsBackend {
     if (!realm) throw new Error(`Realm ${realmId} not found`);
 
     const bodyId = realm.nextBodyId++;
-    const body: PhysicsBody = { id: bodyId, realmId, entity };
+    const body: PhysicsBody = { id: bodyId, realmId, entity: { ...entity } };
+    const bodyDesc = cloneBodyDesc(desc);
 
     const state: BodyState = {
       body,
-      desc,
+      desc: bodyDesc,
       colliders: new Map(),
       position: [...desc.position] as [number, number, number],
       rotation: [...desc.rotation] as [number, number, number, number],
@@ -187,9 +338,10 @@ export class RapierPhysicsBackend implements PhysicsBackend {
     // colliderId alone, so per-body counters would collide across bodies
     // and silently swap/remove the wrong collider.
     const id = this.nextColliderId++;
-    state.colliders.set(id, desc);
+    const colliderDesc = cloneColliderDesc(desc);
+    state.colliders.set(id, colliderDesc);
     if (this.lib) {
-      this.lib.addCollider(body.realmId, body.id, id, desc);
+      this.lib.addCollider(body.realmId, body.id, id, colliderDesc);
     }
     return id;
   }
@@ -485,6 +637,8 @@ export class RapierPhysicsBackend implements PhysicsBackend {
   }
 
   setIntegrationDt(realmId: number, dt: number): void {
+    const realm = this.realms.get(realmId);
+    if (realm) realm.integrationDt = dt;
     if (this.lib && this.lib.setIntegrationDt) {
       this.lib.setIntegrationDt(realmId, dt);
     }
@@ -499,31 +653,43 @@ export class RapierPhysicsBackend implements PhysicsBackend {
    */
   setRealmGravity(realmId: number, gravity: [number, number, number]): void {
     const realm = this.realms.get(realmId);
-    if (realm) realm.config.gravity = gravity;
+    const canApply = !this.lib || typeof this.lib.setRealmGravity === "function";
+    if (realm && canApply) realm.config.gravity = [...gravity] as [number, number, number];
     if (this.lib && this.lib.setRealmGravity) {
       this.lib.setRealmGravity(realmId, gravity);
     }
   }
 
   setSleepThresholds(realmId: number, linearThreshold: number, angularThreshold: number): void {
+    const realm = this.realms.get(realmId);
+    if (realm) {
+      realm.sleepLinearThreshold = linearThreshold;
+      realm.sleepAngularThreshold = angularThreshold;
+    }
     if (this.lib) {
       this.lib.setSleepThresholds(realmId, linearThreshold, angularThreshold);
     }
   }
 
   setSolverIterations(realmId: number, iterations: number): void {
+    const realm = this.realms.get(realmId);
+    if (realm) realm.solverIterations = iterations;
     if (this.lib) {
       this.lib.setSolverIterations(realmId, iterations);
     }
   }
 
   setMinIslandSize(realmId: number, size: number): void {
+    const realm = this.realms.get(realmId);
+    if (realm) realm.minIslandSize = size;
     if (this.lib && this.lib.setMinIslandSize) {
       this.lib.setMinIslandSize(realmId, size);
     }
   }
 
   setCCDEnabled(body: PhysicsBody, enabled: boolean): void {
+    const state = this.getBodyState(body);
+    if (state) state.desc.ccdEnabled = enabled;
     if (this.lib) {
       this.lib.setCCDEnabled(body.realmId, body.id, enabled);
     }
@@ -709,13 +875,20 @@ export class RapierPhysicsBackend implements PhysicsBackend {
     if (!realm) throw new Error(`Realm ${realmId} not found`);
     const controllerId = realm.nextControllerId++;
     const handle: CharacterControllerHandle = { realmId, controllerId, entity };
+    const controllerDesc = cloneCharacterControllerDesc(desc);
+    realm.controllers.set(controllerId, {
+      desc: controllerDesc,
+      entity: { ...entity },
+      position: controllerDesc.parentless ? [...controllerDesc.parentless.position] as [number, number, number] : undefined,
+    });
     if (this.lib) {
-      this.lib.createCharacterController(realmId, desc, handle);
+      this.lib.createCharacterController(realmId, controllerDesc, handle);
     }
     return handle;
   }
 
   destroyCharacterController(handle: CharacterControllerHandle): void {
+    this.realms.get(handle.realmId)?.controllers.delete(handle.controllerId);
     if (this.lib) {
       this.lib.destroyCharacterController(handle.realmId, handle.controllerId);
     }
@@ -729,6 +902,8 @@ export class RapierPhysicsBackend implements PhysicsBackend {
   }
 
   setCharacterColliderPosition(handle: CharacterControllerHandle, pos: [number, number, number]): void {
+    const controller = this.realms.get(handle.realmId)?.controllers.get(handle.controllerId);
+    if (controller) controller.position = [...pos] as [number, number, number];
     if (this.lib && this.lib.setCharacterColliderPosition) {
       this.lib.setCharacterColliderPosition(handle.realmId, handle.controllerId, pos);
     }
@@ -747,7 +922,7 @@ export class RapierPhysicsBackend implements PhysicsBackend {
     if (!realm) throw new Error(`Realm ${body.realmId} not found`);
     const vehicleId = realm.nextVehicleId++;
     this.createVehicleController(body.realmId, body, desc, vehicleId);
-    realm.vehicles.set(vehicleId, { body, wheelCount: 0 });
+    realm.vehicles.set(vehicleId, { body, wheelCount: 0, desc, wheels: [] });
     return { realmId: body.realmId, vehicleId, body };
   }
 
@@ -760,7 +935,9 @@ export class RapierPhysicsBackend implements PhysicsBackend {
     const state = this.realms.get(handle.realmId)?.vehicles.get(handle.vehicleId);
     if (!state) throw new Error(`Vehicle ${handle.vehicleId} not found`);
     const wheelIndex = state.wheelCount++;
-    this.ensureLib().vehicleAddWheel(handle.realmId, handle.vehicleId, wheelIndex, desc);
+    const wheelDesc = cloneVehicleWheelDesc(desc);
+    state.wheels.push(wheelDesc);
+    this.ensureLib().vehicleAddWheel(handle.realmId, handle.vehicleId, wheelIndex, wheelDesc);
     return wheelIndex;
   }
 
@@ -788,13 +965,16 @@ export class RapierPhysicsBackend implements PhysicsBackend {
     const realm = this.realms.get(realmId);
     if (!realm) throw new Error(`Realm ${realmId} not found`);
     const jointId = realm.nextJointId++;
+    const jointDesc = cloneJointDesc(desc);
+    realm.joints.set(jointId, { parentBodyId: parentBody.id, childBodyId: childBody.id, desc: jointDesc });
     if (this.lib) {
-      this.lib.createJoint(realmId, parentBody.id, childBody.id, jointId, desc);
+      this.lib.createJoint(realmId, parentBody.id, childBody.id, jointId, jointDesc);
     }
     return jointId;
   }
 
   destroyJoint(realmId: number, jointId: number): void {
+    this.realms.get(realmId)?.joints.delete(jointId);
     if (this.lib) {
       this.lib.destroyJoint(realmId, jointId);
     }
@@ -836,17 +1016,196 @@ export class RapierPhysicsBackend implements PhysicsBackend {
     }
   }
 
+  listBodies(realmId: number): PhysicsBody[] {
+    const realm = this.realms.get(realmId);
+    if (!realm) return [];
+    return [...realm.bodies.values()].map((state) => state.body);
+  }
+
   serializeRealm(realmId: number): Uint8Array {
-    if (this.lib) {
-      return this.lib.serializeRealm(realmId);
+    const realm = this.realms.get(realmId);
+    if (!realm) return new Uint8Array(0);
+
+    const bodies: SerializedPhysicsRealm["bodies"] = [];
+    for (const [bodyId, state] of realm.bodies.entries()) {
+      bodies.push({
+        id: bodyId,
+        entity: { ...state.body.entity },
+        desc: {
+          ...state.desc,
+          position: [...state.position] as [number, number, number],
+          rotation: [...state.rotation] as [number, number, number, number],
+          linearVelocity: [...state.linearVelocity] as [number, number, number],
+          angularVelocity: [...state.angularVelocity] as [number, number, number],
+          sleeping: state.sleeping,
+        },
+        colliders: [...state.colliders.entries()].map(([id, desc]) => ({ id, desc: serializeColliderDesc(desc) })),
+      });
     }
-    return new Uint8Array(0);
+
+    const snapshot: SerializedPhysicsRealm = {
+      magic: "dd-physics-realm",
+      version: 1,
+      nextBodyId: realm.nextBodyId,
+      nextControllerId: realm.nextControllerId,
+      nextJointId: realm.nextJointId,
+      nextVehicleId: realm.nextVehicleId,
+      nextColliderId: this.nextColliderId,
+      gravity: [...realm.config.gravity] as [number, number, number],
+      solverIterations: realm.solverIterations,
+      sleepLinearThreshold: realm.sleepLinearThreshold,
+      sleepAngularThreshold: realm.sleepAngularThreshold,
+      minIslandSize: realm.minIslandSize,
+      integrationDt: realm.integrationDt,
+      bodies,
+      controllers: [...realm.controllers.entries()].map(([id, c]) => ({
+        id,
+        entity: { ...c.entity },
+        desc: c.desc,
+        position: c.position ? [...c.position] as [number, number, number] : undefined,
+      })),
+      joints: [...realm.joints.entries()].map(([id, j]) => ({ id, ...j })),
+      vehicles: [...realm.vehicles.entries()].map(([id, v]) => ({ id, bodyId: v.body.id, desc: v.desc, wheels: v.wheels })),
+    };
+    return new TextEncoder().encode(JSON.stringify(snapshot));
   }
 
   deserializeRealm(realmId: number, data: Uint8Array): void {
-    if (this.lib) {
-      this.lib.deserializeRealm(realmId, data);
+    const realm = this.realms.get(realmId);
+    if (!realm || data.byteLength === 0) return;
+
+    let snapshot: SerializedPhysicsRealm;
+    try {
+      snapshot = JSON.parse(new TextDecoder().decode(data)) as SerializedPhysicsRealm;
+    } catch (error) {
+      throw new Error(`Invalid physics realm snapshot: malformed JSON (${error instanceof Error ? error.message : String(error)})`);
     }
+    if (snapshot.magic !== "dd-physics-realm" || snapshot.version !== 1) {
+      throw new Error("Invalid physics realm snapshot: unsupported format or version");
+    }
+
+    const gravity = snapshot.gravity
+      ? [...snapshot.gravity] as [number, number, number]
+      : realm.config.gravity;
+    realm.config.gravity = gravity;
+    realm.solverIterations = snapshot.solverIterations;
+    realm.sleepLinearThreshold = snapshot.sleepLinearThreshold;
+    realm.sleepAngularThreshold = snapshot.sleepAngularThreshold;
+    realm.minIslandSize = snapshot.minIslandSize;
+    realm.integrationDt = snapshot.integrationDt;
+
+    if (this.lib) {
+      this.lib.destroyRealm(realmId);
+      this.lib.createRealm(realmId, gravity);
+      if (snapshot.solverIterations !== undefined) this.lib.setSolverIterations(realmId, snapshot.solverIterations);
+      if (snapshot.sleepLinearThreshold !== undefined && snapshot.sleepAngularThreshold !== undefined) {
+        this.lib.setSleepThresholds(realmId, snapshot.sleepLinearThreshold, snapshot.sleepAngularThreshold);
+      }
+      if (snapshot.minIslandSize !== undefined && this.lib.setMinIslandSize) this.lib.setMinIslandSize(realmId, snapshot.minIslandSize);
+      if (snapshot.integrationDt !== undefined && this.lib.setIntegrationDt) this.lib.setIntegrationDt(realmId, snapshot.integrationDt);
+    }
+
+    realm.bodies.clear();
+    realm.controllers.clear();
+    realm.joints.clear();
+    realm.vehicles.clear();
+
+    let maxBodyId = 0;
+    let maxColliderId = 0;
+    snapshot.bodies.forEach((serializedBody) => {
+      const body: PhysicsBody = { id: serializedBody.id, realmId, entity: { ...serializedBody.entity } };
+      const desc: BodyDesc = {
+        ...serializedBody.desc,
+        position: [...serializedBody.desc.position] as [number, number, number],
+        rotation: [...serializedBody.desc.rotation] as [number, number, number, number],
+        linearVelocity: [...(serializedBody.desc.linearVelocity ?? [0, 0, 0])] as [number, number, number],
+        angularVelocity: [...(serializedBody.desc.angularVelocity ?? [0, 0, 0])] as [number, number, number],
+      };
+      const state: BodyState = {
+        body,
+        desc,
+        colliders: new Map(),
+        position: [...desc.position] as [number, number, number],
+        rotation: [...desc.rotation] as [number, number, number, number],
+        linearVelocity: [...(desc.linearVelocity ?? [0, 0, 0])] as [number, number, number],
+        angularVelocity: [...(desc.angularVelocity ?? [0, 0, 0])] as [number, number, number],
+        sleeping: desc.sleeping ?? false,
+      };
+      realm.bodies.set(body.id, state);
+      maxBodyId = Math.max(maxBodyId, body.id);
+
+      if (this.lib) {
+        this.lib.createBody(realmId, body.id, desc, body.entity);
+      }
+      serializedBody.colliders.forEach((serializedCollider) => {
+        const colliderDesc = deserializeColliderDesc(serializedCollider.desc);
+        state.colliders.set(serializedCollider.id, colliderDesc);
+        maxColliderId = Math.max(maxColliderId, serializedCollider.id);
+        if (this.lib) {
+          this.lib.addCollider(realmId, body.id, serializedCollider.id, colliderDesc);
+        }
+      });
+    });
+
+    let maxControllerId = 0;
+    snapshot.controllers.forEach((controller) => {
+      const controllerDesc = cloneCharacterControllerDesc(controller.desc);
+      if (controller.position && controllerDesc.parentless) {
+        controllerDesc.parentless.position = [...controller.position] as [number, number, number];
+      }
+      realm.controllers.set(controller.id, {
+        desc: controllerDesc,
+        entity: { ...controller.entity },
+        position: controller.position ? [...controller.position] as [number, number, number] : undefined,
+      });
+      maxControllerId = Math.max(maxControllerId, controller.id);
+      if (this.lib) {
+        this.lib.createCharacterController(realmId, controllerDesc, {
+          realmId,
+          controllerId: controller.id,
+          entity: { ...controller.entity },
+        });
+      }
+    });
+
+    let maxJointId = 0;
+    snapshot.joints.forEach((joint) => {
+      realm.joints.set(joint.id, {
+        parentBodyId: joint.parentBodyId,
+        childBodyId: joint.childBodyId,
+        desc: joint.desc,
+      });
+      maxJointId = Math.max(maxJointId, joint.id);
+      if (this.lib) {
+        this.lib.createJoint(realmId, joint.parentBodyId, joint.childBodyId, joint.id, joint.desc);
+      }
+    });
+
+    let maxVehicleId = 0;
+    snapshot.vehicles.forEach((vehicle) => {
+      const bodyState = realm.bodies.get(vehicle.bodyId);
+      if (!bodyState) return;
+      const wheels = vehicle.wheels.map((wheel) => cloneVehicleWheelDesc(wheel));
+      realm.vehicles.set(vehicle.id, {
+        body: bodyState.body,
+        wheelCount: wheels.length,
+        desc: vehicle.desc,
+        wheels,
+      });
+      maxVehicleId = Math.max(maxVehicleId, vehicle.id);
+      if (this.lib) {
+        this.lib.createVehicleController(realmId, vehicle.bodyId, vehicle.id, vehicle.desc);
+        for (let i = 0; i < wheels.length; i++) {
+          this.lib.vehicleAddWheel(realmId, vehicle.id, i, wheels[i]);
+        }
+      }
+    });
+
+    realm.nextBodyId = Math.max(snapshot.nextBodyId, maxBodyId + 1);
+    realm.nextControllerId = Math.max(snapshot.nextControllerId, maxControllerId + 1);
+    realm.nextJointId = Math.max(snapshot.nextJointId, maxJointId + 1);
+    realm.nextVehicleId = Math.max(snapshot.nextVehicleId, maxVehicleId + 1);
+    this.nextColliderId = Math.max(this.nextColliderId, snapshot.nextColliderId, maxColliderId + 1);
   }
 
   destroy(): void {

@@ -437,14 +437,12 @@ export class UniversalPhysicsAPI {
 
   // --- Snapshots ---
 
-  snapshot(): Map<RealmTier, Uint8Array> {
+  snapshot(): Uint8Array {
     return this.snapshotManager.snapshotAll();
   }
 
-  restore(data: Map<RealmTier, Uint8Array>): void {
-    for (const [tier, tierData] of data.entries()) {
-      this.snapshotManager.restoreRealm(tier, tierData);
-    }
+  restore(data: Uint8Array): void {
+    this.snapshotManager.restore(data);
   }
 
   // --- Hooks ---

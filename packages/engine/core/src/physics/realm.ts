@@ -1,6 +1,16 @@
 import type { Entity } from "../ecs/entity";
 import type { BodyDesc, BodyType, CharacterControllerDesc, CharacterControllerHandle, CharacterMoveResult, ColliderDesc, ContactManifold, IntersectionPair, IslandInfo, JointDesc, PhysicsBackend, PhysicsBody, PhysicsRealmConfig, RaycastResult } from "./interface";
 
+/** Stable fallback id for deterministic replay; apps can pass an explicit id when names are not unique. */
+function deterministicRealmId(name: string): number {
+  let hash = 2166136261;
+  for (let i = 0; i < name.length; i++) {
+    hash ^= name.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return (hash & 0x7fffffff) || 1;
+}
+
 export class PhysicsRealm {
   readonly id: number;
   readonly name: string;
@@ -11,7 +21,7 @@ export class PhysicsRealm {
 
   constructor(backend: PhysicsBackend, config: Omit<PhysicsRealmConfig, "id"> & { id?: number }) {
     this.backend = backend;
-    this.id = config.id ?? Math.floor(Math.random() * 0x7fffffff);
+    this.id = config.id ?? deterministicRealmId(config.name);
     this.name = config.name;
     this.tier = config.tier;
     this.backend.createRealm({ ...config, id: this.id });
@@ -124,6 +134,11 @@ export class PhysicsRealm {
 
   deserialize(data: Uint8Array): void {
     this.backend.deserializeRealm(this.id, data);
+    const restoredBodies = this.backend.listBodies?.(this.id);
+    if (restoredBodies) {
+      this.bodies.clear();
+      restoredBodies.forEach((body) => this.bodies.set(body.id, body));
+    }
   }
 
   getContacts(): ContactManifold[] {

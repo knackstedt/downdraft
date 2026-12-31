@@ -2,6 +2,7 @@ import type { Entity } from "../ecs/entity";
 import type {
     BodyDesc,
     ColliderDesc,
+    ColliderShape,
     PhysicsBackend,
     PhysicsBody,
     PhysicsRealmConfig,
@@ -11,8 +12,125 @@ import type {
 import { RealmTier } from "./interface";
 import { PhysicsRealm } from "./realm";
 
+type SerializedColliderShape =
+  | { type: "box"; halfExtents: [number, number, number] }
+  | { type: "sphere"; radius: number }
+  | { type: "capsule"; halfHeight: number; radius: number }
+  | { type: "mesh"; vertices: number[]; indices: number[] }
+  | { type: "convex"; vertices: number[] }
+  | { type: "heightfield"; nrows: number; ncols: number; heights: number[]; scale: [number, number, number] };
+
+type SerializedColliderDesc = Omit<ColliderDesc, "shape"> & { shape: SerializedColliderShape };
+
+export interface SerializedRealmManagerBody {
+  bodyId: number;
+  entity: Entity;
+  tier: RealmTier;
+  importance: number;
+  dwellTimer: number;
+  lastTransferTick: number;
+  desc: BodyDesc;
+  colliders: Array<{ id: number; desc: SerializedColliderDesc }>;
+  isStatic: boolean;
+  backendBodyId: number;
+  staticCopies?: Array<{ tier: RealmTier; backendBodyId: number }>;
+}
+
+export interface SerializedRealmManager {
+  version: 1;
+  tickCount: number;
+  nextBodyId: number;
+  bodies: SerializedRealmManagerBody[];
+}
+
+function cloneBodyDesc(desc: BodyDesc): BodyDesc {
+  const clone: BodyDesc = {
+    ...desc,
+    position: [...desc.position] as [number, number, number],
+    rotation: [...desc.rotation] as [number, number, number, number],
+  };
+  if (desc.linearVelocity) clone.linearVelocity = [...desc.linearVelocity] as [number, number, number];
+  if (desc.angularVelocity) clone.angularVelocity = [...desc.angularVelocity] as [number, number, number];
+  if (desc.lockedAxes) {
+    clone.lockedAxes = {
+      translation: desc.lockedAxes.translation ? [...desc.lockedAxes.translation] as [boolean, boolean, boolean] : undefined,
+      rotation: desc.lockedAxes.rotation ? [...desc.lockedAxes.rotation] as [boolean, boolean, boolean] : undefined,
+    };
+  }
+  return clone;
+}
+
+function serializeColliderShape(shape: ColliderShape): SerializedColliderShape {
+  switch (shape.type) {
+    case "mesh":
+      return { ...shape, vertices: Array.from(shape.vertices), indices: Array.from(shape.indices) };
+    case "convex":
+      return { ...shape, vertices: Array.from(shape.vertices) };
+    case "heightfield":
+      return { ...shape, heights: Array.from(shape.heights) };
+    default:
+      return shape;
+  }
+}
+
+function deserializeColliderShape(shape: SerializedColliderShape): ColliderShape {
+  switch (shape.type) {
+    case "mesh":
+      return { ...shape, vertices: new Float32Array(shape.vertices), indices: new Uint32Array(shape.indices) };
+    case "convex":
+      return { ...shape, vertices: new Float32Array(shape.vertices) };
+    case "heightfield":
+      return { ...shape, heights: new Float32Array(shape.heights) };
+    default:
+      return shape;
+  }
+}
+
+function serializeColliderDesc(desc: ColliderDesc): SerializedColliderDesc {
+  return { ...desc, shape: serializeColliderShape(desc.shape) };
+}
+
+function deserializeColliderDesc(desc: SerializedColliderDesc): ColliderDesc {
+  return { ...desc, shape: deserializeColliderShape(desc.shape) };
+}
+
+function cloneColliderShape(shape: ColliderShape): ColliderShape {
+  switch (shape.type) {
+    case "box":
+      return { ...shape, halfExtents: [...shape.halfExtents] as [number, number, number] };
+    case "mesh":
+      return { ...shape, vertices: new Float32Array(shape.vertices), indices: new Uint32Array(shape.indices) };
+    case "convex":
+      return { ...shape, vertices: new Float32Array(shape.vertices) };
+    case "heightfield":
+      return {
+        ...shape,
+        heights: new Float32Array(shape.heights),
+        scale: [...shape.scale] as [number, number, number],
+      };
+    default:
+      return { ...shape };
+  }
+}
+
+function cloneColliderDesc(desc: ColliderDesc): ColliderDesc {
+  const clone: ColliderDesc = { ...desc, shape: cloneColliderShape(desc.shape) };
+  if (desc.translation) clone.translation = [...desc.translation] as [number, number, number];
+  if (desc.rotation) clone.rotation = [...desc.rotation] as [number, number, number, number];
+  return clone;
+}
+
+export function isSerializedRealmManager(value: unknown): value is SerializedRealmManager {
+  if (!value || typeof value !== "object") return false;
+  const candidate = value as Partial<SerializedRealmManager>;
+  return candidate.version === 1
+    && typeof candidate.tickCount === "number"
+    && typeof candidate.nextBodyId === "number"
+    && Array.isArray(candidate.bodies);
+}
+
 interface BodyMetadata {
-  /** Stable key — same as `PhysicsBody.id`. Used as the key in `bodies` map. */
+  /** Stable RealmManager key, independent of the backend body id used inside any one realm. */
   bodyId: number;
   entity: Entity;
   tier: RealmTier;
@@ -77,8 +195,8 @@ export class RealmManager {
   private tierConfigs: Map<RealmTier, RealmTierConfig> = new Map();
   /** All tracked bodies keyed by stable RealmManager bodyId. */
   private bodies: Map<number, BodyMetadata> = new Map();
-  /** Reverse lookup: PhysicsBody.id (backend id) → stable bodyId. */
-  private bodyIdByBackendId: Map<number, number> = new Map();
+  /** Reverse lookup: composite backend realm/body id → stable bodyId. */
+  private bodyIdByBackendId: Map<string, number> = new Map();
   /** Monotonic body-id allocator (stable across transfers). */
   private nextBodyId = 1;
   private transferHook: RealmTransferHook | null = null;
@@ -150,9 +268,13 @@ export class RealmManager {
    * Find body metadata by PhysicsBody reference. Uses reverse lookup
    * by backend body id; falls back to linear search for static copies.
    */
+  private backendBodyKey(realmId: number, bodyId: number): string {
+    return `${realmId}:${bodyId}`;
+  }
+
   private findBodyMeta(body: PhysicsBody): BodyMetadata | undefined {
     // Fast path: reverse lookup by backend body id
-    const bodyId = this.bodyIdByBackendId.get(body.id);
+    const bodyId = this.bodyIdByBackendId.get(this.backendBodyKey(body.realmId, body.id));
     if (bodyId !== undefined) {
       const meta = this.bodies.get(bodyId);
       if (meta) return meta;
@@ -188,7 +310,7 @@ export class RealmManager {
       importance,
       dwellTimer: 0,
       lastTransferTick: this.tickCount,
-      desc,
+      desc: cloneBodyDesc(desc),
       colliders: [],
       body,
       isStatic,
@@ -205,7 +327,7 @@ export class RealmManager {
     }
 
     this.bodies.set(bodyId, meta);
-    this.bodyIdByBackendId.set(body.id, bodyId);
+    this.bodyIdByBackendId.set(this.backendBodyKey(body.realmId, body.id), bodyId);
     return body;
   }
 
@@ -216,11 +338,11 @@ export class RealmManager {
     if (meta.staticCopies) {
       for (const [tier, copy] of meta.staticCopies.entries()) {
         this.getRealm(tier).destroyBody(copy);
-        this.bodyIdByBackendId.delete(copy.id);
+        this.bodyIdByBackendId.delete(this.backendBodyKey(copy.realmId, copy.id));
       }
     } else {
       this.getRealm(meta.tier).destroyBody(meta.body);
-      this.bodyIdByBackendId.delete(meta.body.id);
+      this.bodyIdByBackendId.delete(this.backendBodyKey(meta.body.realmId, meta.body.id));
     }
     this.bodies.delete(meta.bodyId);
   }
@@ -239,7 +361,7 @@ export class RealmManager {
     } else {
       colliderId = this.getRealm(meta.tier).addCollider(meta.body, desc);
     }
-    if (colliderId >= 0) meta.colliders.push({ id: colliderId, desc });
+    if (colliderId >= 0) meta.colliders.push({ id: colliderId, desc: cloneColliderDesc(desc) });
     return colliderId;
   }
 
@@ -393,6 +515,91 @@ export class RealmManager {
     return 0; // Tracked by LoadShedder (Phase 5)
   }
 
+  serializeState(): SerializedRealmManager {
+    return {
+      version: 1,
+      tickCount: this.tickCount,
+      nextBodyId: this.nextBodyId,
+      bodies: [...this.bodies.values()].map((meta) => ({
+        bodyId: meta.bodyId,
+        entity: { ...meta.entity },
+        tier: meta.tier,
+        importance: meta.importance,
+        dwellTimer: meta.dwellTimer,
+        lastTransferTick: meta.lastTransferTick,
+        desc: cloneBodyDesc(meta.desc),
+        colliders: meta.colliders.map((collider) => ({
+          id: collider.id,
+          desc: serializeColliderDesc(collider.desc),
+        })),
+        isStatic: meta.isStatic,
+        backendBodyId: meta.body.id,
+        staticCopies: meta.staticCopies
+          ? [...meta.staticCopies.entries()].map(([tier, body]) => ({ tier, backendBodyId: body.id }))
+          : undefined,
+      })),
+    };
+  }
+
+  restoreState(serialized: unknown): void {
+    if (!isSerializedRealmManager(serialized)) {
+      throw new Error("Invalid physics snapshot: malformed realm manager state");
+    }
+
+    const bodies = new Map<number, BodyMetadata>();
+    const bodyIdByBackendId = new Map<string, number>();
+    let maxBodyId = 0;
+
+    serialized.bodies.forEach((serializedBody) => {
+      const realm = this.getRealm(serializedBody.tier);
+      const body = realm.getBody(serializedBody.backendBodyId);
+      if (!body) {
+        throw new Error(`Invalid physics snapshot: body ${serializedBody.backendBodyId} missing from tier ${serializedBody.tier}`);
+      }
+
+      const meta: BodyMetadata = {
+        bodyId: serializedBody.bodyId,
+        entity: { ...serializedBody.entity },
+        tier: serializedBody.tier,
+        importance: serializedBody.importance,
+        dwellTimer: serializedBody.dwellTimer,
+        lastTransferTick: serializedBody.lastTransferTick,
+        desc: cloneBodyDesc(serializedBody.desc),
+        colliders: serializedBody.colliders.map((collider) => ({
+          id: collider.id,
+          desc: deserializeColliderDesc(collider.desc),
+        })),
+        body,
+        isStatic: serializedBody.isStatic,
+      };
+      maxBodyId = Math.max(maxBodyId, serializedBody.bodyId);
+
+      if (serializedBody.staticCopies) {
+        const copies = new Map<RealmTier, PhysicsBody>();
+        serializedBody.staticCopies.forEach((copy) => {
+          const copyRealm = this.getRealm(copy.tier);
+          const copyBody = copyRealm.getBody(copy.backendBodyId);
+          if (!copyBody) {
+            throw new Error(`Invalid physics snapshot: static body copy ${copy.backendBodyId} missing from tier ${copy.tier}`);
+          }
+          copies.set(copy.tier, copyBody);
+          bodyIdByBackendId.set(this.backendBodyKey(copyBody.realmId, copyBody.id), serializedBody.bodyId);
+        });
+        meta.staticCopies = copies;
+      } else {
+        bodyIdByBackendId.set(this.backendBodyKey(body.realmId, body.id), serializedBody.bodyId);
+      }
+
+      bodies.set(serializedBody.bodyId, meta);
+    });
+
+    this.bodies = bodies;
+    this.bodyIdByBackendId = bodyIdByBackendId;
+    this.tickCount = serialized.tickCount;
+    this.nextBodyId = Math.max(serialized.nextBodyId, maxBodyId + 1);
+    this.pendingTransfers = [];
+  }
+
   destroy(): void {
     for (const realm of this.realms.values()) {
       realm.destroy();
@@ -459,11 +666,11 @@ export class RealmManager {
     const angVel = fromRealm.getAngularVelocity(meta.body);
 
     // Destroy from old realm
-    const oldBody = meta.body;
+    const oldBodyKey = this.backendBodyKey(meta.body.realmId, meta.body.id);
     fromRealm.destroyBody(meta.body);
     // Delete the old backend id from the reverse lookup so stale refs
     // don't accidentally resolve to this metadata via the old id.
-    this.bodyIdByBackendId.delete(oldBody.id);
+    this.bodyIdByBackendId.delete(oldBodyKey);
 
     // Recreate in new realm with current state
     const newDesc: BodyDesc = {
@@ -474,6 +681,9 @@ export class RealmManager {
       angularVelocity: angVel,
     };
     const newBody = toRealm.createBody(newDesc, meta.entity);
+    const publicBody = meta.body as { id: number; realmId: number };
+    publicBody.id = newBody.id;
+    publicBody.realmId = newBody.realmId;
 
     // Re-add colliders
     meta.colliders.forEach(({ desc: colliderDesc }) => {
@@ -486,7 +696,7 @@ export class RealmManager {
     meta.tier = toTier;
     meta.dwellTimer = 0;
     meta.lastTransferTick = this.tickCount;
-    this.bodyIdByBackendId.set(newBody.id, meta.bodyId);
+    this.bodyIdByBackendId.set(this.backendBodyKey(newBody.realmId, newBody.id), meta.bodyId);
 
     // Invoke hooks
     const promoted = toTier < fromTier; // Near=0 < Mid=1 < Far=2

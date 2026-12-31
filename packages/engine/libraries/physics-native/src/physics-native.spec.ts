@@ -1211,6 +1211,57 @@ describe("NativePhysicsBackend", () => {
     expect(result).toBe(-1);
     backend.destroy();
   });
+
+  it("should round-trip realm snapshots", () => {
+    const backend = makeBackend();
+    const body = backend.createBody(0, {
+      type: "dynamic",
+      position: [0, 5, 0],
+      rotation: [0, 0, 0, 1],
+      mass: 1,
+    }, { index: 0, generation: 0 });
+    backend.addCollider(body, {
+      shape: {
+        type: "convex",
+        vertices: new Float32Array([
+          -0.5, -0.5, -0.5,
+          0.5, -0.5, -0.5,
+          0, 0.5, 0,
+          0, -0.5, 0.5,
+        ]),
+      },
+    });
+    backend.setLinearVelocity(body, [1, 2, 3]);
+    backend.setAngularVelocity(body, [0.25, 0.5, 0.75]);
+
+    const snapshot = backend.serializeRealm(0);
+    expect(snapshot.byteLength).toBeGreaterThan(0);
+    for (let i = 0; i < 10; i++) backend.step(0, 1 / 60);
+    const expectedPosition = backend.getPosition(body);
+    const expectedVelocity = backend.getLinearVelocity(body);
+
+    const extra = backend.createBody(0, {
+      type: "dynamic",
+      position: [4, 5, 0],
+      rotation: [0, 0, 0, 1],
+      mass: 1,
+    }, { index: 1, generation: 0 });
+    backend.setPosition(body, [9, 9, 9]);
+    backend.deserializeRealm(0, snapshot);
+
+    expect(backend.listBodies(0).map((b) => b.id)).toEqual([body.id]);
+    expect(backend.getPosition(body)).toEqual([0, 5, 0]);
+    expect(backend.getLinearVelocity(body)).toEqual([1, 2, 3]);
+    for (let i = 0; i < 10; i++) backend.step(0, 1 / 60);
+    const actualPosition = backend.getPosition(body);
+    const actualVelocity = backend.getLinearVelocity(body);
+    for (let i = 0; i < 3; i++) {
+      expect(actualPosition[i]).toBeCloseTo(expectedPosition[i], 5);
+      expect(actualVelocity[i]).toBeCloseTo(expectedVelocity[i], 5);
+    }
+    expect(backend.getPosition(extra)).toEqual([0, 0, 0]);
+    backend.destroy();
+  });
 });
 
 // --- Additional narrowphase rotation tests ---

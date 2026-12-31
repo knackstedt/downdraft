@@ -14,8 +14,8 @@
 //    path returns manifold.localContactPoint1 (collider1-local). Callers that
 //    render contact markers should treat these as world positions.
 //  - raycast() returns the real surface normal (WASM hardcodes [0,1,0]).
-//  - serializeRealm/deserializeRealm are stubs — the cdylib builds without
-//    Rapier's serde feature. Snapshots need a serde-enabled build.
+//  - Realm snapshots are canonical host-side state captured by
+//    RapierPhysicsBackend, not Rapier's opaque serde world snapshots.
 // ============================================================================
 
 import type {
@@ -658,12 +658,6 @@ function buildLib(): FfiPhysicsLib {
       }
       return islands;
     },
-
-    serializeRealm() {
-      // Requires a serde-enabled rapier build — not wired yet.
-      return new Uint8Array(0);
-    },
-    deserializeRealm() { /* see serializeRealm */ },
 
     destroy() {
       s.dd_destroy();

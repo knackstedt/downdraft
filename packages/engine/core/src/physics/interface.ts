@@ -14,7 +14,9 @@ export type ColliderShape =
 /**
  * Opaque public handle for a physics body. Apps never see raw backend/Rapier
  * handles — all state access goes through validated `PhysicsBackend`/API methods
- * keyed by this handle. `id` is unique within the owning `realmId`.
+ * keyed by this handle. `id` is unique within the owning `realmId`. Realm-tier
+ * transfers rewrite `id`/`realmId` in place so the handle object remains valid;
+ * do not cache either field as a stable external key.
  */
 export interface PhysicsBody {
   readonly id: number;
@@ -296,9 +298,10 @@ export interface RealmTransferHook {
  */
 export interface SnapshotHooks {
   onSnapshot?(tier: RealmTier, data: Uint8Array, tick: number): void;
+  onCoordinatedSnapshot?(data: Uint8Array, tick: number): void;
   onRestore?(tier: RealmTier, tick: number): void;
-  onLateJoin?(playerId: string, snapshots: Map<RealmTier, Uint8Array>, tick: number): void;
-  onReconnect?(playerId: string, lastSeenTick: number, snapshots: Map<RealmTier, Uint8Array>, tick: number): void;
+  onLateJoin?(playerId: string, snapshot: Uint8Array, tick: number): void;
+  onReconnect?(playerId: string, lastSeenTick: number, snapshot: Uint8Array, tick: number): void;
 }
 
 // ---------------------------------------------------------------------------
@@ -536,9 +539,12 @@ export interface PhysicsBackend {
    */
   readTransforms(realmId: number, transformBuffer: Float32Array, entityCount: number): void;
 
-  /** Rapier `world.takeSnapshot()` — for reconnect/late-join. */
+  /** Realm snapshots capture the backend-observable body/controller/joint/vehicle state for reconnect/late-join. */
   serializeRealm(realmId: number): Uint8Array;
   deserializeRealm(realmId: number, data: Uint8Array): void;
+
+  /** Current public body handles in a realm, used to reconcile wrappers after snapshot restore. */
+  listBodies?(realmId: number): PhysicsBody[];
 
   destroy(): void;
 }

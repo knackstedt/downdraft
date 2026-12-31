@@ -1,6 +1,6 @@
 # `@downdraft/engine/libraries/physics-native`
 
-Native physics backend — binds the engine's UniversalPhysicsAPI to the native physics library.
+Pure-TypeScript physics backend implementing the engine `PhysicsBackend` interface — despite the package name, it has no native dependency. Supports coordinated realm snapshots through the common physics snapshot contract.
 
 ## Install
 

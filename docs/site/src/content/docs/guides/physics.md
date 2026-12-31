@@ -115,7 +115,11 @@ const hit = physics.raycast(origin, direction, maxDistance, {
 
 Physics scales through **multiple concurrent realms** — near/mid/far tiers (`RealmTier.Near/Mid/Far`) with per-tier tick frequency, solver iteration counts, and transfer thresholds. Bodies migrate between tiers based on distance to player cameras: nearby bodies simulate at full fidelity every tick, distant bodies tick at half or quarter rate with fewer solver iterations. A `RealmManager` handles membership and transfer; `setImportance(body, weight)` lets apps pin important bodies to higher fidelity.
 
-Beyond LOD, separate realms are useful for isolated simulation spaces (interior vs exterior), local physics bubbles, or editor preview physics that must not touch the live world. `snapshot()`/`restore()` serialize realm state per tier — the basis for save/load and network rollback (`predictionMode` config).
+Beyond LOD, separate realms are useful for isolated simulation spaces (interior vs exterior), local physics bubbles, or editor preview physics that must not touch the live world.
+
+`physics.snapshot()` returns one versioned binary snapshot covering all three tiers coherently: body/collider state (including transforms, velocities, sleep state, and mesh/heightfield shape data), character controllers, joints, vehicles, duplicated static-body copies, tier membership, and `RealmManager` bookkeeping. `physics.restore(data)` reverts physics to that coordinated state, removing physics bodies created after the snapshot and restoring bodies destroyed after it. This is the physics portion of save/load and network rollback (`predictionMode` config).
+
+Snapshots are canonical engine state rather than Rapier's opaque serde state: they work across the native FFI and WASM backends, but they reconstruct the world instead of preserving solver-internal warm-start/contact-manifold state. Vehicle controllers and wheel setup are restored, while transient wheel inputs and suspension internals are not. Snapshots also do not serialize ECS entities, gameplay state, interpolation buffers, or input history — coordinate physics restore with the app's save/rollback pipeline so entity lifetimes stay consistent.
 
 ## Load shedding and safety
 

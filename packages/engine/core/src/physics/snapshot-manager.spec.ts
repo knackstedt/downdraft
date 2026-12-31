@@ -74,10 +74,8 @@ describe("SnapshotManager", () => {
     const rm = makeRealmManager(backend);
     const sm = new SnapshotManager({ realmManager: rm, backend, snapshotInterval: 5 });
     const all = sm.snapshotAll();
-    expect(all.size).toBe(3);
-    expect(all.get(RealmTier.Near)).toBeInstanceOf(Uint8Array);
-    expect(all.get(RealmTier.Mid)).toBeInstanceOf(Uint8Array);
-    expect(all.get(RealmTier.Far)).toBeInstanceOf(Uint8Array);
+    expect(all).toBeInstanceOf(Uint8Array);
+    expect(all.length).toBeGreaterThan(0);
     rm.destroy();
   });
 
@@ -86,27 +84,34 @@ describe("SnapshotManager", () => {
     const rm = makeRealmManager(backend);
     const sm = new SnapshotManager({ realmManager: rm, backend, snapshotInterval: 5 });
     let snapshotCount = 0;
-    sm.setSnapshotHooks({ onSnapshot: () => { snapshotCount++; } });
-    // Tick 5 times → near snapshot at tick 5
+    let coordinatedCount = 0;
+    sm.setSnapshotHooks({
+      onSnapshot: () => { snapshotCount++; },
+      onCoordinatedSnapshot: (data, tick) => {
+        coordinatedCount++;
+        expect(data).toBeInstanceOf(Uint8Array);
+        expect(tick).toBe(5);
+      },
+    });
     for (let i = 0; i < 5; i++) sm.tick();
-    expect(snapshotCount).toBeGreaterThanOrEqual(1);
+    expect(snapshotCount).toBe(3);
+    expect(coordinatedCount).toBe(1);
     rm.destroy();
   });
 
-  it("should snapshot mid/far less frequently than near", () => {
+  it("should snapshot all tiers coherently at each interval", () => {
     const backend = makeMockBackend();
     const rm = makeRealmManager(backend);
     const sm = new SnapshotManager({ realmManager: rm, backend, snapshotInterval: 5 });
     const tierSnapshots: string[] = [];
     sm.setSnapshotHooks({ onSnapshot: (tier) => { tierSnapshots.push(tier === RealmTier.Near ? "near" : tier === RealmTier.Mid ? "mid" : "far"); } });
-    // Tick 20 times
     for (let i = 0; i < 20; i++) sm.tick();
     const nearCount = tierSnapshots.filter((t) => t === "near").length;
     const midCount = tierSnapshots.filter((t) => t === "mid").length;
     const farCount = tierSnapshots.filter((t) => t === "far").length;
-    // Near: every 5 ticks → 4 snapshots; mid: every 10 → 2; far: every 20 → 1
-    expect(nearCount).toBeGreaterThan(midCount);
-    expect(midCount).toBeGreaterThan(farCount);
+    expect(nearCount).toBe(4);
+    expect(midCount).toBe(4);
+    expect(farCount).toBe(4);
     rm.destroy();
   });
 
@@ -116,8 +121,9 @@ describe("SnapshotManager", () => {
     const sm = new SnapshotManager({ realmManager: rm, backend, snapshotInterval: 5 });
     let lateJoinCalled = false;
     sm.setSnapshotHooks({ onLateJoin: () => { lateJoinCalled = true; } });
-    const snapshots = sm.onLateJoin("player1");
-    expect(snapshots.size).toBe(3);
+    const snapshot = sm.onLateJoin("player1");
+    expect(snapshot).toBeInstanceOf(Uint8Array);
+    expect(snapshot.length).toBeGreaterThan(0);
     expect(lateJoinCalled).toBe(true);
     rm.destroy();
   });

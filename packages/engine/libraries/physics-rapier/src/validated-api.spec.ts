@@ -1,4 +1,5 @@
 import type { PhysicsModuleConfig } from "@downdraft/engine";
+import { RealmTier } from "@downdraft/engine";
 import { UniversalPhysicsAPI } from "./api";
 import { RapierPhysicsBackend } from "./backend";
 
@@ -115,9 +116,121 @@ describe("UniversalPhysicsAPI (validated-api)", () => {
   it("should snapshot and restore", async () => {
     const api = await makeAPI();
     api.createBody({ index: 0, generation: 0 }, { type: "dynamic", position: [0, 0, 0], rotation: [0, 0, 0, 1] });
+    const snapshot = api.snapshot();
+    expect(snapshot).toBeInstanceOf(Uint8Array);
+    expect(snapshot.length).toBeGreaterThan(0);
+    expect(() => api.restore(snapshot)).not.toThrow();
+    api.destroy();
+  });
+
+  it("should reproduce post-snapshot motion after restore", async () => {
+    const api = await makeAPI();
+    const body = api.createBody({ index: 0, generation: 0 }, { type: "dynamic", position: [0, 5, 0], rotation: [0, 0, 0, 1], mass: 1 });
+    api.addCollider(body, { shape: { type: "sphere", radius: 0.5 }, density: 1 });
+    api.setLinearVelocity(body, [1, 2, 3]);
+    api.setAngularVelocity(body, [0.25, 0.5, 0.75]);
+
+    const snapshot = api.snapshot();
+    for (let i = 0; i < 10; i++) api.stepNearRealm(1 / 60);
+    const expectedPosition = api.getPosition(body);
+    const expectedVelocity = api.getLinearVelocity(body);
+
+    api.restore(snapshot);
+    for (let i = 0; i < 10; i++) api.stepNearRealm(1 / 60);
+
+    const actualPosition = api.getPosition(body);
+    const actualVelocity = api.getLinearVelocity(body);
+    for (let i = 0; i < 3; i++) {
+      expect(actualPosition[i]).toBeCloseTo(expectedPosition[i], 5);
+      expect(actualVelocity[i]).toBeCloseTo(expectedVelocity[i], 5);
+    }
+    api.destroy();
+  });
+
+  it("should restore mutable realm gravity", async () => {
+    const api = await makeAPI();
+    const body = api.createBody({ index: 0, generation: 0 }, { type: "dynamic", position: [0, 5, 0], rotation: [0, 0, 0, 1], mass: 1, canSleep: false });
+    api.addCollider(body, { shape: { type: "sphere", radius: 0.5 }, density: 1 });
+    api.setGravity([0, -1, 0]);
+
+    const snapshot = api.snapshot();
+    for (let i = 0; i < 10; i++) api.stepNearRealm(1 / 60);
+    const expectedY = api.getPosition(body)[1];
+
+    api.setGravity([0, -20, 0]);
+    api.restore(snapshot);
+    for (let i = 0; i < 10; i++) api.stepNearRealm(1 / 60);
+    expect(api.getPosition(body)[1]).toBeCloseTo(expectedY, 4);
+    api.destroy();
+  });
+
+  it("should restore body state and remove post-snapshot bodies", async () => {
+    const api = await makeAPI();
+    const body = api.createBody({ index: 0, generation: 0 }, { type: "dynamic", position: [0, 5, 0], rotation: [0, 0, 0, 1], mass: 1 });
+    api.addCollider(body, { shape: { type: "sphere", radius: 0.5 }, density: 1 });
+    api.setLinearVelocity(body, [1, 2, 3]);
+
     const snapshots = api.snapshot();
-    expect(snapshots.size).toBe(3);
-    expect(() => api.restore(snapshots)).not.toThrow();
+    expect(api.getStats().bodyCount).toBe(1);
+
+    api.setPosition(body, [9, 9, 9]);
+    api.setLinearVelocity(body, [0, 0, 0]);
+    const extra = api.createBody({ index: 1, generation: 0 }, { type: "dynamic", position: [2, 5, 0], rotation: [0, 0, 0, 1], mass: 1 });
+    api.addCollider(extra, { shape: { type: "sphere", radius: 0.5 }, density: 1 });
+    expect(api.getStats().bodyCount).toBe(2);
+
+    api.restore(snapshots);
+    expect(api.getStats().bodyCount).toBe(1);
+    expect(api.getPosition(body)).toEqual([0, 5, 0]);
+    expect(api.getLinearVelocity(body)).toEqual([1, 2, 3]);
+    expect(() => api.stepNearRealm(1 / 60)).not.toThrow();
+    api.destroy();
+  });
+
+  it("should restore duplicated static bodies", async () => {
+    const api = await makeAPI();
+    const body = api.createBody({ index: 0, generation: 0 }, { type: "static", position: [0, 0, 0], rotation: [0, 0, 0, 1] });
+    api.addCollider(body, { shape: { type: "box", halfExtents: [2, 0.5, 2] } });
+
+    const snapshot = api.snapshot();
+    api.destroyBody(body);
+    expect(api.getStats().bodyCount).toBe(0);
+
+    api.restore(snapshot);
+    expect(api.getStats().bodyCount).toBe(1);
+    expect(api.getPosition(body)).toEqual([0, 0, 0]);
+    api.stepNearRealm(1 / 60);
+    const hit = api.raycast([0, 3, 0], [0, -1, 0], 10);
+    expect(hit).not.toBeNull();
+    expect(hit!.entity).toEqual({ index: 0, generation: 0 });
+    api.destroy();
+  });
+
+  it("should keep handles valid across tier transfer and restore tier membership", async () => {
+    const api = await makeAPI();
+    const body = api.createBody({ index: 0, generation: 0 }, { type: "dynamic", position: [0, 0, 0], rotation: [0, 0, 0, 1], mass: 1 });
+    api.addCollider(body, { shape: { type: "sphere", radius: 0.5 }, density: 1 });
+    const internals = api as unknown as {
+      realmManager: {
+        updateRealmMembership(playerCameras: ReadonlyArray<readonly [number, number, number]>, dt: number): void;
+      };
+    };
+
+    api.setPosition(body, [100, 0, 0]);
+    internals.realmManager.updateRealmMembership([[0, 0, 0]], 0.6);
+    internals.realmManager.updateRealmMembership([[0, 0, 0]], 0.6);
+    expect(api.getRealmTier(body)).toBe(RealmTier.Mid);
+    api.setLinearVelocity(body, [1, 0, 0]);
+
+    const snapshot = api.snapshot();
+    api.setPosition(body, [0, 0, 0]);
+    internals.realmManager.updateRealmMembership([[0, 0, 0]], 1 / 60);
+    expect(api.getRealmTier(body)).toBe(RealmTier.Near);
+
+    api.restore(snapshot);
+    expect(api.getRealmTier(body)).toBe(RealmTier.Mid);
+    expect(api.getPosition(body)).toEqual([100, 0, 0]);
+    expect(api.getLinearVelocity(body)).toEqual([1, 0, 0]);
     api.destroy();
   });
 

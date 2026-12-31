@@ -1,15 +1,15 @@
 import type { PhysicsBackend, SnapshotHooks } from "./interface";
 import { RealmTier } from "./interface";
-import type { RealmManager } from "./realm-manager";
+import { isSerializedRealmManager, type RealmManager } from "./realm-manager";
+import { decodeCoordinatedSnapshot, encodeCoordinatedSnapshot } from "./snapshot-codec";
 
 /**
  * Snapshot manager for multiplayer / save-state support.
  *
- * - Realms are snapshotted independently at configurable frequencies.
- * - Near realm: every `snapshotInterval` ticks (default 30).
- * - Mid/far realms: less frequent (2× / 4× the interval).
- * - `onLateJoin(playerId)`: full snapshot + hook.
- * - `onReconnect(playerId, lastSeenTick)`: delta from lastSeen.
+ * - All realm tiers are snapshotted coherently every `snapshotInterval` ticks.
+ * - Snapshot payloads include realm state plus RealmManager membership/bookkeeping.
+ * - `onLateJoin(playerId)`: full coordinated snapshot + hook.
+ * - `onReconnect(playerId, lastSeenTick)`: full coordinated snapshot (delta encoding is hook-owned).
  * - `predictionMode` configures snapshot frequency + reconciliation needs.
  *
  * API surface only — no networking transport (apps provide their own).
@@ -48,19 +48,8 @@ export class SnapshotManager {
   tick(): void {
     this.tickCount++;
 
-    // Near: every snapshotInterval ticks
     if (this.tickCount % this.snapshotInterval === 0) {
-      this.snapshotRealm(RealmTier.Near);
-    }
-
-    // Mid: every 2× the interval
-    if (this.tickCount % (this.snapshotInterval * 2) === 0) {
-      this.snapshotRealm(RealmTier.Mid);
-    }
-
-    // Far: every 4× the interval
-    if (this.tickCount % (this.snapshotInterval * 4) === 0) {
-      this.snapshotRealm(RealmTier.Far);
+      this.snapshotAll();
     }
   }
 
@@ -85,25 +74,56 @@ export class SnapshotManager {
   }
 
   /**
-   * Snapshot all realms. Returns a map of tier → snapshot data.
+   * Snapshot all realms and RealmManager metadata as one coordinated binary snapshot.
    */
-  snapshotAll(): Map<RealmTier, Uint8Array> {
-    const result = new Map<RealmTier, Uint8Array>();
-    [RealmTier.Near, RealmTier.Mid, RealmTier.Far].forEach((tier) => {
-      result.set(tier, this.snapshotRealm(tier));
+  snapshotAll(): Uint8Array {
+    const realms = [RealmTier.Near, RealmTier.Mid, RealmTier.Far].map((tier) => ({
+      tier,
+      data: this.snapshotRealm(tier),
+    }));
+    const encoded = encodeCoordinatedSnapshot({
+      tick: this.tickCount,
+      manager: this.realmManager.serializeState(),
+      realms,
     });
-    return result;
+    this.hooks?.onCoordinatedSnapshot?.(encoded, this.tickCount);
+    return encoded;
+  }
+
+  /**
+   * Restore all realms and RealmManager metadata from a coordinated snapshot.
+   */
+  restore(data: Uint8Array): void {
+    const snapshot = decodeCoordinatedSnapshot(data);
+    const tiers = new Set(snapshot.realms.map((realm) => realm.tier));
+    const hasAllRealms = tiers.size === 3
+      && tiers.has(RealmTier.Near)
+      && tiers.has(RealmTier.Mid)
+      && tiers.has(RealmTier.Far);
+    if (!hasAllRealms) {
+      throw new Error("Invalid physics snapshot: expected near, mid, and far realm payloads");
+    }
+    if (!isSerializedRealmManager(snapshot.manager)) {
+      throw new Error("Invalid physics snapshot: malformed realm manager state");
+    }
+
+    snapshot.realms.forEach((realm) => {
+      this.restoreRealm(realm.tier, realm.data);
+      this.lastSnapshots.set(realm.tier, { data: realm.data, tick: snapshot.tick });
+    });
+    this.realmManager.restoreState(snapshot.manager);
+    this.tickCount = snapshot.tick;
   }
 
   /**
    * Late join: full snapshot of all realms for a new player.
    * Invokes the `onLateJoin` hook if set.
    */
-  onLateJoin(playerId: string): Map<RealmTier, Uint8Array> {
-    const snapshots = this.snapshotAll();
+  onLateJoin(playerId: string): Uint8Array {
+    const snapshot = this.snapshotAll();
     this.playerLastSeen.set(playerId, this.tickCount);
-    this.hooks?.onLateJoin?.(playerId, snapshots, this.tickCount);
-    return snapshots;
+    this.hooks?.onLateJoin?.(playerId, snapshot, this.tickCount);
+    return snapshot;
   }
 
   /**
@@ -111,11 +131,11 @@ export class SnapshotManager {
    * In server-authoritative mode, this is a full snapshot (no delta).
    * In client-prediction mode, the hook can compute a delta.
    */
-  onReconnect(playerId: string, lastSeenTick: number): Map<RealmTier, Uint8Array> {
-    const snapshots = this.snapshotAll();
+  onReconnect(playerId: string, lastSeenTick: number): Uint8Array {
+    const snapshot = this.snapshotAll();
     this.playerLastSeen.set(playerId, this.tickCount);
-    this.hooks?.onReconnect?.(playerId, lastSeenTick, snapshots, this.tickCount);
-    return snapshots;
+    this.hooks?.onReconnect?.(playerId, lastSeenTick, snapshot, this.tickCount);
+    return snapshot;
   }
 
   /**

@@ -30,6 +30,58 @@ import { detectCollision } from "./narrowphase";
 import { integrate, resolveContact, type BodyData } from "./solver";
 import type { ColliderShapeData, NativeBody, NativeCharacterController, NativeCollider, NativeRealm, Quat, Vec3 } from "./types";
 
+type SerializedNativeColliderShape =
+  | { type: "box"; halfExtents: [number, number, number] }
+  | { type: "sphere"; radius: number }
+  | { type: "capsule"; halfHeight: number; radius: number }
+  | { type: "mesh"; vertices: number[]; indices: number[] }
+  | { type: "convex"; vertices: number[] }
+  | { type: "heightfield"; nrows: number; ncols: number; heights: number[]; scale: [number, number, number] };
+
+type SerializedNativeCollider = Omit<NativeCollider, "shape"> & { shape: SerializedNativeColliderShape };
+type SerializedNativeBody = Omit<NativeBody, "colliders"> & { colliders: SerializedNativeCollider[] };
+
+interface SerializedNativeRealm {
+  magic: "dd-native-physics-realm";
+  version: 1;
+  nextBodyId: number;
+  nextColliderId: number;
+  nextCharacterId: number;
+  nextJointId: number;
+  gravity: Vec3;
+  bodies: SerializedNativeBody[];
+  characters: NativeCharacterController[];
+  joints: Array<{ id: number; realmId: number; parentBodyId: number; childBodyId: number; desc: JointDesc }>;
+}
+
+function serializeNativeShape(shape: ColliderShapeData): SerializedNativeColliderShape {
+  switch (shape.type) {
+    case "mesh":
+      return { ...shape, vertices: Array.from(shape.vertices), indices: Array.from(shape.indices) };
+    case "convex":
+      return { ...shape, vertices: Array.from(shape.vertices) };
+    case "heightfield":
+      return { ...shape, heights: Array.from(shape.heights) };
+    default:
+      return shape;
+  }
+}
+
+function deserializeNativeShape(shape: SerializedNativeColliderShape): ColliderShapeData {
+  switch (shape.type) {
+    case "box":
+      return { ...shape, halfExtents: [...shape.halfExtents] as Vec3 };
+    case "mesh":
+      return { ...shape, vertices: new Float32Array(shape.vertices), indices: new Uint32Array(shape.indices) };
+    case "convex":
+      return { ...shape, vertices: new Float32Array(shape.vertices) };
+    case "heightfield":
+      return { ...shape, heights: new Float32Array(shape.heights), scale: [...shape.scale] as Vec3 };
+    default:
+      return { ...shape };
+  }
+}
+
 export class NativePhysicsBackend implements PhysicsBackend {
   readonly name = "native";
   readonly version = "0.1.0";
@@ -63,6 +115,11 @@ export class NativePhysicsBackend implements PhysicsBackend {
 
   getRealmIds(): number[] {
     return [...this.realms.keys()];
+  }
+
+  setRealmGravity(realmId: number, gravity: [number, number, number]): void {
+    const realm = this.realms.get(realmId);
+    if (realm) realm.gravity = [...gravity] as Vec3;
   }
 
   // --- Body management ---
@@ -337,13 +394,111 @@ export class NativePhysicsBackend implements PhysicsBackend {
     return islands;
   }
 
-  serializeRealm(_realmId: number): Uint8Array {
-    // Native backend doesn't support serialization yet
-    return new Uint8Array(0);
+  listBodies(realmId: number): PhysicsBody[] {
+    const realm = this.realms.get(realmId);
+    if (!realm) return [];
+    return [...realm.bodies.values()].map((body) => ({
+      id: body.id,
+      realmId: body.realmId,
+      entity: { index: body.entityIndex, generation: body.entityGeneration },
+    }));
   }
 
-  deserializeRealm(_realmId: number, _data: Uint8Array): void {
-    // Native backend doesn't support deserialization yet
+  serializeRealm(realmId: number): Uint8Array {
+    const realm = this.realms.get(realmId);
+    if (!realm) return new Uint8Array(0);
+
+    const snapshot: SerializedNativeRealm = {
+      magic: "dd-native-physics-realm",
+      version: 1,
+      nextBodyId: realm.nextBodyId,
+      nextColliderId: realm.nextColliderId,
+      nextCharacterId: this.nextCharId,
+      nextJointId: this.nextJointId,
+      gravity: [...realm.gravity] as Vec3,
+      bodies: [...realm.bodies.values()].map((body) => ({
+        ...body,
+        position: [...body.position] as Vec3,
+        rotation: [...body.rotation] as Quat,
+        linearVelocity: [...body.linearVelocity] as Vec3,
+        angularVelocity: [...body.angularVelocity] as Vec3,
+        lockedTranslation: body.lockedTranslation ? [...body.lockedTranslation] as [boolean, boolean, boolean] : null,
+        lockedRotation: body.lockedRotation ? [...body.lockedRotation] as [boolean, boolean, boolean] : null,
+        colliders: body.colliders.map((collider) => ({ ...collider, shape: serializeNativeShape(collider.shape) })),
+      })),
+      characters: [...this.characters.values()]
+        .filter((character) => character.realmId === realmId)
+        .map((character) => ({
+          ...character,
+          offset: [...character.offset] as Vec3,
+          autostep: { ...character.autostep },
+        })),
+      joints: [...this.joints.entries()]
+        .filter(([, joint]) => joint.realmId === realmId)
+        .map(([id, joint]) => ({ id, ...joint })),
+    };
+    return new TextEncoder().encode(JSON.stringify(snapshot));
+  }
+
+  deserializeRealm(realmId: number, data: Uint8Array): void {
+    const realm = this.realms.get(realmId);
+    if (!realm || data.byteLength === 0) return;
+
+    let snapshot: SerializedNativeRealm;
+    try {
+      snapshot = JSON.parse(new TextDecoder().decode(data)) as SerializedNativeRealm;
+    } catch (error) {
+      throw new Error(`Invalid native physics realm snapshot: malformed JSON (${error instanceof Error ? error.message : String(error)})`);
+    }
+    if (snapshot.magic !== "dd-native-physics-realm" || snapshot.version !== 1) {
+      throw new Error("Invalid native physics realm snapshot: unsupported format or version");
+    }
+
+    realm.bodies.clear();
+    snapshot.bodies.forEach((serializedBody) => {
+      realm.bodies.set(serializedBody.id, {
+        ...serializedBody,
+        position: [...serializedBody.position] as Vec3,
+        rotation: [...serializedBody.rotation] as Quat,
+        linearVelocity: [...serializedBody.linearVelocity] as Vec3,
+        angularVelocity: [...serializedBody.angularVelocity] as Vec3,
+        lockedTranslation: serializedBody.lockedTranslation ? [...serializedBody.lockedTranslation] as [boolean, boolean, boolean] : null,
+        lockedRotation: serializedBody.lockedRotation ? [...serializedBody.lockedRotation] as [boolean, boolean, boolean] : null,
+        colliders: serializedBody.colliders.map((collider) => ({
+          ...collider,
+          shape: deserializeNativeShape(collider.shape),
+        })),
+      });
+    });
+    realm.nextBodyId = snapshot.nextBodyId;
+    realm.nextColliderId = snapshot.nextColliderId;
+    realm.gravity = snapshot.gravity ? [...snapshot.gravity] as Vec3 : realm.gravity;
+
+    [...this.characters.values()].forEach((character) => {
+      if (character.realmId === realmId) this.characters.delete(character.id);
+    });
+    snapshot.characters.forEach((character) => {
+      this.characters.set(character.id, {
+        ...character,
+        offset: [...character.offset] as Vec3,
+        autostep: { ...character.autostep },
+      });
+    });
+
+    [...this.joints.entries()].forEach(([id, joint]) => {
+      if (joint.realmId === realmId) this.joints.delete(id);
+    });
+    snapshot.joints.forEach((joint) => {
+      this.joints.set(joint.id, {
+        realmId: joint.realmId,
+        parentBodyId: joint.parentBodyId,
+        childBodyId: joint.childBodyId,
+        desc: joint.desc,
+      });
+    });
+
+    this.nextCharId = Math.max(this.nextCharId, snapshot.nextCharacterId);
+    this.nextJointId = Math.max(this.nextJointId, snapshot.nextJointId);
   }
 
   // --- Raycasting ---

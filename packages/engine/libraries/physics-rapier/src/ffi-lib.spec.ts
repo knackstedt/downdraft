@@ -220,6 +220,35 @@ describe.skipIf(!LIB_OK)("RapierFfiBackend (native cdylib)", () => {
     });
   });
 
+  it("round-trips parentless character controller positions", () => {
+    const b6c = new RapierFfiBackend();
+    return b6c.init().then(() => {
+      b6c.createRealm(realmConfig());
+      const handle = b6c.createCharacterController(0, {
+        offset: [0, 0.05, 0],
+        radius: 0.3,
+        halfHeight: 0.6,
+        slide: true,
+        autostep: { enabled: true, minWidth: 0.2, maxHeight: 0.4 },
+        maxSlope: Math.PI / 4,
+        minSlopeSlide: Math.PI / 3,
+        snapToGround: 0.3,
+        applyImpulsesToDynamicBodies: false,
+        parentless: { position: [0, 2, 0] },
+      }, entity(30));
+      b6c.setCharacterColliderPosition(handle, [3, 4, 5]);
+
+      const snapshot = b6c.serializeRealm(0);
+      b6c.setCharacterColliderPosition(handle, [9, 9, 9]);
+      b6c.deserializeRealm(0, snapshot);
+      const restored = JSON.parse(new TextDecoder().decode(b6c.serializeRealm(0))) as {
+        controllers: Array<{ position?: [number, number, number] }>;
+      };
+      expect(restored.controllers[0]?.position).toEqual([3, 4, 5]);
+      b6c.destroy();
+    });
+  });
+
   it("creates and destroys a spherical joint", () => {
     const b7 = new RapierFfiBackend();
     return b7.init().then(() => {
@@ -249,6 +278,51 @@ describe.skipIf(!LIB_OK)("RapierFfiBackend (native cdylib)", () => {
 
       b7.destroyJoint(0, jid);
       b7.destroy();
+    });
+  });
+
+  it("round-trips realm snapshots through host-side serialization", () => {
+    const b8 = new RapierFfiBackend();
+    return b8.init().then(() => {
+      b8.createRealm(realmConfig());
+      const body = b8.createBody(0, {
+        type: "dynamic",
+        position: [0, 5, 0],
+        rotation: [0, 0, 0, 1],
+        mass: 1,
+        canSleep: false,
+      }, entity(20));
+      b8.addCollider(body, { shape: { type: "sphere", radius: 0.5 }, density: 1 });
+      b8.setLinearVelocity(body, [1, 2, 3]);
+      b8.setAngularVelocity(body, [0.25, 0.5, 0.75]);
+
+      const snapshot = b8.serializeRealm(0);
+      expect(snapshot.byteLength).toBeGreaterThan(0);
+
+      b8.setIntegrationDt(0, 1 / 60);
+      for (let i = 0; i < 10; i++) b8.step(0, 1 / 60);
+      const expectedPosition = b8.getPosition(body);
+      const expectedVelocity = b8.getLinearVelocity(body);
+
+      const extra = b8.createBody(0, { type: "dynamic", position: [4, 5, 0], rotation: [0, 0, 0, 1], mass: 1 }, entity(21));
+      b8.addCollider(extra, { shape: { type: "sphere", radius: 0.5 }, density: 1 });
+      b8.setPosition(body, [9, 9, 9]);
+      b8.deserializeRealm(0, snapshot);
+
+      expect(b8.getPosition(body)).toEqual([0, 5, 0]);
+      expect(b8.getLinearVelocity(body)).toEqual([1, 2, 3]);
+      for (let i = 0; i < 10; i++) b8.step(0, 1 / 60);
+      const actualPosition = b8.getPosition(body);
+      const actualVelocity = b8.getLinearVelocity(body);
+      for (let i = 0; i < 3; i++) {
+        expect(actualPosition[i]).toBeCloseTo(expectedPosition[i], 4);
+        expect(actualVelocity[i]).toBeCloseTo(expectedVelocity[i], 4);
+      }
+
+      b8.step(0, 1 / 60);
+      const extraHit = b8.raycast(0, [4, 8, 0], [0, -1, 0], 20);
+      expect(extraHit).toBeNull();
+      b8.destroy();
     });
   });
 
