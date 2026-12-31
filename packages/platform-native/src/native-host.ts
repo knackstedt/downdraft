@@ -43,6 +43,7 @@ import type { NativeMcpOptions, NativeMcpServer } from "./mcp/native-mcp";
 import { installRestartHook } from "./native-restart";
 import { isPackaged } from "./packaged";
 import { captureScreenshot, captureScreenshotPixels } from "./screenshot/screenshot";
+import { createNativeAccessibilityAdapter } from "./accessibility/index";
 import { initNativeSecrets } from "./secrets/index";
 import { createHostServices, type HostServices } from "./services/host-services";
 import { NativeSurface } from "./window/native-surface";
@@ -127,6 +128,7 @@ function reconcileWindowConfig(win: NativeWindow, w: NativeHostConfig["window"],
   if (w.width && w.height && (sz.width !== w.width || sz.height !== w.height)) {
     win.setWindowSize(w.width, w.height);
   }
+  if (w.hidden) win.setWindowVisible(false);
   if (w.focused) win.requestFocus();
   if (splash === false) win.stopSplash();
 }
@@ -195,6 +197,7 @@ export async function createNativeHost(config: NativeHostConfig): Promise<Native
     controller: null as unknown,
     controllerDestroy: null as (() => void) | null,
     secrets: null as unknown,
+    accessibility: null as { destroy?: () => void } | null,
     bridge: null as ReturnType<typeof createNativeBridge> | null,
     instanceLock: false,
   };
@@ -207,6 +210,8 @@ export async function createNativeHost(config: NativeHostConfig): Promise<Native
     try { partial.controllerDestroy?.(); } catch { /* best-effort */ }
     if (partial.controller && g.__ddController === partial.controller) delete g.__ddController;
     if (partial.secrets && g.__ddSecrets === partial.secrets) delete g.__ddSecrets;
+    try { partial.accessibility?.destroy?.(); } catch { /* best-effort */ }
+    if (partial.accessibility && g.__ddAccessibilityAdapter === partial.accessibility) delete g.__ddAccessibilityAdapter;
     try { partial.bridge?.dispose(); } catch { /* best-effort */ }
     if (partial.bridge && g.downdraft === partial.bridge) {
       try { delete g.downdraft; } catch { g.downdraft = undefined; }
@@ -568,11 +573,25 @@ export async function createNativeHost(config: NativeHostConfig): Promise<Native
     (globalThis as any).__ddSecrets = secrets;
     partial.secrets = secrets;
   }
-  mark("controller+secrets");
+
+  // 6c-4. Platform accessibility. Linux uses the optional
+  //   downdraft_accessibility cdylib (AT-SPI/zbus isolation); Windows UIA and
+  //   macOS NSAccessibility are embedded in the platform library because they
+  //   must subclass before first window show. html-ui composes panel trees and
+  //   consumes this raw adapter through globalThis.__ddAccessibilityAdapter;
+  //   keeping the native object raw preserves the platform package's runtime
+  //   neutrality (it must not import html-ui).
+  const accessibility = process.env.DOWNDRAFT_NO_ACCESSIBILITY !== "1" ? createNativeAccessibilityAdapter() : null;
+  if (accessibility) {
+    (globalThis as any).__ddAccessibilityAdapter = accessibility;
+    partial.accessibility = accessibility;
+  }
+  mark("controller+secrets+a11y");
 
   const bridge = config.appId && services
     ? createNativeBridge({
         appId: config.appId,
+        desktopAppId: config.window.appId ?? config.appId,
         window,
         surface,
         device,
@@ -691,6 +710,8 @@ export async function createNativeHost(config: NativeHostConfig): Promise<Native
       controllerDestroyFn?.();
       delete (globalThis as any).__ddController;
       delete (globalThis as any).__ddSecrets;
+      try { (globalThis as any).__ddAccessibilityAdapter?.destroy?.(); } catch { /* best-effort */ }
+      delete (globalThis as any).__ddAccessibilityAdapter;
       bridge?.dispose();
       window.destroy();
       // GPU teardown, strictly after window.destroy() released the surface:

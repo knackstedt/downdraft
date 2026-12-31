@@ -32,10 +32,13 @@ vello_encoding = "=0.11.0"
 
 # No Android backend for either — dd_window_* clipboard/dialog paths are
 # stubbed under cfg(android) in src/window/mod.rs.
-# Global-hotkey grabs go through a dedicated X11 connection (XGrabKey on
-# root); Wayland/macOS/Windows have no equivalent here and return -1.
+# Linux/X11 hotkeys use a dedicated X11 connection (XGrabKey on root);
+# Wayland uses the XDG GlobalShortcuts portal in a background tokio actor.
 [target.'cfg(target_os = "linux")'.dependencies]
 x11rb = "0.14"
+ashpd = { version = "0.14.3", default-features = false, features = ["global_shortcuts", "tokio"] }
+tokio = { version = "1", default-features = false, features = ["rt", "time", "net", "macros"] }
+futures-util = "0.3"
 rustix = { version = "0.38", features = ["fs"] }
 wayland-backend = { version = "0.3.15", features = ["client_system", "dlopen"], default-features = false }
 wayland-client = "0.31.15"
@@ -52,7 +55,21 @@ portable-pty = "0.9"
 # dd_menu_* report unsupported and the html-ui in-window menu bar takes over.
 [target.'cfg(any(windows, target_os = "macos"))'.dependencies]
 muda = "0.22"
+global-hotkey = "0.11.0"
 tray-icon = { version = "0.29", default-features = false }
+accesskit = { version = "0.25", features = ["serde"] }
+
+# UIA/NSAccessibility must subclass before first window show, so unlike the
+# zbus-based Linux adapter these lightweight backends live in the core crate.
+[target.'cfg(windows)'.dependencies]
+accesskit_windows = "=0.35.1"
+windows = { version = "0.62.2", features = ["Win32_Foundation", "Win32_System_Com", "Win32_UI_Shell"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+accesskit_macos = "=0.27.1"
+objc2 = "0.6.5"
+objc2-foundation = { version = "0.3.2", features = ["NSString"] }
+objc2-app-kit = { version = "0.3.2", features = ["NSApplication", "NSDockTile"] }
 
 # On Linux/*BSD, muda builds with its noop platform (default-features off,
 # snapshot on) — menu MODELS still construct (the tray's ksni backend

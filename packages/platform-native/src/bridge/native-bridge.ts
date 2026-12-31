@@ -39,11 +39,15 @@ import { encodePNG } from "../screenshot/screenshot";
 import { HostSaveStore } from "../services/host-save-store";
 import type { HostServices } from "../services/host-services";
 import { createWebUiHost } from "../webui/webui-host";
+import { globalHotkeySupported, registerGlobalHotkey } from "../window/global-hotkeys";
 import type { NativeSurface } from "../window/native-surface";
 import type { NativeWindow } from "../window/native-window";
 import { createNativeDialogs } from "./dialogs";
 import { createNativeMenus } from "./menus";
+import { parseLaunchInputs } from "./launch-inputs";
+import { createOsIntegration } from "./os-integration";
 import { createAppSettings } from "./settings";
+import { ShellIntegration } from "./shell-integration";
 import { onSecondInstance as onSecondInstanceLock } from "./singleton-lock";
 import { createNativeTray } from "./tray";
 import { resolveAppDirs } from "./user-data-dir";
@@ -53,6 +57,9 @@ const log = createLogger("info");
 export interface NativeBridgeOptions {
   /** Per-app application identifier — scopes saves/cache/state dirs. */
   appId: string;
+  /** Linux desktop-entry identity used for launcher integration. Defaults
+   *  to appId when omitted. */
+  desktopAppId?: string;
   window: NativeWindow;
   surface: NativeSurface;
   device: WgpuDevice;
@@ -135,6 +142,11 @@ export function createNativeBridge(opts: NativeBridgeOptions): HostAPI & { dispo
   //  debounced writes, same-process watch) ──
   const paths = resolveAppDirs(opts.appId);
   const settings = createAppSettings(paths.configDir);
+  const osIntegration = createOsIntegration(opts.appId);
+  const shellIntegration = new ShellIntegration({
+    desktopAppId: opts.desktopAppId ?? opts.appId,
+    windowHandle: opts.window.windowHandle,
+  });
 
   // ── Services (save store + import cache) — worker-backed by default ──
   const services = opts.services;
@@ -200,6 +212,14 @@ export function createNativeBridge(opts: NativeBridgeOptions): HostAPI & { dispo
   let fullscreen = false;
   const simReadyData: SimReadyData = { isDev, deterministic };
 
+  // Deep links and file associations arrive as argv on Linux/Windows. The
+  // initial context is stable for the process; later single-instance handoffs
+  // are re-parsed in their own cwd and emitted as launch-input events.
+  const initialLaunchContext = parseLaunchInputs(process.argv, process.cwd(), false);
+  onSecondInstanceLock((data) => {
+    emit("launch-inputs", parseLaunchInputs(data.argv, data.cwd, true));
+  });
+
   const bridge: HostAPI & { dispose(): void } = {
     capabilities: NATIVE_HOST_CAPABILITIES,
     // Typed host save store — the native save path. Real SaveState in,
@@ -263,6 +283,16 @@ export function createNativeBridge(opts: NativeBridgeOptions): HostAPI & { dispo
 
     tray,
     onSecondInstance: (cb) => onSecondInstanceLock(cb),
+    getLaunchContext: () => initialLaunchContext,
+    onLaunchInputs: (cb) => on("launch-inputs", cb),
+    registerUrlScheme: (schemeOpts) => osIntegration.registerUrlScheme(schemeOpts),
+    unregisterUrlScheme: (scheme) => osIntegration.unregisterUrlScheme(scheme),
+    registerFileType: (fileOpts) => osIntegration.registerFileType(fileOpts),
+    unregisterFileType: (extension, progid) => osIntegration.unregisterFileType(extension, progid),
+    setBadgeCount: (count) => shellIntegration.setBadgeCount(count),
+    setTaskbarProgress: (progress, state) => shellIntegration.setTaskbarProgress(progress, state),
+    registerGlobalHotkey: (accelerator, callback, hotkeyOpts) => registerGlobalHotkey(accelerator, callback, hotkeyOpts),
+    globalHotkeySupported: () => globalHotkeySupported(),
     paths,
     settings,
 

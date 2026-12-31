@@ -31,7 +31,21 @@
       "runtime": "org.freedesktop.Platform",
       "runtimeVersion": "25.08",
       "sdk": "org.freedesktop.Sdk"
-    }
+    },
+    "protocols": [
+      {
+        "schemes": [
+          "ddsmoke"
+        ]
+      }
+    ],
+    "fileAssociations": [
+      {
+        "ext": "ddsmoke",
+        "name": "Packaging Smoke Document",
+        "mimeType": "application/x-ddsmoke"
+      }
+    ]
   },
   "dependencies": {
     "@downdraft/engine": "workspace:*",

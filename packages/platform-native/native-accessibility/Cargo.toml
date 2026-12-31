@@ -1,0 +1,27 @@
+[package]
+name = "downdraft-accessibility"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "Optional platform-accessibility cdylib for Downdraft — AccessKit platform adapters, Linux AT-SPI"
+
+[lib]
+name = "downdraft_accessibility"
+crate-type = ["cdylib", "rlib"]
+
+# accesskit_unix pulls zbus/atspi plus its own executor thread. That is why
+# this is a separate optional library like downdraft_secrets: a host without a
+# session accessibility bus must not gain heavy load-time dependencies in the
+# core platform library.
+[dependencies]
+downdraft-native-log = { path = "../../../native-shared/logging" }
+accesskit = { version = "0.25", features = ["serde"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+accesskit_unix = "0.24"
+
+[dev-dependencies]
+accesskit_consumer = "0.39.1"

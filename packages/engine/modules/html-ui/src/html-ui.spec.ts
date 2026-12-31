@@ -7,11 +7,12 @@
 // device and are verified via the native bakeoff + app smoke tests instead.
 // ============================================================================
 
-import { loadOsrLib } from "@downdraft/engine/libraries/blitz-ui/native-osr-ffi";
+import { loadOsrLib, OsrDoc } from "@downdraft/engine/libraries/blitz-ui/native-osr-ffi";
 import type { RendererInputBus } from "@downdraft/engine/module/renderer-module";
 import { describe, expect, test } from "bun:test";
 import { createDocCore, createLocalBackend, type DocBackend, type DocGpuView } from "./doc-backend";
-import { HtmlUiHost, type UiZoomKeysOptions } from "./host";
+import { accessibilityTreeIdForSource, ACCESSIBILITY_ROOT_TREE_ID } from "./accessibility-bridge";
+import { HtmlUiHost, translateA11yAction, type UiZoomKeysOptions } from "./host";
 import { Fragment, jsx, jsxs, renderHtml } from "./jsx-runtime";
 import type { UiToWorker, WorkerToUi } from "./protocol";
 
@@ -86,6 +87,28 @@ describe.skipIf(!hasLib)("html-ui doc core", () => {
     const frame = msgs.find((m) => m.type === "frame") as Extract<WorkerToUi, { type: "frame" }>;
     expect(frame.pw).toBe(200);
     expect(frame.ph).toBe(100);
+    core.dispose();
+  });
+
+  test("accessibility extraction is opt-in, semantic, and deduped", () => {
+    if (!OsrDoc.caps.accessibility) return; // stale dev artifact — extraction spec owns the skip signal
+    const { msgs, emit } = collect();
+    const core = createDocCore(emit);
+    core.handle({ type: "accessibility", enabled: true });
+    core.handle({ type: "create", id: "p1", cssW: 200, cssH: 100, scale: 1, html: `${CSS}<button id="label">before</button>` });
+    const first = msgs.find((m): m is Extract<WorkerToUi, { type: "a11y" }> => m.type === "a11y");
+    expect(first).toBeTruthy();
+    expect(first!.tree.tree?.root).toBeGreaterThan(0);
+    expect(first!.tree.nodes.some(([, n]) => n.role === "button" && n.properties.value === undefined)).toBe(true);
+
+    msgs.length = 0;
+    core.handle({ type: "mutate", id: "p1", ops: [{ op: "text", sel: "#label", text: "after" }] });
+    const changed = msgs.find((m): m is Extract<WorkerToUi, { type: "a11y" }> => m.type === "a11y");
+    expect(changed).toBeTruthy();
+
+    msgs.length = 0;
+    core.handle({ type: "input", id: "p1", msg: { kind: "move", x: 4, y: 4 } });
+    expect(msgs.some((m) => m.type === "a11y")).toBe(false);
     core.dispose();
   });
 
@@ -668,15 +691,16 @@ function fakeGpuDevice(): GPUDevice {
   } as unknown as GPUDevice;
 }
 
-function fakeHost(opts?: { zoomKeys?: boolean | UiZoomKeysOptions }): { host: HtmlUiHost; msgs: UiToWorker[] } {
+function fakeHost(opts?: { zoomKeys?: boolean | UiZoomKeysOptions }): { host: HtmlUiHost; msgs: UiToWorker[]; emit: (m: WorkerToUi) => void } {
   const msgs: UiToWorker[] = [];
+  let sink: ((m: WorkerToUi) => void) | null = null;
   const backend: DocBackend = {
     kind: "local",
     post: (m) => { msgs.push(m); },
-    onMessage: () => {},
+    onMessage: (fn) => { sink = fn; },
     dispose: () => {},
   };
-  return { host: new HtmlUiHost(fakeGpuDevice(), "rgba8unorm", backend, opts), msgs };
+  return { host: new HtmlUiHost(fakeGpuDevice(), "rgba8unorm", backend, opts), msgs, emit: (m) => sink?.(m) };
 }
 
 /** Input-bus stub: captures onKeyDown/onPointerDown handlers and replays
@@ -775,6 +799,153 @@ describe("html-ui host surface-fit", () => {
     host.setSurfaceSize(200, 100, 1); // same rect + same zoom → skip
     expect(msgs.some((m) => m.type === "resize")).toBe(false);
     host.dispose();
+  });
+});
+
+describe("html-ui host srcRect texel alignment", () => {
+  const internalSrc = (host: HtmlUiHost, id = "p") =>
+    (host as unknown as { panels: Map<string, { src: { x: number; y: number; w: number; h: number } | null }> }).panels.get(id)!.src;
+
+  const mount = () => {
+    const r = fakeHost();
+    const panel = r.host.mount({ id: "p", rect: { x: 0, y: 0, w: 100, h: 50 }, scale: 1, html: "<div/>" });
+    return { ...r, panel };
+  };
+
+  test("fractional windows texel-snap by default", () => {
+    const { host, panel } = mount();
+    panel.setSrcRect({ x: 1.25, y: 2.5, w: 100.4, h: 50.4 });
+    expect(internalSrc(host)).toEqual({ x: 1, y: 3, w: 101, h: 50 });
+    host.dispose();
+  });
+
+  test("axis snapping preserves the other axis for intentional smooth motion", () => {
+    const { host, panel } = mount();
+    panel.setSrcRect({ x: 8.25, y: 2.5, w: 100, h: 50 }, { snap: "y" });
+    expect(internalSrc(host)).toEqual({ x: 8.25, y: 3, w: 100, h: 50 });
+    host.dispose();
+  });
+
+  test("fractional:true preserves exact smooth sampling", () => {
+    const { host, panel } = mount();
+    panel.setSrcRect({ x: 0, y: 2.5, w: 100, h: 50 }, { fractional: true });
+    expect(internalSrc(host)).toEqual({ x: 0, y: 2.5, w: 100, h: 50 });
+    host.dispose();
+  });
+
+  test("snap:false preserves exact smooth sampling", () => {
+    const { host, panel } = mount();
+    panel.setSrcRect({ x: 1.25, y: 2.5, w: 100.4, h: 50.4 }, { snap: false });
+    expect(internalSrc(host)).toEqual({ x: 1.25, y: 2.5, w: 100.4, h: 50.4 });
+    host.dispose();
+  });
+
+  test("integer srcRects pass through unchanged", () => {
+    const { host, panel } = mount();
+    panel.setSrcRect({ x: 0, y: 2, w: 100, h: 50 });
+    expect(internalSrc(host)).toEqual({ x: 0, y: 2, w: 100, h: 50 });
+    host.dispose();
+  });
+
+  test("positive subtexel spans do not collapse to a degenerate window", () => {
+    const { host, panel } = mount();
+    panel.setSrcRect({ x: 0.1, y: 0.1, w: 0.3, h: 0.3 });
+    expect(internalSrc(host)).toEqual({ x: 0, y: 0, w: 1, h: 1 });
+    host.dispose();
+  });
+});
+
+describe("html-ui host IME routing", () => {
+  test("keydown carries no insertion text; textinput/preedit route to the editing panel", () => {
+    const listeners = new Map<string, (ev: unknown) => void>();
+    const priorWindow = (globalThis as { window?: unknown }).window;
+    (globalThis as { window?: unknown }).window = {
+      addEventListener: (type: string, fn: (ev: unknown) => void) => listeners.set(type, fn),
+      removeEventListener: (type: string) => listeners.delete(type),
+    };
+    const { host, msgs } = fakeHost();
+    try {
+      const { bus, keyDown } = fakeInputBus();
+      host.bindInput(bus);
+      host.mount({ id: "p", rect: { x: 0, y: 0, w: 100, h: 50 }, scale: 1, html: "<input>" });
+      const internal = host as unknown as { focusedPanel: string | null; panels: Map<string, { editing: boolean }> };
+      internal.focusedPanel = "p";
+      internal.panels.get("p")!.editing = true;
+      msgs.length = 0;
+
+      keyDown({ key: "x", code: "KeyX" });
+      const keyMsg = msgs.find((m) => m.type === "input" && m.msg.kind === "key") as Extract<UiToWorker, { type: "input" }> | undefined;
+      expect(keyMsg).toBeTruthy();
+      expect("text" in keyMsg!.msg).toBe(false);
+
+      listeners.get("textinput")?.({ text: "x" });
+      const commit = msgs.find((m) => m.type === "input" && m.msg.kind === "imeCommit") as Extract<UiToWorker, { type: "input" }> | undefined;
+      expect(commit?.msg).toEqual({ kind: "imeCommit", text: "x" });
+
+      listeners.get("imepreedit")?.({ text: "\u304b\u306a", cursorStart: 0, cursorEnd: 6 });
+      const preedit = msgs.find((m) => m.type === "input" && m.msg.kind === "imePreedit") as Extract<UiToWorker, { type: "input" }> | undefined;
+      expect(preedit?.msg).toEqual({ kind: "imePreedit", text: "\u304b\u306a", cursorStart: 0, cursorEnd: 6 });
+
+      internal.panels.get("p")!.editing = false;
+      msgs.length = 0;
+      listeners.get("textinput")?.({ text: "y" });
+      listeners.get("imepreedit")?.({ text: "y" });
+      expect(msgs.some((m) => m.type === "input")).toBe(false);
+      host.dispose();
+    } finally {
+      if (priorWindow === undefined) delete (globalThis as { window?: unknown }).window;
+      else (globalThis as { window?: unknown }).window = priorWindow;
+    }
+  });
+
+  test("candidate window anchors to the element, then tracks caret geometry", () => {
+    const rects: number[][] = [];
+    const priorNative = (globalThis as { __nativeWindow?: unknown }).__nativeWindow;
+    (globalThis as { __nativeWindow?: unknown }).__nativeWindow = {
+      startTextInput: () => {},
+      stopTextInput: () => {},
+      setTextInputRect: (x: number, y: number, w: number, h: number) => rects.push([x, y, w, h]),
+    };
+    const { host, msgs, emit } = fakeHost();
+    try {
+      host.mount({ id: "p", rect: { x: 0, y: 0, w: 100, h: 50 }, scale: 1, html: "<input>" });
+      emit({ type: "events", id: "p", events: [{ t: "focus", n: 7, g: "input" }] });
+      const req = msgs.find((m): m is Extract<UiToWorker, { type: "getRect" }> => m.type === "getRect");
+      expect(req).toBeTruthy();
+      emit({ type: "rect", reqId: req!.reqId, rect: { x: 10, y: 20, w: 100, h: 20 } });
+      expect(rects.at(-1)).toEqual([10, 20, 100, 20]);
+      emit({ type: "caret", id: "p", caret: { x: 12, y: 22, w: 1, h: 18 } });
+      expect(rects.at(-1)).toEqual([12, 22, 1, 18]);
+      host.dispose();
+    } finally {
+      if (priorNative === undefined) delete (globalThis as { __nativeWindow?: unknown }).__nativeWindow;
+      else (globalThis as { __nativeWindow?: unknown }).__nativeWindow = priorNative;
+    }
+  });
+
+  test("editable blur clears composition and releases only this host's text-input arm", () => {
+    let starts = 0, stops = 0;
+    const priorNative = (globalThis as { __nativeWindow?: unknown }).__nativeWindow;
+    (globalThis as { __nativeWindow?: unknown }).__nativeWindow = {
+      startTextInput: () => { starts++; },
+      stopTextInput: () => { stops++; },
+      setTextInputRect: () => {},
+    };
+    const { host, msgs, emit } = fakeHost();
+    try {
+      host.mount({ id: "p", rect: { x: 0, y: 0, w: 100, h: 50 }, scale: 1, html: "<input>" });
+      emit({ type: "events", id: "p", events: [{ t: "focus", n: 7, g: "input" }] });
+      expect(starts).toBe(1);
+      msgs.length = 0;
+      emit({ type: "events", id: "p", events: [{ t: "blur", n: 7, g: "input" }] });
+      expect(stops).toBe(1);
+      expect(msgs.some((m) => m.type === "input" && m.msg.kind === "imeDisabled")).toBe(true);
+      host.dispose();
+      expect(stops).toBe(1);
+    } finally {
+      if (priorNative === undefined) delete (globalThis as { __nativeWindow?: unknown }).__nativeWindow;
+      else (globalThis as { __nativeWindow?: unknown }).__nativeWindow = priorNative;
+    }
   });
 });
 
@@ -948,5 +1119,110 @@ describe("jsx runtime", () => {
   test("on* props are skipped", () => {
     const html = renderHtml(jsx("div", { onClick: () => {}, id: "a" }));
     expect(html).toBe('<div id="a"></div>');
+  });
+});
+
+
+describe("html-ui host accessibility integration", () => {
+  const tick = (ms = 70) => new Promise((r) => setTimeout(r, ms));
+
+  test("activation enables extraction, grafts geometry, and routes an action", async () => {
+    const events: Record<string, unknown>[] = [];
+    const updates: Record<string, any>[] = [];
+    const adapter = {
+      backend: "atspi",
+      updateJson(json: string) { updates.push(JSON.parse(json)); return true; },
+      pollEvents() { return events.splice(0); },
+      setWindowFocus() {},
+      setWindowBounds() {},
+      destroy() {},
+    };
+    const g = globalThis as { __ddAccessibilityAdapter?: unknown };
+    const old = g.__ddAccessibilityAdapter;
+    g.__ddAccessibilityAdapter = adapter;
+    const { host, msgs, emit } = fakeHost();
+    try {
+      const panel = host.mount({ id: "pa", rect: { x: 20, y: 10, w: 100, h: 50 }, scale: 3, zoom: 2, html: "<button/>" });
+      expect(msgs.some((m) => m.type === "accessibility")).toBe(false);
+
+      events.push({ type: "initialTreeRequested" });
+      await tick();
+      expect(msgs.some((m) => m.type === "accessibility" && m.enabled === true)).toBe(true);
+
+      const root = 11;
+      emit({
+        type: "a11y", id: "pa",
+        tree: {
+          nodes: [[root, { role: "window", actions: 0, childActions: 0, flags: 0, properties: { children: [] } }]],
+          tree: { root }, treeId: ACCESSIBILITY_ROOT_TREE_ID, focus: root,
+        },
+      });
+      expect(updates.length).toBeGreaterThanOrEqual(2);
+      const subtree = updates.find((u) => u.treeId === accessibilityTreeIdForSource("pa"));
+      expect(subtree).toBeTruthy();
+      expect(subtree!.tree.root).toBe(root);
+      expect(subtree!.nodes[0][1].role).toBe("document");
+
+      panel.setSrcRect({ x: 12, y: 6, w: 600, h: 300 });
+      const latestRoot = [...updates].reverse().find((u) => u.treeId === ACCESSIBILITY_ROOT_TREE_ID);
+      const graft = latestRoot!.nodes.find(([id]: [number, any]) => id === 1)?.[1];
+      // Effective zoom is 2; raster supersample scale=3 is absent. srcRect is
+      // in raster px, so (12,6)/(2*3)=(2,1) CSS px of GPU-scroll offset.
+      expect(graft.properties.transform).toEqual([2, 0, 0, 2, 16, 8]);
+      expect(graft.properties.bounds).toEqual({ x0: 0, y0: 0, x1: 50, y1: 25 });
+
+      msgs.length = 0;
+      events.push({
+        type: "action", action: "click",
+        targetTree: accessibilityTreeIdForSource("pa"), targetNode: root,
+      });
+      await tick();
+      expect(msgs.some((m) => m.type === "mutate" && m.id === "pa" && m.ops.some((op) => op.op === "click" && op.node === root))).toBe(true);
+
+      events.push({ type: "accessibilityDeactivated" });
+      await tick();
+      expect(msgs.some((m) => m.type === "accessibility" && m.enabled === false)).toBe(true);
+    } finally {
+      host.dispose();
+      if (old === undefined) delete g.__ddAccessibilityAdapter;
+      else g.__ddAccessibilityAdapter = old;
+    }
+  });
+});
+
+describe("accessibility action translation", () => {
+  const meta = { role: "textInput", scrollX: 10, scrollY: 20, width: 100, height: 50 };
+
+  test("maps click/focus/blur and marks focus as panel-routing relevant", () => {
+    expect(translateA11yAction({ action: "click", targetNode: 7 })?.ops).toEqual([{ op: "click", node: 7 }]);
+    const focus = translateA11yAction({ action: "focus", targetNode: 7 });
+    expect(focus?.ops).toEqual([{ op: "focus", node: 7 }]);
+    expect(focus?.focusPanel).toBe(true);
+    expect(translateA11yAction({ action: "blur", targetNode: 7 })?.ops).toEqual([{ op: "focus" }]);
+  });
+
+  test("maps setValue differently for inputs and textareas", () => {
+    expect(translateA11yAction({ action: "setValue", targetNode: 7, data: { value: "abc" } }, meta)?.ops)
+      .toEqual([{ op: "attr", node: 7, name: "value", value: "abc" }]);
+    expect(translateA11yAction({ action: "setValue", targetNode: 7, data: { value: "abc" } }, { ...meta, role: "multilineTextInput" })?.ops)
+      .toEqual([{ op: "text", node: 7, text: "abc" }]);
+    expect(translateA11yAction({ action: "setValue", targetNode: 7, data: { numericValue: 4.5 } }, meta)?.ops)
+      .toEqual([{ op: "attr", node: 7, name: "value", value: "4.5" }]);
+  });
+
+  test("maps scroll requests into document scroll mutations", () => {
+    expect(translateA11yAction({ action: "scrollDown", targetNode: 7 }, meta)?.ops)
+      .toEqual([{ op: "scrollTo", node: 7, x: 10, y: 60 }]);
+    expect(translateA11yAction({ action: "scrollRight", targetNode: 7 }, meta)?.ops)
+      .toEqual([{ op: "scrollTo", node: 7, x: 90, y: 20 }]);
+    expect(translateA11yAction({ action: "setScrollOffset", targetNode: 7, data: { setScrollOffset: { x: 3, y: 4 } } }, meta)?.ops)
+      .toEqual([{ op: "scrollTo", node: 7, x: 3, y: 4 }]);
+    expect(translateA11yAction({ action: "scrollIntoView", targetNode: 7, data: { scrollHint: "bottomEdge" } }, meta)?.ops)
+      .toEqual([{ op: "scrollIntoView", node: 7, vertical: "end", horizontal: "nearest" }]);
+  });
+
+  test("unsupported or malformed actions no-op", () => {
+    expect(translateA11yAction({ action: "increment", targetNode: 7 }, meta)).toBeNull();
+    expect(translateA11yAction({ action: "setScrollOffset", targetNode: 7, data: {} }, meta)).toBeNull();
   });
 });

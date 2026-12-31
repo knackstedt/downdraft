@@ -67,6 +67,9 @@ const MENU_ACTION: i32 = 25;
 /// 5 leave), slot1 button (0 none, 1 left, 2 right, 3 middle), slot2
 /// state (0 up, 1 down), slot3/4 = physical x/y. wid is meaningless (0).
 const TRAY_EVENT: i32 = 26;
+/// IME preedit/marked text changed — payload id in slot14, byte-wise cursor
+/// start/end in slots 0/1 (-1 when hidden). Empty text clears composition.
+const IME_PREEDIT: i32 = 27;
 
 /// Line-detent approximation for pixel-precise scroll deltas (PixelDelta
 /// arrives from touchpads; the wire format always reports line units).
@@ -187,6 +190,10 @@ pub enum Ev {
     /// dd_window_drop_path; bytes 0..55 only carry a bounded lossy preview.
     Drop(Vec<u8>),
     Text(String),
+    ImePreedit {
+        text: String,
+        cursor: Option<(usize, usize)>,
+    },
 }
 
 // Shared across threads: the winit loop runs on a non-JS thread everywhere
@@ -255,6 +262,51 @@ fn drop_payloads_clear() {
         .clear();
 }
 
+// Committed text and IME preedit strings have the same fixed-record problem as
+// drop paths. Keep them in a small independent payload queue; slot14 carries
+// the id and dd_window_text_payload pulls exact UTF-8 bytes out-of-band.
+static TEXT_PAYLOADS: Mutex<VecDeque<(u32, Vec<u8>)>> = Mutex::new(VecDeque::new());
+static NEXT_TEXT_ID: AtomicU64 = AtomicU64::new(0);
+const TEXT_PAYLOAD_CAP: usize = 256;
+
+fn text_payload_insert(text: Vec<u8>) -> u32 {
+    let mut q = TEXT_PAYLOADS.lock().unwrap_or_else(|e| e.into_inner());
+    let id = loop {
+        let raw = NEXT_TEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let id = (raw % 0x7fff_ffff) as u32 + 1;
+        if !q.iter().any(|(pid, _)| *pid == id) {
+            break id;
+        }
+    };
+    while q.len() >= TEXT_PAYLOAD_CAP {
+        q.pop_front();
+    }
+    q.push_back((id, text));
+    id
+}
+
+fn text_payload_len(id: u32) -> Option<usize> {
+    TEXT_PAYLOADS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .find(|(pid, _)| *pid == id)
+        .map(|(_, text)| text.len())
+}
+
+fn text_payload_take(id: u32) -> Option<Vec<u8>> {
+    let mut q = TEXT_PAYLOADS.lock().unwrap_or_else(|e| e.into_inner());
+    let idx = q.iter().position(|(pid, _)| *pid == id)?;
+    q.remove(idx).map(|(_, text)| text)
+}
+
+fn text_payloads_clear() {
+    TEXT_PAYLOADS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+}
+
 /// Copy at most max_bytes of a UTF-8 string without splitting a codepoint.
 fn copy_utf8_prefix(out: *mut u8, s: &str, max_bytes: usize) {
     let bytes = s.as_bytes();
@@ -293,6 +345,35 @@ pub extern "C" fn dd_window_drop_path(id: c_int, out: *mut c_char, max_len: u32)
     let n = bytes.len().min(cap.saturating_sub(1));
     unsafe {
         ptr::copy_nonoverlapping(bytes.as_ptr(), out as *mut u8, n);
+        *out.add(n) = 0;
+    }
+    needed as c_int
+}
+
+/// Pull exact UTF-8 bytes for a TEXT_INPUT or IME_PREEDIT payload. snprintf
+/// semantics match dd_window_drop_path: out=null/max_len=0 sizes without
+/// consuming; a copying pull consumes. Return includes the terminating NUL.
+#[no_mangle]
+pub extern "C" fn dd_window_text_payload(id: c_int, out: *mut c_char, max_len: u32) -> c_int {
+    if id <= 0 {
+        if !out.is_null() && max_len > 0 {
+            unsafe { *out = 0 };
+        }
+        return 0;
+    }
+    let id = id as u32;
+    if out.is_null() || max_len == 0 {
+        return text_payload_len(id).map(|n| n as c_int + 1).unwrap_or(0);
+    }
+    let Some(text) = text_payload_take(id) else {
+        unsafe { *out = 0 };
+        return 0;
+    };
+    let needed = text.len() + 1;
+    let cap = max_len as usize;
+    let n = text.len().min(cap.saturating_sub(1));
+    unsafe {
+        ptr::copy_nonoverlapping(text.as_ptr(), out as *mut u8, n);
         *out.add(n) = 0;
     }
     needed as c_int
@@ -382,6 +463,7 @@ pub fn take_timeout(timeout: Duration) -> Option<(u32, Ev)> {
 pub fn clear() {
     queue_guard().clear();
     drop_payloads_clear();
+    text_payloads_clear();
 }
 
 /// Write one queued event into the caller's out_data buffer. Returns the
@@ -547,7 +629,21 @@ pub fn write(wid: u32, ev: Ev, out_data: *mut c_void) -> i32 {
             }
             Ev::Text(s) => {
                 write_cstr(out_data as *mut u8, &s, 31);
+                let id = text_payload_insert(s.into_bytes());
+                *iout.add(14) = id as i32;
                 TEXT_INPUT
+            }
+            Ev::ImePreedit { text, cursor } => {
+                write_cstr(out_data as *mut u8, &text, 31);
+                let id = text_payload_insert(text.into_bytes());
+                *iout.add(14) = id as i32;
+                *iout.add(0) = cursor
+                    .map(|(start, _)| start.min(i32::MAX as usize) as i32)
+                    .unwrap_or(-1);
+                *iout.add(1) = cursor
+                    .map(|(_, end)| end.min(i32::MAX as usize) as i32)
+                    .unwrap_or(-1);
+                IME_PREEDIT
             }
         }
     }
@@ -929,11 +1025,34 @@ pub fn translate_window_event(
             }
         }
 
+        WindowEvent::Ime(Ime::Preedit(s, cursor)) => {
+            if ctx.input.get(&id).is_some_and(|st| st.text_input) {
+                push(wid, Ev::ImePreedit { text: s, cursor });
+            }
+        }
+
         WindowEvent::Ime(Ime::Commit(s)) => {
             if ctx.input.get(&id).is_some_and(|st| st.text_input) {
                 push(wid, Ev::Text(s));
             }
         }
+
+        WindowEvent::Ime(Ime::Disabled) => {
+            if ctx.input.get(&id).is_some_and(|st| st.text_input) {
+                // Some platforms do not emit a final empty Preedit when IME is
+                // turned off; synthesize the clear so consumers never retain
+                // stale marked text.
+                push(
+                    wid,
+                    Ev::ImePreedit {
+                        text: String::new(),
+                        cursor: None,
+                    },
+                );
+            }
+        }
+
+        WindowEvent::Ime(Ime::Enabled | Ime::DeleteSurrounding { .. }) => {}
 
         WindowEvent::PointerMoved {
             position, source, ..
@@ -1264,6 +1383,55 @@ mod tests {
             0,
             "copying pull consumes"
         );
+    }
+
+    #[test]
+    fn text_payload_roundtrips_long_commit_once() {
+        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        clear();
+        let text = format!("commit-{}", "🙂".repeat(40));
+        let mut buf = [0xaa_u8; 64];
+        let ty = write(3, Ev::Text(text.clone()), buf.as_mut_ptr() as *mut c_void);
+        assert_eq!(ty, TEXT_INPUT);
+        assert_eq!(slot(&buf, 15), 3);
+        let id = slot(&buf, 14);
+        assert!(id > 0);
+
+        let needed = dd_window_text_payload(id, ptr::null_mut(), 0);
+        assert_eq!(needed as usize, text.len() + 1);
+        let mut out = vec![0xff_u8; needed as usize];
+        let copied = dd_window_text_payload(id, out.as_mut_ptr() as *mut c_char, out.len() as u32);
+        assert_eq!(copied, needed);
+        assert_eq!(&out[..text.len()], text.as_bytes());
+        assert_eq!(dd_window_text_payload(id, ptr::null_mut(), 0), 0);
+    }
+
+    #[test]
+    fn ime_preedit_wire_carries_cursor_and_exact_long_payload() {
+        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        clear();
+        let text = format!("{}", "".repeat(80));
+        let mut buf = [0xaa_u8; 64];
+        let ty = write(
+            0,
+            Ev::ImePreedit {
+                text: text.clone(),
+                cursor: Some((3, 9)),
+            },
+            buf.as_mut_ptr() as *mut c_void,
+        );
+        assert_eq!(ty, IME_PREEDIT);
+        assert_eq!(slot(&buf, 0), 3);
+        assert_eq!(slot(&buf, 1), 9);
+        let id = slot(&buf, 14);
+        assert!(id > 0);
+        let needed = dd_window_text_payload(id, ptr::null_mut(), 0);
+        let mut out = vec![0_u8; needed as usize];
+        assert_eq!(
+            dd_window_text_payload(id, out.as_mut_ptr() as *mut c_char, out.len() as u32),
+            needed
+        );
+        assert_eq!(&out[..text.len()], text.as_bytes());
     }
 
     #[test]

@@ -32,6 +32,8 @@ export interface EarlyHostWindowConfig {
   width?: number;
   height?: number;
   focused?: boolean;
+  hidden?: boolean;
+  skipTaskbar?: boolean;
 }
 
 /** The pieces createNativeHost() may adopt instead of rebuilding. */
@@ -77,7 +79,8 @@ export async function bootEarlyHost(cfg: {
       width: cfg.window.width ?? 1280,
       height: cfg.window.height ?? 720,
       focused: cfg.window.focused,
-      hidden: isHeadlessWindowRequested(),
+      hidden: cfg.window.hidden === true || isHeadlessWindowRequested(),
+      skipTaskbar: cfg.window.skipTaskbar,
       // Desktop identity baked into the winit attrs (Wayland app_id /
       // X11 WM_CLASS) so dev-run apps don't all collapse into one taskbar
       // group. Storage/locking still use cfg.appId above.

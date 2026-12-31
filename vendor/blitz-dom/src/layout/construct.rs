@@ -1103,6 +1103,7 @@ pub(crate) fn build_inline_layout_into(
             nodes,
             before_id,
             &text_transform,
+            inline_context_root_node_id,
         );
     }
     for child_id in root_node.children.iter().copied() {
@@ -1112,6 +1113,7 @@ pub(crate) fn build_inline_layout_into(
             nodes,
             child_id,
             &text_transform,
+            inline_context_root_node_id,
         );
     }
     if let Some(after_id) = root_node.after() {
@@ -1121,6 +1123,7 @@ pub(crate) fn build_inline_layout_into(
             nodes,
             after_id,
             &text_transform,
+            inline_context_root_node_id,
         );
     }
 
@@ -1133,6 +1136,7 @@ pub(crate) fn build_inline_layout_into(
         nodes: &crate::NodeTree,
         node_id: NodeId,
         parent_text_transform: &CaseTransform,
+        active_brush_id: NodeId,
     ) {
         let node = &nodes[node_id];
 
@@ -1195,6 +1199,7 @@ pub(crate) fn build_inline_layout_into(
                                 nodes,
                                 child_id,
                                 &text_transform,
+                                active_brush_id,
                             );
                         }
                         builder.pop_style_span();
@@ -1250,6 +1255,7 @@ pub(crate) fn build_inline_layout_into(
                                     nodes,
                                     before_id,
                                     &text_transform,
+                                    node.id,
                                 );
                             }
 
@@ -1260,6 +1266,7 @@ pub(crate) fn build_inline_layout_into(
                                     nodes,
                                     child_id,
                                     &text_transform,
+                                    node.id,
                                 );
                             }
                             if let Some(after_id) = node.after() {
@@ -1269,6 +1276,7 @@ pub(crate) fn build_inline_layout_into(
                                     nodes,
                                     after_id,
                                     &text_transform,
+                                    node.id,
                                 );
                             }
 
@@ -1303,7 +1311,13 @@ pub(crate) fn build_inline_layout_into(
 
                 let text =
                     text_transformer.transform(&data.content, parent_text_transform, builder);
+                // Preserve the active element brush as the hit target while
+                // annotating the exact DOM text node for accessibility bounds.
+                let mut brush = TextBrush::from_id(active_brush_id);
+                brush.text_node_id = Some(node_id);
+                builder.push_style_modification_span(&[parley::StyleProperty::Brush(brush)]);
                 builder.push_text(text);
+                builder.pop_style_span();
             }
             NodeData::Comment { .. } => {
                 // node.remove_damage(CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);

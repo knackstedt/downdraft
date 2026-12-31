@@ -11,13 +11,21 @@ use crate::util::ACTION_MOD;
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 /// Parley Brush type for Blitz which contains the Blitz node id
 pub struct TextBrush {
-    /// The node id for the span
+    /// The element/anonymous-box node id for the span. Hit testing intentionally
+    /// continues to report this semantic element rather than the raw text node.
     pub id: NodeId,
+    /// The DOM text node that produced this text, when known. Accessibility
+    /// extraction uses this to compute text-run bounds without changing hit
+    /// targeting (which remains `id`).
+    pub text_node_id: Option<NodeId>,
 }
 
 impl TextBrush {
     pub(crate) fn from_id(id: NodeId) -> Self {
-        Self { id }
+        Self {
+            id,
+            text_node_id: None,
+        }
     }
 }
 
@@ -216,6 +224,13 @@ impl TextInputData {
         let action_mod = mods.contains(ACTION_MOD);
 
         let is_multiline = self.is_multiline;
+        // Text insertion is explicit: key events carry navigation/shortcut
+        // identity, while text-bearing events (IME commit fallback, OSK,
+        // platform key text) carry the exact insertion in `text`. Do not infer
+        // insertion from Key::Character — hosts that route commit-shaped text
+        // separately would otherwise insert once for keydown and once for the
+        // commit.
+        let insertion_text = event.text.clone();
         let editor = &mut self.editor;
         let mut driver = editor.driver(font_ctx, layout_ctx);
         match event.key {
@@ -357,11 +372,13 @@ impl TextInputData {
                     return Some(GeneratedTextInputEvent::Submit);
                 }
             }
-            Key::Character(s)
+            Key::Character(_)
                 if !mods.contains(Modifiers::CONTROL) && !mods.contains(Modifiers::META) =>
             {
-                driver.insert_or_replace_selection(&s);
-                return Some(GeneratedTextInputEvent::Input);
+                if let Some(text) = insertion_text.as_deref().filter(|text| !text.is_empty()) {
+                    driver.insert_or_replace_selection(text);
+                    return Some(GeneratedTextInputEvent::Input);
+                }
             }
             _ => {}
         };
@@ -767,6 +784,7 @@ impl TextInputData {
         event: BlitzImeEvent,
     ) -> Option<GeneratedTextInputEvent> {
         let editor = &mut self.editor;
+        let was_composing = editor.is_composing();
         let mut driver = editor.driver(font_ctx, layout_ctx);
 
         match event {
@@ -779,6 +797,15 @@ impl TextInputData {
                 Some(GeneratedTextInputEvent::PreEditChange)
             }
             BlitzImeEvent::Commit(text) => {
+                // Commit ends composition whether or not the platform sent a
+                // terminal empty preedit first. Dropping the marked range before
+                // insertion is required: the composition cursor is often a
+                // collapsed selection at the end of the preedit, so inserting
+                // directly would append the commit and leave the preedit text
+                // in the buffer (duplicating it).
+                if was_composing {
+                    driver.clear_compose();
+                }
                 driver.insert_or_replace_selection(&text);
                 Some(GeneratedTextInputEvent::Input)
             }

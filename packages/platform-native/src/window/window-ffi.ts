@@ -153,6 +153,39 @@ export interface WindowDropSymbols {
   dd_window_drop_path: (id: number, out: ptr, maxLen: number) => number;
 }
 
+// Exact committed-text / IME-preedit payload pulls. Optional for the same
+// stale-artifact compatibility reason as drop payloads.
+const WINDOW_TEXT_SPEC: Record<string, CFunction> = {
+  dd_window_text_payload: { args: ["i32", "ptr", "u32"], returns: "i32" },
+};
+
+let _textExt: Partial<WindowTextSymbols> | null = null;
+
+function loadWindowTextExt(): Partial<WindowTextSymbols> {
+  if (_textExt) return _textExt;
+  try {
+    const libPath = windowLibPath();
+    const { symbols } = dlopen(libPath, WINDOW_TEXT_SPEC);
+    _textExt = symbols as unknown as Partial<WindowTextSymbols>;
+  } catch {
+    _textExt = {};
+  }
+  return _textExt;
+}
+
+/** Optional exact text-payload symbol — absent on libs predating it. */
+export const winText: Partial<WindowTextSymbols> = new Proxy({} as Partial<WindowTextSymbols>, {
+  get(_target, prop: string) {
+    return (loadWindowTextExt() as any)[prop];
+  },
+});
+
+export interface WindowTextSymbols {
+  /** snprintf semantics — out=null/0 sizes without consuming; a copying pull
+   *  consumes the payload and returns the required byte count including NUL. */
+  dd_window_text_payload: (id: number, out: ptr, maxLen: number) => number;
+}
+
 // Precision display/monitor-introspection symbols. Kept as their own probe
 // group: missing monitor APIs must not disable clipboard or multi-window
 // support on older native libraries.
@@ -269,6 +302,89 @@ export const winHotkey: Partial<WindowHotkeySymbols> = new Proxy(
 export interface WindowHotkeySymbols {
   dd_hotkey_grab: (mods: number, keysym: number) => number;
   dd_hotkey_ungrab: (id: number) => number;
+}
+
+// Cross-platform hotkey registration. Separate from the legacy X11 probe
+// group: artifacts can support the old pair without these newer symbols, and
+// vice versa during development.
+const WINDOW_HOTKEY_REGISTER_SPEC: Record<string, CFunction> = {
+  dd_hotkey_register: { args: ["cstring", "cstring", "cstring", "u32", "u32"], returns: "i32" },
+  dd_hotkey_unregister: { args: ["i32"], returns: "i32" },
+};
+
+let _hotkeyRegister: Partial<WindowHotkeyRegisterSymbols> | null = null;
+
+function loadWindowHotkeyRegister(): Partial<WindowHotkeyRegisterSymbols> {
+  if (_hotkeyRegister) return _hotkeyRegister;
+  try {
+    const libPath = windowLibPath();
+    const { symbols } = dlopen(libPath, WINDOW_HOTKEY_REGISTER_SPEC);
+    _hotkeyRegister = symbols as unknown as Partial<WindowHotkeyRegisterSymbols>;
+  } catch {
+    _hotkeyRegister = {};
+  }
+  return _hotkeyRegister;
+}
+
+/** Optional cross-platform hotkey symbols — absent on libs predating them. */
+export const winHotkeyRegister: Partial<WindowHotkeyRegisterSymbols> = new Proxy(
+  {} as Partial<WindowHotkeyRegisterSymbols>,
+  {
+    get(_target, prop: string) {
+      return (loadWindowHotkeyRegister() as any)[prop];
+    },
+  },
+);
+
+export interface WindowHotkeyRegisterSymbols {
+  /** accelerator, xdg trigger, description, x11 mods, x11 keysym → positive id. */
+  dd_hotkey_register: (
+    accelerator: string,
+    xdgTrigger: string,
+    description: string,
+    mods: number,
+    keysym: number,
+  ) => number;
+  dd_hotkey_unregister: (id: number) => number;
+}
+
+// Shell badge/progress symbols. Native implementations cover macOS dock
+// badges and Windows taskbar progress; Linux intentionally reports
+// unsupported here and the JS integration layer uses its DBus fallback.
+const WINDOW_SHELL_INTEGRATION_SPEC: Record<string, CFunction> = {
+  dd_desktop_set_badge: { args: ["cstring"], returns: "i32" },
+  dd_desktop_set_progress: { args: ["i32", "i32", "i32"], returns: "i32" },
+};
+
+let _shellIntegration: Partial<WindowShellIntegrationSymbols> | null = null;
+
+function loadWindowShellIntegration(): Partial<WindowShellIntegrationSymbols> {
+  if (_shellIntegration) return _shellIntegration;
+  try {
+    const libPath = windowLibPath();
+    const { symbols } = dlopen(libPath, WINDOW_SHELL_INTEGRATION_SPEC);
+    _shellIntegration = symbols as unknown as Partial<WindowShellIntegrationSymbols>;
+  } catch {
+    _shellIntegration = {};
+  }
+  return _shellIntegration;
+}
+
+/** Optional shell badge/progress symbols — absent on libs predating them. */
+export const winShellIntegration: Partial<WindowShellIntegrationSymbols> = new Proxy(
+  {} as Partial<WindowShellIntegrationSymbols>,
+  {
+    get(_target, prop: string) {
+      return (loadWindowShellIntegration() as any)[prop];
+    },
+  },
+);
+
+export interface WindowShellIntegrationSymbols {
+  /** Empty string clears. 1 applied / 0 unsupported / -1 error. */
+  dd_desktop_set_badge: (text: string) => number;
+  /** state: 0 none, 1 normal, 2 indeterminate, 3 paused, 4 error. */
+  dd_desktop_set_progress: (handle: number, state: number, permille: number) => number;
 }
 
 // Desktop-window controls (0.9+): primary create options + handle-addressed
@@ -638,6 +754,7 @@ export const DD_EVENT_MOUSE_UP = 6;
 export const DD_EVENT_WHEEL = 7;
 export const DD_EVENT_RESIZE = 8;
 export const DD_EVENT_TEXT_INPUT = 9;
+export const DD_EVENT_IME_PREEDIT = 27;
 export const DD_EVENT_FOCUS_LOST = 10;
 export const DD_EVENT_MOVED = 11;
 export const DD_EVENT_DROP_FILE = 12;

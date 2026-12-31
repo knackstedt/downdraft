@@ -4,7 +4,7 @@
 // coordinates are CSS px; the backend multiplies by the doc's scale.
 // ============================================================================
 
-import type { OsrDomEvent } from "@downdraft/engine/libraries/blitz-ui/native-osr-ffi";
+import type { AccessKitTreeUpdateJson, OsrDomEvent } from "@downdraft/engine/libraries/blitz-ui/native-osr-ffi";
 
 export type DocMutation =
   | { op: "text"; node?: number; sel?: string; text: string }
@@ -33,7 +33,14 @@ export type DocInputMsg =
   | { kind: "down"; x: number; y: number; button?: "left" | "middle" | "right"; mods?: string[] }
   | { kind: "up"; x: number; y: number; button?: "left" | "middle" | "right"; mods?: string[] }
   | { kind: "wheel"; x: number; y: number; deltaX: number; deltaY: number; mods?: string[] }
-  | { kind: "key"; down: boolean; key: string; code?: string; text?: string; mods?: string[] };
+  | { kind: "key"; down: boolean; key: string; code?: string; text?: string; mods?: string[] }
+  /** Committed text input — IME commit or platform textinput for printable keys. */
+  | { kind: "imeCommit"; text: string }
+  /** Marked/preedit composition text. Cursor positions are UTF-8 byte offsets
+   *  into `text`; omitted/null hides the composition cursor. Empty clears. */
+  | { kind: "imePreedit"; text: string; cursorStart?: number | null; cursorEnd?: number | null }
+  /** Text input was disabled — clear any composition in the focused editable. */
+  | { kind: "imeDisabled" };
 
 /** Pointer subset of DocInputMsg — what UiPanelHandle.sendPointer accepts. */
 export type UiPointerMsg = Extract<DocInputMsg, { kind: "move" | "down" | "up" | "wheel" }>;
@@ -78,6 +85,12 @@ export type UiToWorker =
    *  screen-side consumers (overlays composited above the panel) track the
    *  doc lockstep instead of polling getRect with a roundtrip of lag. */
   | { type: "watchRects"; id: string; sels: string[] }
+  /** Enable/disable AccessKit tree extraction in the backend. Extraction is
+   *  opt-in because it serializes the semantic tree; native hosts enable it
+   *  only while the platform adapter is active (an AT-SPI client is present,
+   *  or UIA/NSAccessibility queries activate the adapter) and disable it
+   *  again on deactivation where the platform reports it. */
+  | { type: "accessibility"; enabled: boolean }
   /** Attach the engine ProfilingSAB — the worker claims a metrics slot so the
    *  devtools perf tab can see it. Best-effort; ignored when profiling is off. */
   | { type: "profilingAttach"; sab: SharedArrayBuffer; workerTag: string; layout?: { maxSlots: number; iopsRingCap: number; warningRingCap: number; stringTableCap: number } }
@@ -105,7 +118,7 @@ export type UiToWorker =
 
 /** Backend → host */
 export type WorkerToUi =
-  | { type: "ready"; caps?: { incrementalDom?: boolean; caretRect?: boolean } }
+  | { type: "ready"; caps?: { incrementalDom?: boolean; caretRect?: boolean; accessibility?: boolean; ime?: boolean } }
   /**
    * A frame is ready. Three shapes:
    *  - pixel-carrying (`pixels` present): `w*h*4` tightly-packed RGBA bytes to
@@ -144,6 +157,10 @@ export type WorkerToUi =
    */
   | { type: "texAck"; id: string; texPtr: number | bigint; bind: number }
   | { type: "events"; id: string; events: OsrDomEvent[] }
+  /** Full serialized AccessKit tree for one document. The backend sends full
+   *  snapshots (not incremental diffs); the host bridge grafts them into the
+   *  window tree and lets the platform adapter/consumer compute deltas. */
+  | { type: "a11y"; id: string; tree: AccessKitTreeUpdateJson }
   /** Streamed rects for watchRects selectors — emitted right after a frame
    *  so positions always describe the raster just presented. Doc CSS px;
    *  null = no match (also "not present" for presence watches). */

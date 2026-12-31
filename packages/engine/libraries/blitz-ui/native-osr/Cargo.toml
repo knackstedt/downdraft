@@ -13,12 +13,17 @@ crate-type = ["cdylib"]
 [dependencies]
 downdraft-native-log = { path = "../../../../../native-shared/logging" }
 blitz-html = { git = "https://github.com/DioxusLabs/blitz", rev = "92b11f1bd8ab7975411328b0406a95a09445b4e7" }
-blitz-dom = { git = "https://github.com/DioxusLabs/blitz", rev = "92b11f1bd8ab7975411328b0406a95a09445b4e7", default-features = false, features = ["woff"] }
+blitz-dom = { git = "https://github.com/DioxusLabs/blitz", rev = "92b11f1bd8ab7975411328b0406a95a09445b4e7", default-features = false, features = ["woff", "accessibility"] }
 blitz-traits = { git = "https://github.com/DioxusLabs/blitz", rev = "92b11f1bd8ab7975411328b0406a95a09445b4e7" }
+# AccessKit serialization for the accessibility-tree FFI. This direct dep
+# intentionally unifies with blitz-dom's accesskit 0.25 pin; serde is how the
+# TreeUpdate crosses the cdylib boundary as JSON.
+accesskit = { version = "0.25", features = ["serde"] }
+serde_json = "1"
 # scrollbars: painted overlay thumbs on scroll containers + thumb drag/hover
 # hit-testing (pulls blitz-dom/scrollbars transitively). No custom-widget:
-# OSR docs never embed widget nodes, and the feature transitively enables
-# blitz-dom/accessibility (+accesskit) the OSR path never uses.
+# OSR docs never embed widget nodes. accessibility is enabled directly on
+# blitz-dom above; custom-widget would only add unused embedding support.
 blitz-paint = { git = "https://github.com/DioxusLabs/blitz", rev = "92b11f1bd8ab7975411328b0406a95a09445b4e7", features = ["scrollbars"] }
 # Same rev blitz-dom resolves to — needed to name taffy::Display for the
 # display:none check in dd_osr_node_rect.

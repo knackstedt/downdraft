@@ -3,14 +3,15 @@ import { createAppMcp, downdraft, jsonResult, type AppContext, type AppModule } 
 import type { AppMenuBackend, AppMenuModel } from "@downdraft/engine/app/shared/types";
 import { bindKit, kitStyleTag, menuBar } from "@downdraft/engine/libraries/html-ui-kit";
 import { createHtmlUi } from "@downdraft/engine/modules/html-ui";
-import { AppWindow } from "@downdraft/platform-native";
+import { AppWindow, DocumentWindowManager } from "@downdraft/platform-native";
 
-// Desktop Demo — the reference desktop-app fixture. Exercises the whole
-// desktop surface in one window: menu model (native or in-window kit
-// fallback), tray toggle, dialogs (DD_DIALOGS_MOCK-aware), notifications,
-// theme readout, close veto, second-instance record, settings roundtrip,
-// and a damage-driven render loop with pump counters the e2e spec uses to
-// assert idle CPU stays near zero.
+// Desktop Demo — the reference desktop-app fixture. Exercises the desktop
+// surface end-to-end: menu model (native or in-window kit fallback), tray
+// toggle, dialogs (DD_DIALOGS_MOCK-aware), notifications, theme readout,
+// close veto, second-instance + launch-input records, settings roundtrip,
+// shell badge/progress calls, hotkey capability probing, secondary document
+// windows, and a damage-driven render loop with pump counters the e2e spec
+// uses to assert idle CPU stays near zero.
 //
 // The e2e spec (tests/e2e/desktop-demo-smoke.spec.ts) reads state through
 // the MCP tools declared below — every demo mutation lands in `demoState`
@@ -54,6 +55,8 @@ let theme = "unknown";
 let inWindowBar = false;
 
 const secondInstanceLog: { argv: string[]; cwd: string }[] = [];
+const launchInputsLog: unknown[] = [];
+let documentManager: DocumentWindowManager | undefined;
 const demoState = {
   vetoArmed: false,
   trayCreated: false,
@@ -61,6 +64,8 @@ const demoState = {
   lastDialog: null as unknown,
   lastNotification: null as string | null,
   lastMenuAction: null as string | null,
+  shellResult: null as unknown,
+  hotkeyProbe: null as unknown,
 };
 
 // The native entry's onCloseRequest consults this flag — armed means the
@@ -183,6 +188,20 @@ export const appModule: AppModule = {
       secondInstanceLog.push({ argv: argv.slice(), cwd });
       refresh?.();
     });
+    downdraft.onLaunchInputs?.((data) => {
+      launchInputsLog.push({
+        inputs: data.inputs.map((input) => ({ ...input })),
+        secondInstance: data.secondInstance,
+      });
+      refresh?.();
+    });
+    // Exercise the document-window lifecycle without coupling this fixture's
+    // visible main window to document-close semantics. The hidden-anchor /
+    // quit-on-last-document behavior is covered by document-windows.spec.
+    documentManager ??= new DocumentWindowManager({
+      quitOnLastWindow: false,
+      hidePrimaryAnchor: false,
+    });
 
     let refresh: (() => void) | undefined;
 
@@ -243,6 +262,14 @@ export const appModule: AppModule = {
     );
   },
 
+  onDispose() {
+    if (documentManager) {
+      for (const win of documentManager.list()) {
+        try { win.close(); } catch { /* teardown best-effort */ }
+      }
+    }
+  },
+
   mcp: (ctx) =>
     createAppMcp({
       appId: "downdraft-desktop-demo",
@@ -259,6 +286,8 @@ export const appModule: AppModule = {
             jsonResult({
               ...demoState,
               secondInstanceLog: secondInstanceLog.map((s) => ({ ...s })),
+              launchInputsLog: launchInputsLog.map((s) => structuredClone(s)),
+              documentWindowIds: documentManager?.list().map((w) => w.id) ?? [],
               menuBackend,
               theme,
               windowClosed: appWindow?.closed ?? true,
@@ -298,6 +327,75 @@ export const appModule: AppModule = {
             inputSchema: { type: "object", properties: {} },
           },
           handler: () => jsonResult({ trayCreated: toggleTray(), trayBackend: !!downdraft.tray }),
+        },
+        {
+          def: {
+            name: "demo_document_window",
+            description: "Open or close secondary document windows (action=open|close|closeAll).",
+            inputSchema: {
+              type: "object",
+              properties: { action: { type: "string", enum: ["open", "close", "closeAll"] } },
+              required: ["action"],
+            },
+          },
+          handler: (p) => {
+            if (!documentManager) return jsonResult({ error: "document manager unavailable", count: 0, ids: [] });
+            if (p.action === "open") {
+              documentManager.open({
+                title: `Document ${documentManager.count + 1}`,
+                width: 420,
+                height: 300,
+                hidden: process.env.DOWNDRAFT_HEADLESS === "1",
+              });
+            } else if (p.action === "close") {
+              documentManager.list().at(-1)?.close();
+            } else {
+              for (const win of documentManager.list()) win.close();
+            }
+            return jsonResult({
+              count: documentManager.count,
+              ids: documentManager.list().map((w) => w.id),
+            });
+          },
+        },
+        {
+          def: {
+            name: "demo_shell_integration",
+            description: "Exercise badge/progress APIs, then clear them (action=badge|progress|clear).",
+            inputSchema: {
+              type: "object",
+              properties: { action: { type: "string", enum: ["badge", "progress", "clear"] } },
+              required: ["action"],
+            },
+          },
+          handler: (p) => {
+            if (p.action === "badge") {
+              demoState.shellResult = { action: "badge", result: downdraft.setBadgeCount?.(3) ?? null };
+            } else if (p.action === "progress") {
+              demoState.shellResult = { action: "progress", result: downdraft.setTaskbarProgress?.(0.42, "normal") ?? null };
+            } else {
+              demoState.shellResult = {
+                action: "clear",
+                badge: downdraft.setBadgeCount?.(null) ?? null,
+                progress: downdraft.setTaskbarProgress?.(null) ?? null,
+              };
+            }
+            return jsonResult(demoState.shellResult);
+          },
+        },
+        {
+          def: {
+            name: "demo_hotkey_probe",
+            description: "Report global-hotkey backend availability without binding a chord (portal-safe).",
+            inputSchema: { type: "object", properties: {} },
+          },
+          handler: () => {
+            demoState.hotkeyProbe = {
+              apiPresent: typeof downdraft.registerGlobalHotkey === "function",
+              supported: downdraft.globalHotkeySupported?.() ?? false,
+            };
+            return jsonResult(demoState.hotkeyProbe);
+          },
         },
         {
           def: {

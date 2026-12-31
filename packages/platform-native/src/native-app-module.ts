@@ -69,6 +69,13 @@ export interface RunNativeAppModuleOptions {
   /** Window size (default 1280x720). */
   width?: number;
   height?: number;
+  /** Create the primary window invisible. Document-style apps use this with
+   *  `skipTaskbar` so the process-special primary can act as a hidden
+   *  lifecycle anchor while DocumentWindowManager owns visible windows. */
+  hidden?: boolean;
+  /** Omit the primary window from taskbar/dock window lists where the WM
+   *  supports utility/ownerless windows. Usually paired with `hidden`. */
+  skipTaskbar?: boolean;
   /** Request window activation on launch. Default: true for packaged apps
    *  (a launched app wants focus), false under `draft dev` — dev-shell
    *  restarts must not steal focus while the user is typing elsewhere. */
@@ -150,6 +157,8 @@ export async function runNativeAppModule<Sim extends SimWorker, R extends AppRen
         title: opts.title,
         width: opts.width ?? 1280,
         height: opts.height ?? 720,
+        hidden: opts.hidden,
+        skipTaskbar: opts.skipTaskbar,
         // Packaged launches ask for focus; dev runs don't steal it.
         focused: opts.focused ?? isPackaged(),
         // Desktop identity — without it every dev-run window maps with no
@@ -192,7 +201,13 @@ export async function runNativeAppModule<Sim extends SimWorker, R extends AppRen
     opts.focusOnSecondInstance === false
       ? null
       : () => {
-          try { window.setWindowVisible(true); } catch { /* window may be gone */ }
+          // A deliberately hidden primary is a lifecycle anchor (document
+          // apps) or headless surface — revealing it would show an empty
+          // non-document window. Visible primary windows still unhide for
+          // tray/background apps.
+          if (opts.hidden !== true) {
+            try { window.setWindowVisible(true); } catch { /* window may be gone */ }
+          }
           try { window.requestFocus(); } catch { /* no-op */ }
         },
   );

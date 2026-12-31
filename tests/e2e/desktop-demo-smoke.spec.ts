@@ -28,6 +28,8 @@ const APP = "desktop-demo";
 const appDir = resolve(import.meta.dir, "..", "..", "dev", "apps", APP);
 const entry = join(appDir, "src", "native-entry.ts");
 const SECOND_INSTANCE_MARKER = "--dd-e2e-second-instance";
+const SECOND_INSTANCE_URL = "dd-demo-e2e:open?source=e2e";
+const SECOND_INSTANCE_FILE = "scene.ddscene";
 
 let app: AppProcess;
 
@@ -60,7 +62,7 @@ describe.skipIf(!appAvailable(APP))("desktop-demo", () => {
 
     it("exposes the demo MCP tools", async () => {
         const names = (await app.mcpClient.listTools()).map((t) => t.name);
-        ["demo_state", "demo_request_close", "demo_set_veto", "demo_tray", "demo_pump_stats", "demo_dialog", "demo_settings"].forEach((t) => {
+        ["demo_state", "demo_request_close", "demo_set_veto", "demo_tray", "demo_document_window", "demo_shell_integration", "demo_hotkey_probe", "demo_pump_stats", "demo_dialog", "demo_settings"].forEach((t) => {
             expect(names).toContain(t);
         });
     });
@@ -105,8 +107,38 @@ describe.skipIf(!appAvailable(APP))("desktop-demo", () => {
         }
     });
 
+    it("opens and closes secondary document windows", async () => {
+        const open1 = parseJsonContent(await app.mcpClient.callTool("demo_document_window", { action: "open" }));
+        const open2 = parseJsonContent(await app.mcpClient.callTool("demo_document_window", { action: "open" }));
+        expect(open2.count).toBe(2);
+        expect(open2.ids.length).toBe(2);
+        expect(open2.ids[0]).not.toBe(open2.ids[1]);
+
+        const closedOne = parseJsonContent(await app.mcpClient.callTool("demo_document_window", { action: "close" }));
+        expect(closedOne.count).toBe(1);
+        const closedAll = parseJsonContent(await app.mcpClient.callTool("demo_document_window", { action: "closeAll" }));
+        expect(closedAll.count).toBe(0);
+        expect((await demoState()).documentWindowIds).toEqual([]);
+    });
+
+    it("exercises badge/progress APIs without throwing", async () => {
+        const badge = parseJsonContent(await app.mcpClient.callTool("demo_shell_integration", { action: "badge" }));
+        expect([true, false, null]).toContain(badge.result);
+        const progress = parseJsonContent(await app.mcpClient.callTool("demo_shell_integration", { action: "progress" }));
+        expect([true, false, null]).toContain(progress.result);
+        const clear = parseJsonContent(await app.mcpClient.callTool("demo_shell_integration", { action: "clear" }));
+        expect([true, false, null]).toContain(clear.badge);
+        expect([true, false, null]).toContain(clear.progress);
+    });
+
+    it("reports global-hotkey backend availability", async () => {
+        const probe = parseJsonContent(await app.mcpClient.callTool("demo_hotkey_probe", {}));
+        expect(probe.apiPresent).toBe(true);
+        expect(probe.supported).toBe(true);
+    });
+
     it("forwards a second instance's argv to the primary", async () => {
-        const child = spawn("bun", ["--conditions=downdraft-source", entry, SECOND_INSTANCE_MARKER], {
+        const child = spawn("bun", ["--conditions=downdraft-source", entry, SECOND_INSTANCE_MARKER, SECOND_INSTANCE_URL, SECOND_INSTANCE_FILE], {
             cwd: appDir,
             env: { ...process.env, DOWNDRAFT_DETERMINISTIC: "" },
             stdio: ["ignore", "pipe", "pipe"],
@@ -126,6 +158,18 @@ describe.skipIf(!appAvailable(APP))("desktop-demo", () => {
             await sleep(250);
         }
         expect(log.some((e) => e.argv.includes(SECOND_INSTANCE_MARKER))).toBe(true);
+
+        // The same forwarded argv is classified as deep-link/file-open input.
+        const inputsLog = (await demoState()).launchInputsLog;
+        const forwarded = inputsLog.find((e: any) => e.secondInstance === true);
+        expect(forwarded).toBeTruthy();
+        expect(forwarded.inputs).toContainEqual({
+            type: "url",
+            raw: SECOND_INSTANCE_URL,
+            url: SECOND_INSTANCE_URL,
+            scheme: "dd-demo-e2e",
+        });
+        expect(forwarded.inputs.some((input: any) => input.type === "file" && input.path.endsWith(SECOND_INSTANCE_FILE))).toBe(true);
     }, 45_000);
 
     it("parks the event pump when idle (damageOnly)", async () => {

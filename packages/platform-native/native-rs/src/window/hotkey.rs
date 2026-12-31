@@ -1,9 +1,12 @@
-//! Global hotkeys — X11 XGrabKey on the root window over a dedicated
-//! connection + pump thread, pushing Ev::Hotkey into the shared event
-//! queue. Wayland has no passive-grab equivalent (portal territory); the
-//! FFI fails cleanly there and on non-Linux builds.
+//! Global hotkeys. Linux/X11 uses XGrabKey on the root window over a
+//! dedicated connection; Wayland uses the XDG GlobalShortcuts portal;
+//! Windows/macOS use native hotkey registrations through the global-hotkey
+//! crate. Every backend reports activations as Ev::Hotkey on the shared
+//! event queue.
 
+use std::ffi::{c_char, CStr};
 use std::sync::atomic::{AtomicI32, Ordering};
+#[cfg(target_os = "linux")]
 use std::sync::{Mutex, OnceLock};
 
 // Key modifier mask bits mirror XCB (Shift=1, Lock=2, Control=4,
@@ -133,11 +136,22 @@ mod x11 {
                                     ok = false;
                                 }
                             }
-                            dispatch.insert((kc, mods), id);
                         }
                     }
                     if ok {
+                        for &kc in &keycodes {
+                            dispatch.insert((kc, mods), id);
+                        }
                         grabs.insert(id, (keycodes, mods));
+                    } else {
+                        // Never leave a partial lock-variant grab behind after
+                        // a conflict/error — without bookkeeping it would leak
+                        // for the rest of the session.
+                        for &kc in &keycodes {
+                            for extra in VARIANTS {
+                                let _ = conn.ungrab_key(kc, root, ModMask::from(mods | extra));
+                            }
+                        }
                     }
                     let _ = conn.flush();
                     let _ = reply.send(if ok { 0 } else { -1 });
@@ -198,6 +212,220 @@ mod x11 {
     }
 }
 
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+mod native_hotkey {
+    use super::super::events::{push, Ev};
+    use global_hotkey::hotkey::HotKey;
+    #[cfg(target_os = "macos")]
+    use global_hotkey::GlobalHotKeyManager;
+    use global_hotkey::{GlobalHotKeyEvent, HotKeyState};
+    use muda::accelerator::Accelerator;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    #[cfg(target_os = "windows")]
+    use std::sync::mpsc::channel;
+    use std::sync::Mutex;
+    #[cfg(target_os = "macos")]
+    use std::sync::OnceLock;
+    use std::thread;
+    #[cfg(target_os = "windows")]
+    use std::time::Duration;
+
+    static LIVE: Mutex<Vec<(i32, HotKey)>> = Mutex::new(Vec::new());
+    static FORWARDER_STARTED: AtomicBool = AtomicBool::new(false);
+
+    /// Parse the Electron-style accelerator using muda's physical-key parser.
+    /// The returned id is DownDraft's registration id, not global-hotkey's
+    /// chord-derived id — duplicate chords remain distinguishable in Ev::Hotkey.
+    pub fn parse(accelerator: &str, id: i32) -> Option<HotKey> {
+        let parsed = accelerator.parse::<Accelerator>().ok()?;
+        let mut hotkey = HotKey::new(Some(parsed.modifiers()), parsed.key());
+        hotkey.id = id as u32;
+        Some(hotkey)
+    }
+
+    pub fn ensure_event_forwarder() {
+        if FORWARDER_STARTED.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let spawned = thread::Builder::new()
+            .name("hotkey-events".into())
+            .spawn(|| loop {
+                let Ok(event) = GlobalHotKeyEvent::receiver().recv() else {
+                    return;
+                };
+                if event.state == HotKeyState::Pressed {
+                    push(
+                        0,
+                        Ev::Hotkey {
+                            id: event.id as i32,
+                        },
+                    );
+                }
+            })
+            .is_ok();
+        if !spawned {
+            FORWARDER_STARTED.store(false, Ordering::SeqCst);
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    pub(crate) mod windows_impl {
+        use super::*;
+        use global_hotkey::GlobalHotKeyManager;
+        use std::cell::RefCell;
+
+        thread_local! {
+            // The manager's hidden window is thread-affine. It is created lazily
+            // on the winit pump thread through LoopCmd, so WM_HOTKEY messages are
+            // dispatched by the same OS message loop winit already runs.
+            static MANAGER: RefCell<Option<GlobalHotKeyManager>> = RefCell::new(None);
+        }
+
+        pub fn register_on_loop(hotkey: HotKey) -> i32 {
+            MANAGER.with(|cell| {
+                let mut slot = cell.borrow_mut();
+                if slot.is_none() {
+                    *slot = GlobalHotKeyManager::new().ok();
+                }
+                match slot.as_ref().map(|manager| manager.register(hotkey)) {
+                    Some(Ok(())) => 0,
+                    Some(Err(err)) => {
+                        downdraft_native_log::dd_log!(
+                            warn,
+                            "hotkey",
+                            "Windows RegisterHotKey failed for {hotkey}: {err}"
+                        );
+                        -2
+                    }
+                    None => -1,
+                }
+            })
+        }
+
+        pub fn unregister_on_loop(hotkey: HotKey) -> i32 {
+            MANAGER.with(|cell| {
+                let slot = cell.borrow();
+                match slot.as_ref().map(|manager| manager.unregister(hotkey)) {
+                    Some(Ok(())) => 0,
+                    Some(Err(err)) => {
+                        downdraft_native_log::dd_log!(
+                            warn,
+                            "hotkey",
+                            "Windows UnregisterHotKey failed for {hotkey}: {err}"
+                        );
+                        -2
+                    }
+                    None => -1,
+                }
+            })
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    pub fn register(accelerator: &str, id: i32) -> i32 {
+        let Some(hotkey) = parse(accelerator, id) else {
+            return -2;
+        };
+        ensure_event_forwarder();
+        if !super::super::ensure_pump() {
+            return -1;
+        }
+        let (reply, rx) = channel();
+        if !super::super::post_loop_cmd(super::super::LoopCmd::HotkeyRegister { hotkey, reply }) {
+            return -1;
+        }
+        if rx.recv_timeout(Duration::from_secs(2)) != Ok(0) {
+            return -2;
+        }
+        let mut live = LIVE.lock().unwrap();
+        live.retain(|(existing, _)| *existing != id);
+        live.push((id, hotkey));
+        id
+    }
+
+    #[cfg(target_os = "windows")]
+    pub fn unregister(id: i32) -> i32 {
+        let hotkey = {
+            let mut live = LIVE.lock().unwrap();
+            let Some(pos) = live.iter().position(|(existing, _)| *existing == id) else {
+                return 0;
+            };
+            live.remove(pos).1
+        };
+        let (reply, rx) = channel();
+        if !super::super::post_loop_cmd(super::super::LoopCmd::HotkeyUnregister { hotkey, reply }) {
+            return -1;
+        }
+        rx.recv_timeout(Duration::from_secs(2)).unwrap_or(-1)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn manager() -> Option<&'static GlobalHotKeyManager> {
+        static MANAGER: OnceLock<Option<GlobalHotKeyManager>> = OnceLock::new();
+        MANAGER
+            .get_or_init(|| GlobalHotKeyManager::new().ok())
+            .as_ref()
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn register(accelerator: &str, id: i32) -> i32 {
+        let Some(hotkey) = parse(accelerator, id) else {
+            return -2;
+        };
+        let Some(manager) = manager() else {
+            return -1;
+        };
+        ensure_event_forwarder();
+        match manager.register(hotkey) {
+            Ok(()) => {
+                let mut live = LIVE.lock().unwrap();
+                live.retain(|(existing, _)| *existing != id);
+                live.push((id, hotkey));
+                id
+            }
+            Err(err) => {
+                downdraft_native_log::dd_log!(
+                    warn,
+                    "hotkey",
+                    "macOS RegisterEventHotKey failed for {hotkey}: {err}"
+                );
+                -2
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn unregister(id: i32) -> i32 {
+        let hotkey = {
+            let mut live = LIVE.lock().unwrap();
+            let Some(pos) = live.iter().position(|(existing, _)| *existing == id) else {
+                return 0;
+            };
+            live.remove(pos).1
+        };
+        manager().map_or(-1, |manager| match manager.unregister(hotkey) {
+            Ok(()) => 0,
+            Err(_) => -2,
+        })
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn windows_register_on_loop(
+    hotkey: global_hotkey::hotkey::HotKey,
+    reply: std::sync::mpsc::Sender<i32>,
+) {
+    let _ = reply.send(native_hotkey::windows_impl::register_on_loop(hotkey));
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn windows_unregister_on_loop(
+    hotkey: global_hotkey::hotkey::HotKey,
+    reply: std::sync::mpsc::Sender<i32>,
+) {
+    let _ = reply.send(native_hotkey::windows_impl::unregister_on_loop(hotkey));
+}
+
 #[cfg(target_os = "linux")]
 static MGR: OnceLock<Option<x11::HotkeyMgr>> = OnceLock::new();
 
@@ -207,25 +435,65 @@ fn manager() -> Option<&'static x11::HotkeyMgr> {
 }
 
 static NEXT_ID: AtomicI32 = AtomicI32::new(1);
-/// Tracks live grab ids so ungrab is a safe no-op on unknown ids.
+/// Tracks live X11 grab ids so ungrab is a safe no-op on unknown ids.
+#[cfg(target_os = "linux")]
 static LIVE: Mutex<Vec<i32>> = Mutex::new(Vec::new());
 
-/// Grab a global hotkey. `mods` uses the XCB modifier mask layout
-/// (Shift=1, Control=4, Mod1/Alt=8, Mod4/Super=64); `keysym` is the X11
-/// keysym (F1=0xFFBE). Returns a hotkey id >0 on success, <=0 on failure
-/// (no X connection, keycode unresolvable, grab conflict). The id arrives
-/// in Ev::Hotkey events on the shared queue.
+#[cfg(target_os = "linux")]
+fn register_x11(mods: u32, keysym: u32) -> i32 {
+    if keysym == 0 {
+        return -2;
+    }
+    let Some(mgr) = manager() else { return -1 };
+    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    if mgr.grab(mods as u16, keysym, id) == 0 {
+        LIVE.lock().unwrap().push(id);
+        return id;
+    }
+    -2
+}
+
+#[cfg(target_os = "linux")]
+fn unregister_x11(id: i32) -> i32 {
+    let mut live = LIVE.lock().unwrap();
+    let Some(pos) = live.iter().position(|&v| v == id) else {
+        return 0;
+    };
+    live.remove(pos);
+    drop(live);
+    manager().map_or(-1, |m| m.ungrab(id))
+}
+
+#[cfg(target_os = "linux")]
+fn wayland_session() -> bool {
+    let session_type = std::env::var("XDG_SESSION_TYPE")
+        .unwrap_or_default()
+        .to_lowercase();
+    if session_type == "x11" {
+        return false;
+    }
+    session_type == "wayland"
+        || std::env::var_os("WAYLAND_DISPLAY").is_some_and(|value| !value.is_empty())
+}
+
+fn read_cstr(ptr: *const c_char) -> String {
+    if ptr.is_null() {
+        String::new()
+    } else {
+        unsafe { CStr::from_ptr(ptr) }
+            .to_string_lossy()
+            .into_owned()
+    }
+}
+
+/// Legacy X11 grab entrypoint. Kept for ABI compatibility with pre-portal JS;
+/// new code uses dd_hotkey_register so the backend can choose X11, the
+/// Wayland portal, or the platform-native hotkey API.
 #[no_mangle]
 pub extern "C" fn dd_hotkey_grab(mods: u32, keysym: u32) -> i32 {
     #[cfg(target_os = "linux")]
     {
-        let Some(mgr) = manager() else { return -1 };
-        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-        if mgr.grab(mods as u16, keysym, id) == 0 {
-            LIVE.lock().unwrap().push(id);
-            return id;
-        }
-        -2
+        register_x11(mods, keysym)
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -234,22 +502,90 @@ pub extern "C" fn dd_hotkey_grab(mods: u32, keysym: u32) -> i32 {
     }
 }
 
-/// Release a grabbed hotkey id. No-op for unknown ids.
+/// Register an accelerator. JS supplies both parsed forms because physical-key
+/// parsing is platform-shaped: `mods`/`keysym` serve X11, while `xdg_trigger`
+/// is the Freedesktop trigger string used by the Wayland portal. Windows and
+/// macOS parse `accelerator` natively. Returns a positive registration id, or
+/// <=0 for invalid/unsupported/failed registration. Portal registration means
+/// the request was accepted by the background actor; compositor consent and
+/// final binding are inherently asynchronous.
 #[no_mangle]
-pub extern "C" fn dd_hotkey_ungrab(id: i32) -> i32 {
+pub extern "C" fn dd_hotkey_register(
+    accelerator: *const c_char,
+    xdg_trigger: *const c_char,
+    description: *const c_char,
+    mods: u32,
+    keysym: u32,
+) -> i32 {
+    let accelerator = read_cstr(accelerator);
+    let xdg_trigger = read_cstr(xdg_trigger);
+    let description = read_cstr(description);
+    if accelerator.trim().is_empty() {
+        return -2;
+    }
+
     #[cfg(target_os = "linux")]
     {
-        let mut live = LIVE.lock().unwrap();
-        let Some(pos) = live.iter().position(|&v| v == id) else {
-            return 0;
-        };
-        live.remove(pos);
-        drop(live);
-        manager().map_or(-1, |m| m.ungrab(id))
+        if wayland_session() {
+            if xdg_trigger.trim().is_empty() {
+                return -2;
+            }
+            let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+            let description = if description.trim().is_empty() {
+                format!("Application shortcut ({accelerator})")
+            } else {
+                description
+            };
+            return if super::hotkey_portal::register(id, &xdg_trigger, &description) {
+                id
+            } else {
+                -1
+            };
+        }
+        return register_x11(mods, keysym);
     }
-    #[cfg(not(target_os = "linux"))]
+
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    {
+        let _ = (xdg_trigger, description, mods, keysym);
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        return native_hotkey::register(&accelerator, id);
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
+    {
+        let _ = (accelerator, xdg_trigger, description, mods, keysym);
+        -1
+    }
+}
+
+/// Release a hotkey registration. No-op for unknown ids.
+#[no_mangle]
+pub extern "C" fn dd_hotkey_unregister(id: i32) -> i32 {
+    #[cfg(target_os = "linux")]
+    {
+        if super::hotkey_portal::is_live(id) {
+            return if super::hotkey_portal::unregister(id) {
+                0
+            } else {
+                -1
+            };
+        }
+        return unregister_x11(id);
+    }
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    {
+        return native_hotkey::unregister(id);
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
     {
         let _ = id;
         0
     }
+}
+
+/// Legacy unregister alias retained for the pre-portal JS FFI surface.
+#[no_mangle]
+pub extern "C" fn dd_hotkey_ungrab(id: i32) -> i32 {
+    dd_hotkey_unregister(id)
 }

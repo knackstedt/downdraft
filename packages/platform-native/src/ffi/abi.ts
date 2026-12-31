@@ -28,6 +28,7 @@ export const EXPECTED_PLATFORM_ABI = 4;
  * the handshake rather than being duplicated by every consumer. */
 export const EXPECTED_CONTROLLER_ABI = 2;
 export const EXPECTED_SECRETS_ABI = 2;
+export const EXPECTED_ACCESSIBILITY_ABI = 1;
 export const EXPECTED_PHYSICS_ABI = 2;
 export const EXPECTED_OSR_ABI = 2;
 export const EXPECTED_AUDIO_ABI = 2;

@@ -286,6 +286,63 @@ export interface AppSecondInstanceData {
     cwd: string;
 }
 
+/** One launch argument classified as an OS integration input. URLs preserve
+ *  their original string; files are normalized against the launching
+ *  process's cwd (important for second-instance forwarding). */
+export type AppLaunchInput =
+    | { type: "url"; raw: string; url: string; scheme: string }
+    | { type: "file"; raw: string; path: string };
+
+/** Deep-link/file-open launch context. `secondInstance` distinguishes the
+ *  initial process argv from a later forwarded launch. */
+export interface AppLaunchContext {
+    argv: string[];
+    cwd: string;
+    inputs: AppLaunchInput[];
+    secondInstance: boolean;
+}
+
+/** Runtime URL-scheme registration. Registration is per-user where the OS
+ *  supports it; packaged apps should normally prefer declarative installer
+ *  metadata and use this only for dynamic schemes or installer-less builds. */
+export interface AppUrlSchemeRegistration {
+    /** Scheme without "://" (for example "myapp"). */
+    scheme: string;
+    /** User-readable protocol name (Windows registry/Linux desktop entry). */
+    displayName?: string;
+    /** Executable or launcher to invoke. Defaults to the current process's
+     *  best-effort launch command. */
+    executablePath?: string;
+    /** Additional fixed arguments inserted before the launched URL. */
+    arguments?: string[];
+    /** Optional icon path. */
+    iconPath?: string;
+    /** Linux desktop-entry id override (without .desktop). */
+    desktopFileId?: string;
+}
+
+/** Runtime file-association registration. Custom formats may omit mimeType;
+ *  a private `application/x-<extension>` type is then installed on Linux. */
+export interface AppFileTypeRegistration {
+    /** Extension with or without the leading dot (for example ".ddscene"). */
+    extension: string;
+    /** MIME type. Required for well-known types; custom formats default to
+     *  application/x-<extension>. */
+    mimeType?: string;
+    /** User-readable type description. */
+    displayName?: string;
+    /** Windows ProgID / Linux desktop-entry id override. */
+    progid?: string;
+    executablePath?: string;
+    arguments?: string[];
+    iconPath?: string;
+}
+
+/** Taskbar/dock progress state. Linux's Unity launcher API only has a
+ *  single visual state; paused/error are accepted but render as normal
+ *  progress there. */
+export type AppTaskbarProgressState = "none" | "normal" | "indeterminate" | "paused" | "error";
+
 // ---------------------------------------------------------------------------
 // App paths + settings (native host)
 // ---------------------------------------------------------------------------
@@ -535,6 +592,50 @@ export interface HostAPI {
    *  first unless `runNativeAppModule({ focusOnSecondInstance: false })`
    *  opted out. */
   onSecondInstance?(cb: (data: AppSecondInstanceData) => void): () => void;
+
+  /** Initial launch context with URL-scheme and file-open arguments
+   *  classified. Positional arguments that are neither URLs nor path-like
+   *  remain available through `argv` but are not guessed as integration
+   *  inputs. Undefined on hosts without a process-argv integration surface. */
+  getLaunchContext?(): AppLaunchContext;
+  /** Forwarded deep-link/file-open launches after startup. On the native
+   *  host these usually arrive through the single-instance handoff; the
+   *  initial launch is read with getLaunchContext(). */
+  onLaunchInputs?(cb: (data: AppLaunchContext) => void): () => void;
+
+  /** Register/unregister this process as a URL-scheme handler. Best-effort
+   *  per-user integration on Windows and Linux; false on macOS until .app
+   *  packaging exists, on unsupported platforms, or when the OS update fails. */
+  registerUrlScheme?(opts: AppUrlSchemeRegistration): Promise<boolean>;
+  unregisterUrlScheme?(scheme: string): Promise<boolean>;
+  /** Register/unregister this process for a file type. Linux removal cannot
+   *  restore a previously replaced default handler — it removes the entries
+   *  this API owns and leaves the desktop database to pick another default. */
+  registerFileType?(opts: AppFileTypeRegistration): Promise<boolean>;
+  unregisterFileType?(extension: string, progid?: string): Promise<boolean>;
+
+  /** Numeric application badge. Supported on macOS (dock badge) and
+   *  best-effort Linux desktops implementing the Unity launcher DBus API;
+   *  false on Windows, which has no simple numeric badge equivalent. */
+  setBadgeCount?(count: number | null): boolean;
+  /** Taskbar/dock progress in the range 0..1, or null to clear. Windows uses
+   *  ITaskbarList3; Linux uses the Unity launcher API where available. macOS
+   *  has no simple process-wide dock progress API and returns false. */
+  setTaskbarProgress?(progress: number | null, state?: AppTaskbarProgressState): boolean;
+
+  /** Register an Electron-style global accelerator ("CmdOrCtrl+Shift+K").
+   *  Returns an unregister function, or null when parsing/registration fails.
+   *  Wayland uses the XDG GlobalShortcuts portal: compositor consent/binding
+   *  is asynchronous, so a non-null result is not a guarantee the exact chord
+   *  was granted — activations simply do not arrive if it was not. */
+  registerGlobalHotkey?(
+    accelerator: string,
+    callback: () => void,
+    opts?: { description?: string },
+  ): (() => void) | null;
+  /** True when a native global-hotkey FFI backend is present. This reports
+   *  symbol availability, not a compositor permission guarantee. */
+  globalHotkeySupported?(): boolean;
 
   /** Per-app platform directories — settings go in configDir, saves in
    *  dataDir, disposable artifacts in cacheDir. */

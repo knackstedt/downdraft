@@ -45,6 +45,19 @@ export const CRATES = [
     dest: "packages/platform-native/native",
     flatCopy: false,
   },
+  // Optional AccessKit platform adapter (AT-SPI on Linux). Same isolation
+  // rationale as secrets/controller — zbus must never block platform load.
+  {
+    pkg: "downdraft-accessibility",
+    lib: "downdraft_accessibility",
+    dir: "packages/platform-native/native-accessibility",
+    dest: "packages/platform-native/native",
+    flatCopy: false,
+    // AT-SPI/accesskit_unix is Linux-only. Windows UIA and macOS
+    // NSAccessibility instead live inside downdraft_platform because correct
+    // subclassing must happen during window creation.
+    targets: ["linux"],
+  },
   { pkg: "downdraft-physics", lib: "downdraft_physics", dir: "packages/engine/libraries/physics-native/native", dest: "packages/engine/libraries/physics-native/native/dist", flatCopy: true },
 
   { pkg: "downdraft-blitz-osr", lib: "downdraft_blitz_osr", dir: "packages/engine/libraries/blitz-ui/native-osr", dest: "packages/engine/libraries/blitz-ui/native-osr/dist", flatCopy: true },

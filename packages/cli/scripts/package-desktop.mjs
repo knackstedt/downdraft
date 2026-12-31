@@ -49,12 +49,21 @@
 //   build: {
 //     appId, productName, icon, runtime, executableName,
 //     files: [ <paths copied into the appdir> ],
+//     protocols: [ { schemes: ["myapp"] } ],
+//     fileAssociations: [ { ext: "ddscene", name: "Scene",
+//                         mimeType: "application/x-ddscene" } ],
 //     linux:  { target: ["deb","AppImage","flatpak"], category, maintainer,
 //               synopsis, description, icon },
 //     deb:    { section, priority, depends: [] },
 //     flatpak:{ runtime, runtimeVersion, sdk, finishArgs: [] },
 //     rpm:    { license, release, depends: [] }
 //   }
+//
+// protocols/fileAssociations are declarative Linux desktop registrations:
+// the .desktop entry advertises x-scheme-handler/<scheme> and the custom
+// file MIME types, while deb/rpm/flatpak install shared-mime-info glob XML.
+// Windows/macOS have no installer/bundle packaging yet — use the runtime
+// registration API on Windows; macOS integration remains deferred.
 //
 // Formats:
 //   dir      — the staged appdir verbatim (what package-native produces)
@@ -75,6 +84,7 @@ import {
 import { tmpdir } from "node:os";
 import { basename, dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { linuxIntegration, mimePackageXml as buildMimePackageXml, xmlEscape } from "./desktop-integration.mjs";
 import { engineConditions } from "./engine-source.mjs";
 import { platformLibCandidates, resolvePlatLibDir } from "./native-lib-fetch.mjs";
 
@@ -787,27 +797,50 @@ for (const f of (Array.isArray(build.files) ? build.files : []).values()) {
 
 // ── Shared format assets: .desktop + icons + metainfo ──
 
+const desktopIntegration = linuxIntegration(build);
+
+function mimePackageXml() {
+  return buildMimePackageXml(desktopIntegration.files);
+}
+function writeMimePackage(destDir) {
+  const xml = mimePackageXml();
+  if (!xml) return null;
+  mkdirSync(destDir, { recursive: true });
+  const path = join(destDir, `${appId}.xml`);
+  writeFileSync(path, xml);
+  return path;
+}
+
+function desktopValue(value) {
+  // Desktop entries are line-oriented; never let user metadata become extra
+  // keys through embedded newlines.
+  return String(value).replace(/[\r\n]+/g, " ").trim();
+}
+
 function desktopFile(iconName = exeName) {
   return (
     `[Desktop Entry]\n` +
     `Type=Application\n` +
-    `Name=${productName}\n` +
-    `Comment=${synopsis}\n` +
-    `Exec=${exeName}\n` +
-    `Icon=${iconName}\n` +
-    `StartupWMClass=${appId}\n` +
+    `Name=${desktopValue(productName)}\n` +
+    `Comment=${desktopValue(synopsis)}\n` +
+    `Exec=${exeName} %U\n` +
+    `Icon=${desktopValue(iconName)}\n` +
+    `StartupWMClass=${desktopValue(appId)}\n` +
     `Terminal=false\n` +
-    `Categories=${category}\n`);
+    `Categories=${desktopValue(category)}\n` +
+    (desktopIntegration.mimeTypes.length > 0
+      ? `MimeType=${desktopIntegration.mimeTypes.join(";")};\n`
+      : ""));
 }
 
 function metainfoXml() {
   return (
     `<?xml version="1.0" encoding="UTF-8"?>\n` +
     `<component type="desktop-application">\n` +
-    `  <id>${appId}</id>\n` +
-    `  <name>${productName}</name>\n` +
-    `  <summary>${synopsis}</summary>\n` +
-    `  <launchable type="desktop-id">${appId}.desktop</launchable>\n` +
+    `  <id>${xmlEscape(appId)}</id>\n` +
+    `  <name>${xmlEscape(productName)}</name>\n` +
+    `  <summary>${xmlEscape(synopsis)}</summary>\n` +
+    `  <launchable type="desktop-id">${xmlEscape(`${appId}.desktop`)}</launchable>\n` +
     `</component>\n`);
 }
 
@@ -863,6 +896,7 @@ if (formats.includes("deb")) {
   if (iconPath) await iconSet(join(root, "usr/share/icons/hicolor"));
   mkdirSync(join(root, "usr/share/metainfo"), { recursive: true });
   writeFileSync(join(root, "usr/share/metainfo", `${appId}.metainfo.xml`), metainfoXml());
+  writeMimePackage(join(root, "usr/share/mime/packages"));
 
   const sizeKb = parseInt(runOut("du", ["-sk", libDir])?.split("\t")[0] ?? "0", 10);
   const depends = (debCfg.depends ?? ["libc6", "libstdc++6", "libvulkan1"]).join(", ");
@@ -896,6 +930,7 @@ if (formats.includes("appimage")) {
   // the launcher's readlink -f resolves it to the real file at AppDir root.
   symlinkSync(exeName, join(aDir, "AppRun"));
   writeFileSync(join(aDir, `${exeName}.desktop`), desktopFile());
+  writeMimePackage(join(aDir, "usr/share/mime/packages"));
   if (iconPath) {
     copyFileSync(iconPath, join(aDir, `${exeName}.png`));
     symlinkSync(`${exeName}.png`, join(aDir, ".DirIcon"));
@@ -940,6 +975,7 @@ if (formats.includes("flatpak")) {
 
   const desktopFilePath = join(stage, `${appId}.desktop`);
   writeFileSync(desktopFilePath, desktopFile(appId));
+  const mimeStage = writeMimePackage(join(stage, "mime"));
   // Flatpak only exports icons whose basename matches the app-id.
   const iconStage = join(stage, `${appId}.png`);
   if (iconPath) copyFileSync(iconPath, iconStage);
@@ -967,6 +1003,7 @@ if (formats.includes("flatpak")) {
       "sources": [
         { "type": "dir", "path": appdir, "dest": "appdir" },
         { "type": "file", "path": desktopFilePath },
+        ...(mimeStage ? [{ "type": "file", "path": mimeStage }] : []),
         ...(iconPath ? [{ "type": "file", "path": iconStage }] : []),
       ],
       "build-commands": [
@@ -974,6 +1011,7 @@ if (formats.includes("flatpak")) {
         `cp -a appdir/. /app/lib/${exeName}/`,
         `ln -s /app/lib/${exeName}/${exeName} /app/bin/${exeName}`,
         `install -Dm644 ${basename(desktopFilePath)} /app/share/applications/${appId}.desktop`,
+        ...(mimeStage ? [`install -Dm644 ${basename(mimeStage)} /app/share/mime/packages/${appId}.xml`] : []),
         ...(iconPath ? [`install -Dm644 ${appId}.png /app/share/icons/hicolor/256x256/apps/${appId}.png`] : []),
       ],
     }],
@@ -1017,6 +1055,8 @@ if (formats.includes("rpm")) {
   cpSync(appdir, join(payload, "appdir"), { recursive: true, verbatimSymlinks: true });
   writeFileSync(join(payload, `${appId}.desktop`), desktopFile());
   writeFileSync(join(payload, `${appId}.metainfo.xml`), metainfoXml());
+  const rpmMimePackage = mimePackageXml();
+  if (rpmMimePackage) writeFileSync(join(payload, `${appId}.xml`), rpmMimePackage);
   if (iconPath) await iconSet(join(payload, "hicolor"));
   run("tar", ["-czf", join(topdir, "SOURCES", `${exeName}-${rpmVersion}.tar.gz`), "-C", stage, "payload"]);
 
@@ -1042,17 +1082,20 @@ if (formats.includes("rpm")) {
     `\n%build\n# prebuilt binary — nothing to compile\n` +
     `\n%install\n` +
     `mkdir -p %{buildroot}/usr/lib/%{name} %{buildroot}/usr/bin %{buildroot}%{_datadir}/applications %{buildroot}%{_datadir}/metainfo` +
+    (rpmMimePackage ? ` %{buildroot}%{_datadir}/mime/packages` : "") +
     (iconPath ? ` %{buildroot}%{_datadir}/icons\n` : "\n") +
     `cp -a appdir/. %{buildroot}/usr/lib/%{name}/\n` +
     `ln -s ../lib/%{name}/%{name} %{buildroot}/usr/bin/%{name}\n` +
     `install -Dm644 ${appId}.desktop %{buildroot}%{_datadir}/applications/${appId}.desktop\n` +
     `install -Dm644 ${appId}.metainfo.xml %{buildroot}%{_datadir}/metainfo/${appId}.metainfo.xml\n` +
+    (rpmMimePackage ? `install -Dm644 ${appId}.xml %{buildroot}%{_datadir}/mime/packages/${appId}.xml\n` : "") +
     (iconPath ? `cp -a hicolor %{buildroot}%{_datadir}/icons/\n` : "") +
     `\n%files\n` +
     `/usr/lib/%{name}\n` +
     `/usr/bin/%{name}\n` +
     `%{_datadir}/applications/${appId}.desktop\n` +
     `%{_datadir}/metainfo/${appId}.metainfo.xml\n` +
+    (rpmMimePackage ? `%{_datadir}/mime/packages/${appId}.xml\n` : "") +
     (iconPath ? `%{_datadir}/icons/hicolor/*/apps/%{name}.png\n` : ""));
 
   run("rpmbuild", ["-bb", "--define", `_topdir ${topdir}`, join(topdir, "SPECS", `${exeName}.spec`)]);

@@ -18,6 +18,9 @@ members = [
     # Optional OS keychain backend (keyring). Separate cdylib — zbus/dbus on
     # Linux must not become a load-time dep of downdraft_platform.
     "packages/platform-native/native-secrets",
+    # Optional AccessKit/AT-SPI backend. Separate cdylib — accesskit_unix's
+    # zbus/executor stack must not become a core platform dependency.
+    "packages/platform-native/native-accessibility",
     "packages/engine/libraries/physics-native/native",
     "packages/engine/libraries/blitz-ui/native",
     "packages/engine/libraries/blitz-ui/native-osr",
@@ -111,7 +114,10 @@ vello_encoding = { path = "vendor/vello_encoding" }
 # width and a later PerformLayout cache hit leaves paint using the stale
 # measure-time line layout (visible as centered button text rendering
 # left-aligned until a hover forces a restyle). Also restores
-# Node::unrounded_absolute_position for the OSR damage/hit-test paths.
+# Node::unrounded_absolute_position for the OSR damage/hit-test paths,
+# extends the upstream AccessKit extraction with OSR geometry/state/actions,
+# and annotates parley text brushes with their originating DOM text node so
+# accessibility can report text-run bounds without changing hit targeting.
 blitz-dom = { path = "vendor/blitz-dom" }
 
 # Vendored blitz-paint 0.3.0-beta.4 — region-raster support for the html-ui

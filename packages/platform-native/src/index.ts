@@ -16,10 +16,13 @@
 
 export { installAssetGlob, nativeGlob } from "./assets/native-assets";
 export { createNativeBridge, type NativeBridgeOptions } from "./bridge/native-bridge";
+export { parseLaunchInputs } from "./bridge/launch-inputs";
+export { createOsIntegration, type OsIntegration } from "./bridge/os-integration";
+export { ShellIntegration, type ShellIntegrationOptions } from "./bridge/shell-integration";
 export { createNativeMvBridge, type NativeFsTreeEntry, type NativeMvBridge, type NativeMvBridgeOptions } from "./bridge/native-fs-bridge";
 export { resolveNativeUserDataDir } from "./bridge/user-data-dir";
 export { VirtualCanvas, VirtualCanvasContext } from "./compat/virtual-canvas-context";
-export { assertNativeAbi, assertPlatformAbi, EXPECTED_AUDIO_ABI, EXPECTED_CONTROLLER_ABI, EXPECTED_OSR_ABI, EXPECTED_PHYSICS_ABI, EXPECTED_PLATFORM_ABI, EXPECTED_SECRETS_ABI, EXPECTED_WEBUI_ABI, formatNativeLibraryError, isNativeAbiError, NativeAbiError, probeNativeAbi, type NativeAbiProbe, type NativeAbiStatus } from "./ffi/abi";
+export { assertNativeAbi, assertPlatformAbi, EXPECTED_ACCESSIBILITY_ABI, EXPECTED_AUDIO_ABI, EXPECTED_CONTROLLER_ABI, EXPECTED_OSR_ABI, EXPECTED_PHYSICS_ABI, EXPECTED_PLATFORM_ABI, EXPECTED_SECRETS_ABI, EXPECTED_WEBUI_ABI, formatNativeLibraryError, isNativeAbiError, NativeAbiError, probeNativeAbi, type NativeAbiProbe, type NativeAbiStatus } from "./ffi/abi";
 export { dlopen, ptr, readMappedRange, type CFunction } from "./ffi/ffi-adapter";
 export { findShimLibrary, libFileName, PLATFORM_DIR, resolveNativeLibrary, resolvePlatformLibrary, resolveShimLibrary, RUST_TRIPLE } from "./ffi/lib-paths";
 export { acquireAdapterAndDevice, type AcquiredGpu, type AcquireGpuOptions } from "./gpu/adapter-boot";
@@ -40,10 +43,12 @@ export { runNativeAppModule, type RunNativeAppModuleOptions } from "./native-app
 export { createNativeHost, type NativeHostConfig, type NativeHostContext } from "./native-host";
 export { installRestartHook, requestAppRestart, type RestartHookOptions } from "./native-restart";
 export { captureScreenshot, encodePNG, paddedReadbackToRGBA } from "./screenshot/screenshot";
+export { createNativeAccessibilityAdapter, type NativeAccessibilityAdapter } from "./accessibility/index";
 export { initNativeSecrets, type SecretsStore } from "./secrets/index";
 export { createHostServices, scopeServicesForPlugin, type HostServices, type HostServicesApi, type HostServicesOptions } from "./services/host-services";
 export { AppWindow, type AppWindowOptions, type CloseRequestHandler } from "./window/app-window";
-export { globalHotkeySupported, keysymFor, parseAccelerator, registerGlobalHotkey } from "./window/global-hotkeys";
+export { DocumentWindowManager, type DocumentWindowManagerOptions, type DocumentWindowOptions } from "./window/document-windows";
+export { globalHotkeySupported, keysymFor, parseAccelerator, registerGlobalHotkey, xdgTriggerFor, type GlobalHotkeyOptions } from "./window/global-hotkeys";
 export { NativeCanvasContext, NativeSurface } from "./window/native-surface";
 export { NativeWindow, type NativeWindowConfig } from "./window/native-window";
 

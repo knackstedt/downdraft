@@ -124,6 +124,11 @@ interface DocState {
   /** Set after input/mutations that may have moved the caret; the pump
    *  emits a caret-only message when no frame carried the new geometry. */
   caretCheck: boolean;
+  /** Set when DOM/focus/geometry state may have changed; drained once per
+   *  pump by the accessibility extractor. */
+  a11yDirty: boolean;
+  /** JSON key of the last emitted accessibility tree (dedupe). */
+  a11yLast: string;
 }
 
 // Bound-buffer header (u32 indices) — mirrors BoundBuf layout in lib.rs.
@@ -197,6 +202,27 @@ export function createDocCore(emit: (m: WorkerToUi) => void, gpuHooks?: DocGpuHo
    *  Cleared permanently on the first non-zero render result: ABI drift
    *  and init failures don't heal within a session. */
   let velloRender: DocVelloRender | null = null;
+
+  /** Accessibility extraction is opt-in from the host. Native hosts turn it
+   *  on when a platform adapter exists; browser/test/local hosts leave it off
+   *  so idle docs don't pay a full semantic-tree serialization every pump. */
+  let a11yEnabled = false;
+
+  /** Extract and emit a doc's full AccessKit snapshot when it changed. The
+   *  cdylib has already serialized the tree once; stringify here is the
+   *  semantic dedupe key (property order is stable because it originates in
+   *  one serde JSON document). Node array order can vary with HashMap
+   *  iteration, which may cause rare extra snapshots but never lost ones. */
+  function emitA11yIfChanged(id: string, s: DocState): void {
+    if (!a11yEnabled || !s.a11yDirty) return;
+    s.a11yDirty = false;
+    const tree = s.doc.accessibilityTree();
+    if (!tree) return;
+    const key = JSON.stringify(tree);
+    if (key === s.a11yLast) return;
+    s.a11yLast = key;
+    emit({ type: "a11y", id, tree });
+  }
 
   /** Drop a bound texture alias. The host's texture lifetime is independent,
    *  so texAck is purely bookkeeping that lets it repost a bind — destroy
@@ -417,7 +443,10 @@ export function createDocCore(emit: (m: WorkerToUi) => void, gpuHooks?: DocGpuHo
         s.caretCheck = true;
       }
       const events = s.doc.pollEvents();
-      if (events.length) emit({ type: "events", id, events });
+      if (events.length) {
+        s.a11yDirty = true;
+        emit({ type: "events", id, events });
+      }
       if (!s.doc.pending()) { emitCaretIfChanged(id, s); continue; }
       anyPending = true;
       if (s.maxFps > 0 && now - s.lastFrame < 1000 / s.maxFps) { emitCaretIfChanged(id, s); continue; }
@@ -515,6 +544,14 @@ export function createDocCore(emit: (m: WorkerToUi) => void, gpuHooks?: DocGpuHo
       }
       emitCaretIfChanged(id, s);
     }
+    if (a11yEnabled) {
+      for (const [id, s] of docs.entries()) {
+        // A raster emitted during this pump means layout/geometry may have
+        // changed even when no DOM event was produced (notably CSS animation).
+        if (s.lastFrame === now) s.a11yDirty = true;
+        emitA11yIfChanged(id, s);
+      }
+    }
     if (!anyPending && trimIdleMs > 0 && now - lastTrim >= trimIdleMs) {
       lastTrim = now;
       OsrDoc.trimMemory();
@@ -541,6 +578,7 @@ export function createDocCore(emit: (m: WorkerToUi) => void, gpuHooks?: DocGpuHo
             wheelRx: 0, wheelRy: 0, wheelX: 0, wheelY: 0, wheelT: 0,
             watchSels: [], watchLast: "",
             caretLast: "", caretCheck: true,
+            a11yDirty: true, a11yLast: "",
             stats: freshStats(), statsLast: 0,
           };
           docs.set(m.id, s);
@@ -667,6 +705,15 @@ export function createDocCore(emit: (m: WorkerToUi) => void, gpuHooks?: DocGpuHo
           }
           break;
         }
+        case "accessibility": {
+          a11yEnabled = m.enabled;
+          if (a11yEnabled) {
+            docs.forEach((s) => { s.a11yDirty = true; });
+          } else {
+            docs.forEach((s) => { s.a11yLast = ""; });
+          }
+          break;
+        }
         case "profilingAttach": {
           // Engine profiling — claim a slot on the shared ProfilingSAB.
           // Docs do no storage I/O, so no storage instrumentation is needed.
@@ -728,6 +775,11 @@ export function createDocCore(emit: (m: WorkerToUi) => void, gpuHooks?: DocGpuHo
               break;
             }
             case "key": s.doc.key(msg.down, msg.key, msg.code, msg.text, msg.mods); break;
+            case "imeCommit": s.doc.imeCommit(msg.text); break;
+            case "imePreedit":
+              s.doc.imePreedit(msg.text, msg.cursorStart ?? undefined, msg.cursorEnd ?? undefined);
+              break;
+            case "imeDisabled": s.doc.imeDisabled(); break;
           }
           break;
         }
@@ -831,6 +883,10 @@ export function createDocCore(emit: (m: WorkerToUi) => void, gpuHooks?: DocGpuHo
     if (m.type === "input" || m.type === "mutate" || m.type === "setHtml" || m.type === "resize" || m.type === "create") {
       const s = docs.get(m.id);
       if (s) s.caretCheck = true;
+      // Input-driven semantic changes are already covered by their DOM events
+      // or by the frame they produce; marking raw input dirty here would
+      // serialize the whole accessibility tree for every pointermove.
+      if (s && m.type !== "input") s.a11yDirty = true;
     }
     pump();
   }
@@ -853,7 +909,7 @@ export function createDocCore(emit: (m: WorkerToUi) => void, gpuHooks?: DocGpuHo
     : null;
   memStatsTimer?.unref?.();
 
-  emit({ type: "ready", caps: { incrementalDom: OsrDoc.caps.incrementalDom, caretRect: OsrDoc.caps.caretRect } });
+  emit({ type: "ready", caps: { incrementalDom: OsrDoc.caps.incrementalDom, caretRect: OsrDoc.caps.caretRect, accessibility: OsrDoc.caps.accessibility, ime: OsrDoc.caps.ime } });
 
   return {
     handle,

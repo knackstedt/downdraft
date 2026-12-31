@@ -131,6 +131,47 @@ const OSR_VELLO_SPEC = {
 
 export type OsrVelloSymbols = Record<keyof typeof OSR_VELLO_SPEC, (...args: any[]) => any>;
 
+/**
+ * Accessibility-tree extraction — the cdylib serializes Blitz's AccessKit
+ * TreeUpdate as JSON into the same out-buffer convention as getAttr. Optional
+ * like caret/vello: older artifacts simply report `accessibility: false`.
+ */
+const OSR_A11Y_SPEC = {
+  dd_osr_accessibility_tree: { args: ["ptr"], returns: "ptr" },
+} satisfies Record<string, CFunction>;
+
+export type OsrA11ySymbols = Record<keyof typeof OSR_A11Y_SPEC, (...args: any[]) => any>;
+
+/**
+ * IME composition events — preedit/commit/clear are routed into Blitz's
+ * focused text editor. Optional like caret/accessibility: older artifacts
+ * report `ime: false` and keep commit-only key-text behavior.
+ */
+const OSR_IME_SPEC = {
+  dd_osr_ime: { args: ["ptr", "i32", "ptr", "usize", "i32", "i32"], returns: "i32" },
+} satisfies Record<string, CFunction>;
+
+export type OsrImeSymbols = Record<keyof typeof OSR_IME_SPEC, (...args: any[]) => any>;
+
+/** AccessKit's serde JSON shape, narrowed to what the html-ui bridge needs.
+ *  Node ids are numbers because the vendored Blitz builder drops upstream's
+ *  u64::MAX synthetic root and exposes real layout-node ids, all far below
+ *  the JSON safe-integer boundary. */
+export interface AccessKitNodeJson {
+  role: string;
+  actions: number;
+  childActions: number;
+  flags: number;
+  properties: Record<string, unknown>;
+}
+
+export interface AccessKitTreeUpdateJson {
+  nodes: [number, AccessKitNodeJson][];
+  tree: { root: number } | null;
+  treeId: string;
+  focus: number;
+}
+
 /** What the loaded cdylib can do — surfaced to hosts via the doc core's
  *  `ready` message so panels can pick incremental vs full-render paths. */
 export interface OsrCaps {
@@ -142,6 +183,12 @@ export interface OsrCaps {
   /** dd_osr_frame_vello is bound — the doc can encode vello scenes for
    *  GPU rasterization via the platform shim. */
   velloGpu: boolean;
+  /** dd_osr_accessibility_tree is bound — the doc can serialize an
+   *  AccessKit TreeUpdate for the host accessibility bridge. */
+  accessibility: boolean;
+  /** dd_osr_ime is bound — preedit/commit can be routed through Blitz's
+   *  composition-aware text input path. */
+  ime: boolean;
 }
 
 /** One DOM event emitted by a document — see events.rs for the field schema. */
@@ -175,7 +222,7 @@ export function registerOsrResource(url: string, bytes: Uint8Array | ArrayBuffer
   ) as number) === 0;
 }
 
-type LoadedOsrLib = { symbols: OsrSymbols; append: OsrAppendSymbols | null; caret: OsrCaretSymbols | null; vello: OsrVelloSymbols | null; path: string };
+type LoadedOsrLib = { symbols: OsrSymbols; append: OsrAppendSymbols | null; caret: OsrCaretSymbols | null; vello: OsrVelloSymbols | null; a11y: OsrA11ySymbols | null; ime: OsrImeSymbols | null; path: string };
 
 let cached: LoadedOsrLib | null = null;
 let loadFailed = false;
@@ -211,7 +258,15 @@ export function loadOsrLib(): LoadedOsrLib | null {
     try {
       vello = dlopen(path, OSR_VELLO_SPEC).symbols as OsrVelloSymbols;
     } catch { /* older cdylib — CPU raster only */ }
-    cached = { symbols, append, caret, vello, path };
+    let a11y: OsrA11ySymbols | null = null;
+    try {
+      a11y = dlopen(path, OSR_A11Y_SPEC).symbols as OsrA11ySymbols;
+    } catch { /* older cdylib — no accessibility-tree extraction */ }
+    let ime: OsrImeSymbols | null = null;
+    try {
+      ime = dlopen(path, OSR_IME_SPEC).symbols as OsrImeSymbols;
+    } catch { /* older cdylib — no composition-aware IME input */ }
+    cached = { symbols, append, caret, vello, a11y, ime, path };
     return cached;
   } catch (e) {
     loadError = formatNativeLibraryError(path, "downdraft_blitz_osr", e);
@@ -264,15 +319,19 @@ export class OsrDoc {
   private appendLib: OsrAppendSymbols | null;
   private caretLib: OsrCaretSymbols | null;
   private velloLib: OsrVelloSymbols | null;
+  private a11yLib: OsrA11ySymbols | null;
+  private imeLib: OsrImeSymbols | null;
   /** Physical px dimensions tracked host-side (updated on resize). */
   width: number;
   height: number;
 
-  private constructor(lib: OsrSymbols, appendLib: OsrAppendSymbols | null, caretLib: OsrCaretSymbols | null, velloLib: OsrVelloSymbols | null, handle: number, width: number, height: number) {
+  private constructor(lib: OsrSymbols, appendLib: OsrAppendSymbols | null, caretLib: OsrCaretSymbols | null, velloLib: OsrVelloSymbols | null, a11yLib: OsrA11ySymbols | null, imeLib: OsrImeSymbols | null, handle: number, width: number, height: number) {
     this.lib = lib;
     this.appendLib = appendLib;
     this.caretLib = caretLib;
     this.velloLib = velloLib;
+    this.a11yLib = a11yLib;
+    this.imeLib = imeLib;
     this.handle = handle;
     this.width = width;
     this.height = height;
@@ -282,7 +341,7 @@ export class OsrDoc {
    *  resolved lazily so this stays false before the first create(). */
   static get caps(): OsrCaps {
     const lib = loadOsrLib();
-    return { incrementalDom: !!lib?.append, caretRect: !!lib?.caret, velloGpu: !!lib?.vello };
+    return { incrementalDom: !!lib?.append, caretRect: !!lib?.caret, velloGpu: !!lib?.vello, accessibility: !!lib?.a11y, ime: !!lib?.ime };
   }
 
   static create(width: number, height: number, scale: number, html: string): OsrDoc | null {
@@ -291,7 +350,7 @@ export class OsrDoc {
     const bytes = enc.encode(html);
     const h = entry.symbols.dd_osr_init(width, height, scale, ptr(bytes), bytes.length) as number;
     if (!h) return null;
-    return new OsrDoc(entry.symbols, entry.append, entry.caret, entry.vello, h, width, height);
+    return new OsrDoc(entry.symbols, entry.append, entry.caret, entry.vello, entry.a11y, entry.ime, h, width, height);
   }
 
   /** Replace the whole document (Blitz has no in-place reparse). */
@@ -346,6 +405,45 @@ export class OsrDoc {
       ptr(tb.length ? tb : EMPTY_STR), tb.length,
       osrModifierBits(mods),
     );
+  }
+
+  /** Commit IME/plain text input into the focused editable. Older cdylibs
+   *  lack dd_osr_ime; degrade there to the pre-IME key-event insertion path
+   *  so a mismatched optional artifact does not lose ordinary text input. */
+  imeCommit(text: string): boolean {
+    if (!this.imeLib) {
+      // The legacy key path inserts Key::Character(key), not the separate
+      // text field. Split commits into code points so multi-character ASCII
+      // commits still parse as character keys on cdylibs without dd_osr_ime.
+      Array.from(text).forEach((ch) => this.key(true, ch, undefined, ch));
+      return true;
+    }
+    const tb = enc.encode(text);
+    return (this.imeLib.dd_osr_ime(
+      this.handle, 0,
+      ptr(tb.length ? tb : EMPTY_STR), tb.length,
+      -1, -1,
+    ) as number) === 0;
+  }
+
+  /** Update marked/preedit composition text. `cursorStart`/`cursorEnd` are
+   *  UTF-8 byte offsets into `text`; omit them to hide the composition cursor.
+   *  Empty text clears composition. False when unsupported. */
+  imePreedit(text: string, cursorStart?: number, cursorEnd?: number): boolean {
+    if (!this.imeLib) return false;
+    const tb = enc.encode(text);
+    return (this.imeLib.dd_osr_ime(
+      this.handle, 1,
+      ptr(tb.length ? tb : EMPTY_STR), tb.length,
+      cursorStart ?? -1, cursorEnd ?? cursorStart ?? -1,
+    ) as number) === 0;
+  }
+
+  /** Notify Blitz that text input was disabled — clears any composition in
+   *  the focused editable. False when unsupported. */
+  imeDisabled(): boolean {
+    if (!this.imeLib) return false;
+    return (this.imeLib.dd_osr_ime(this.handle, 3, ptr(EMPTY_STR), 0, -1, -1) as number) === 0;
   }
 
   /** Is (x, y) over a `data-ui` element? */
@@ -592,6 +690,25 @@ export class OsrDoc {
     const f = new Float64Array(u8.buffer, u8.byteOffset, 4);
     if (f[2] <= 0 || f[3] <= 0) return null;
     return { x: f[0], y: f[1], w: f[2], h: f[3] };
+  }
+
+  /**
+   * AccessKit TreeUpdate for the document, parsed from the cdylib's serde
+   * JSON. Null when the loaded artifact predates the accessibility export or
+   * serialization fails. The returned object is immutable by convention — the
+   * html-ui bridge rewrites tree ids on a copy while grafting panel subtrees.
+   */
+  accessibilityTree(): AccessKitTreeUpdateJson | null {
+    if (!this.a11yLib) return null;
+    const p = this.a11yLib.dd_osr_accessibility_tree(this.handle) as number;
+    if (!p) return null;
+    const len = Number(this.lib.dd_osr_out_len(this.handle));
+    if (len <= 0) return null;
+    try {
+      return JSON.parse(new TextDecoder().decode(readMappedRange(p, len))) as AccessKitTreeUpdateJson;
+    } catch {
+      return null;
+    }
   }
 
   /** Per-frame timings from the last raster, or null when unavailable. */

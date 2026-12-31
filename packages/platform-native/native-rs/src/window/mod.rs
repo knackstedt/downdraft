@@ -54,10 +54,15 @@
 //! shim reported logical — identical at scale factor 1.0, which is the common
 //! case on the native Linux path.
 
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+pub(crate) mod a11y;
 #[cfg(target_os = "android")]
 pub mod android;
+mod desktop;
 pub(crate) mod events;
 mod hotkey;
+#[cfg(target_os = "linux")]
+mod hotkey_portal;
 mod keys;
 #[cfg(target_os = "linux")]
 mod wayland_icon;
@@ -238,10 +243,22 @@ fn handle_mac_create(el: &dyn winit::event_loop::ActiveEventLoop) {
                 .with_resizable(true)
                 .with_visible(true)
                 .with_active(false);
-            let (attrs, _) = apply_pending_create_opts(attrs);
+            let (mut attrs, _) = apply_pending_create_opts(attrs);
+            // NSAccessibility subclassing must happen before first show.
+            let install_a11y = a11y::platform_enabled();
+            let initial_visible = attrs.visible;
+            if install_a11y {
+                attrs = attrs.with_visible(false);
+            }
             match el.create_window(attrs) {
                 Ok(w) => {
                     let window: Arc<dyn Window> = Arc::from(w);
+                    if install_a11y {
+                        a11y::install(window.as_ref());
+                        if initial_visible {
+                            window.set_visible(true);
+                        }
+                    }
                     center_window(window.as_ref());
                     install_window(window);
                     0
@@ -314,6 +331,7 @@ impl ApplicationHandler for Pump {
         id: winit::window::WindowId,
         ev: WindowEvent,
     ) {
+        a11y::process_window_event(&ev);
         let mut guard = ctx_guard();
         if let Some(ctx) = guard.as_mut() {
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -370,13 +388,29 @@ const WF_HIDDEN: u32 = 64;
 /// in CREATE_REQ, so the same wakeup works whether it lands before or after
 /// the loop's first resumed().
 #[cfg(all(not(target_os = "android"), not(target_os = "macos")))]
-enum LoopCmd {
+pub(crate) enum LoopCmd {
     CreateWindow,
     CreateExtraWindow,
     /// Destroy a secondary window — the Arc drops pump-side because Window
     /// teardown is loop-thread-affine on Windows.
     DropWindow(u32),
     CreateSurface,
+    #[cfg(target_os = "windows")]
+    A11yUpdate(accesskit::TreeUpdate),
+    #[cfg(target_os = "windows")]
+    A11yDestroy,
+    /// Global-hotkey registration must run on the thread that owns the
+    /// manager's hidden window — the same OS message pump winit drives here.
+    #[cfg(target_os = "windows")]
+    HotkeyRegister {
+        hotkey: global_hotkey::hotkey::HotKey,
+        reply: mpsc::Sender<c_int>,
+    },
+    #[cfg(target_os = "windows")]
+    HotkeyUnregister {
+        hotkey: global_hotkey::hotkey::HotKey,
+        reply: mpsc::Sender<c_int>,
+    },
 }
 
 #[cfg(all(not(target_os = "android"), not(target_os = "macos")))]
@@ -592,6 +626,17 @@ fn send_loop_cmd(cmd: LoopCmd, proxy: &EventLoopProxy) -> bool {
     true
 }
 
+/// Post a command using the stored loop proxy. Accessibility FFI calls arrive
+/// on the JS thread; adapter updates/teardown must execute on the pump thread.
+#[cfg(target_os = "windows")]
+pub(crate) fn post_loop_cmd(cmd: LoopCmd) -> bool {
+    let guard = LOOP_PROXY.lock().unwrap();
+    match guard.as_ref() {
+        Some(proxy) => send_loop_cmd(cmd, proxy),
+        None => false,
+    }
+}
+
 #[cfg(all(not(target_os = "android"), not(target_os = "macos")))]
 #[derive(PartialEq)]
 enum PumpState {
@@ -764,9 +809,29 @@ fn pump_create_window(el: &dyn winit::event_loop::ActiveEventLoop) {
         attrs = attrs.with_window_icon(decoded.winit_icon());
         create_icon = Some(decoded);
     }
+    // UIA subclassing must be installed before the window's first show. Create
+    // invisible regardless of the requested visibility, install AccessKit,
+    // then map the window in the requested state.
+    #[cfg(target_os = "windows")]
+    let install_a11y = a11y::platform_enabled();
+    #[cfg(target_os = "windows")]
+    let initial_visible = attrs.visible;
+    #[cfg(target_os = "windows")]
+    let attrs = if install_a11y {
+        attrs.with_visible(false)
+    } else {
+        attrs
+    };
     match el.create_window(attrs) {
         Ok(w) => {
             let window: Arc<dyn Window> = Arc::from(w);
+            #[cfg(target_os = "windows")]
+            if install_a11y {
+                a11y::install(window.as_ref());
+                if initial_visible {
+                    window.set_visible(true);
+                }
+            }
             #[cfg(target_os = "linux")]
             if let Some(decoded) = create_icon.as_ref() {
                 if let Err(err) = wayland_icon::set_toplevel_icon(
@@ -883,6 +948,18 @@ impl ApplicationHandler for Pump {
                         .as_mut()
                         .and_then(|ctx| remove_extra(ctx, h));
                     drop(w);
+                }
+                #[cfg(target_os = "windows")]
+                LoopCmd::A11yUpdate(update) => a11y::apply_update(update),
+                #[cfg(target_os = "windows")]
+                LoopCmd::A11yDestroy => a11y::drop_adapter_local(),
+                #[cfg(target_os = "windows")]
+                LoopCmd::HotkeyRegister { hotkey, reply } => {
+                    hotkey::windows_register_on_loop(hotkey, reply)
+                }
+                #[cfg(target_os = "windows")]
+                LoopCmd::HotkeyUnregister { hotkey, reply } => {
+                    hotkey::windows_unregister_on_loop(hotkey, reply)
                 }
                 LoopCmd::CreateSurface => {
                     let req = SURFACE_REQ.lock().unwrap().take();
@@ -2432,6 +2509,8 @@ pub extern "C" fn dd_window_get_clipboard(out: *mut c_char, max_len: c_int) -> c
 #[no_mangle]
 pub extern "C" fn dd_window_destroy() {
     ffi!((), {
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
+        a11y::request_drop_adapter();
         events::clear();
         // Take the windows out under the lock, then hide without it — a
         // set_visible that marshals to the loop thread can't run while the

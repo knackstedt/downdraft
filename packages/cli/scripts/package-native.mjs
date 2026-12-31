@@ -709,6 +709,57 @@ if (target.exe) {
     // Cosmetic only — never fail the package over resource stamping.
     console.warn(`warning: PE branding skipped (${e?.message ?? e})`);
   }
+
+  // Declarative URL schemes/file associations have no installer hook in the
+  // single-exe format. Emit a per-user .reg beside the binary so downstream
+  // installers (or advanced users) can apply the same package.json metadata;
+  // apps can alternatively call downdraft.registerUrlScheme/registerFileType
+  // at runtime. Paths point at the emitted exe — rewrite them if repackaging.
+  const asArray = (v) => (v === null || v === undefined) ? [] : Array.isArray(v) ? v : [v];
+  const regData = (s) => `"${String(s).replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
+  const commandData = `"${resolve(outfile)}" "%1"`;
+  const lines = ["Windows Registry Editor Version 5.00", ""];
+  asArray(pkg.build?.protocols).forEach((entry) => {
+    const values = typeof entry === "string" ? [entry] : asArray(entry?.schemes);
+    values.forEach((raw) => {
+      const scheme = String(raw ?? "").trim().toLowerCase();
+      if (!/^[a-z][a-z0-9+.-]*$/.test(scheme)) return;
+      const root = `HKEY_CURRENT_USER\\Software\\Classes\\${scheme}`;
+      lines.push(
+        `[${root}]`,
+        `@=${regData(`URL:${entry?.name ?? productName}`)}`,
+        `"URL Protocol"=${regData("")}`,
+        "",
+        `[${root}\\shell\\open\\command]`,
+        `@=${regData(commandData)}`,
+        "");
+    });
+  });
+  asArray(pkg.build?.fileAssociations).forEach((assoc) => {
+    asArray(assoc?.ext).forEach((raw) => {
+      const ext = String(raw ?? "").trim().toLowerCase().replace(/^\./, "");
+      if (!/^[a-z0-9][a-z0-9_-]*$/.test(ext)) return;
+      const progid = assoc.progid ?? `Downdraft.${basename(outfile, ".exe")}.${ext}`;
+      lines.push(
+        `[HKEY_CURRENT_USER\\Software\\Classes\\.${ext}]`,
+        `@=${regData(progid)}`,
+        assoc.mimeType ? `"Content Type"=${regData(assoc.mimeType)}` : null,
+        "",
+        `[HKEY_CURRENT_USER\\Software\\Classes\\${progid}]`,
+        `@=${regData(assoc.name ?? assoc.description ?? `${ext.toUpperCase()} document`)}`,
+        "",
+        `[HKEY_CURRENT_USER\\Software\\Classes\\${progid}\\shell\\open\\command]`,
+        `@=${regData(commandData)}`,
+        "");
+    });
+  });
+  if (lines.length > 2) {
+    const regPath = `${resolve(outfile)}.integrations.reg`;
+    // regedit expects Unicode registry scripts; UTF-16LE + BOM keeps
+    // non-ASCII product/type names importable instead of mojibake.
+    writeFileSync(regPath, "\ufeff" + lines.filter((l) => l !== null).join("\r\n") + "\r\n", "utf16le");
+    console.log(`integration registry script: ${basename(regPath)}`);
+  }
 }
 
 // ── Stage runtime tree ──

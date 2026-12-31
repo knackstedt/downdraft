@@ -66,6 +66,8 @@ async function startEarlyHost(appConfig: any): Promise<any> {
         width: n.width ?? 1280,
         height: n.height ?? 720,
         focused: n.focused,
+        hidden: n.hidden,
+        skipTaskbar: n.skipTaskbar,
       },
       appId: n.appId,
       desktopAppId: n.desktopAppId,

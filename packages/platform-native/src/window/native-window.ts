@@ -15,6 +15,7 @@ import type { ptr } from "../ffi/ffi-adapter";
 import { wgpu } from "../gpu/wgpu-ffi";
 import { fireGlobalHotkey } from "./global-hotkeys";
 import { pullDropPayload, type DropPathPull } from "./drop-payload";
+import { pullTextPayload, type TextPayloadPull } from "./text-payload";
 import { NativeSurface } from "./native-surface";
 import {
     DD_EVENT_CLOSE_REQUEST,
@@ -23,6 +24,7 @@ import {
     DD_EVENT_FOCUS_GAINED,
     DD_EVENT_FOCUS_LOST,
     DD_EVENT_HOTKEY,
+    DD_EVENT_IME_PREEDIT,
     DD_EVENT_KEY_DOWN,
     DD_EVENT_KEY_UP,
     DD_EVENT_MENU_ACTION,
@@ -61,6 +63,7 @@ import {
     winClipboardExt,
     winDisplayExt,
     winDrop,
+    winText,
     winExt,
     winMulti,
     wireButtonsToDom
@@ -1629,8 +1632,24 @@ export class NativeWindow extends MiniEventTarget {
         break;
 
       case DD_EVENT_TEXT_INPUT: {
-        const text = new TextDecoder().decode(new Uint8Array(sharedEventData, 0, 32)).replace(/\0.*$/, "");
+        const text = pullTextPayload(
+          eventView[14] ?? 0,
+          new Uint8Array(sharedEventData, 0, 32),
+          winText.dd_window_text_payload as TextPayloadPull | undefined,
+        );
         this.dispatchEvent({ type: "textinput", text });
+        break;
+      }
+
+      case DD_EVENT_IME_PREEDIT: {
+        const text = pullTextPayload(
+          eventView[14] ?? 0,
+          new Uint8Array(sharedEventData, 0, 32),
+          winText.dd_window_text_payload as TextPayloadPull | undefined,
+        );
+        const cursorStart = eventView[0]! >= 0 ? eventView[0]! : null;
+        const cursorEnd = eventView[1]! >= 0 ? eventView[1]! : null;
+        this.dispatchEvent({ type: "imepreedit", text, cursorStart, cursorEnd });
         break;
       }
 

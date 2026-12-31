@@ -1,7 +1,9 @@
 use crate::{
     BaseDocument, ElementData, Node as BlitzDomNode, NodeData, NodeId as BlitzDomNodeId, local_name,
 };
-use accesskit::{Node as AccessKitNode, NodeId, Role, TreeId, TreeInfo, TreeUpdate};
+use accesskit::{
+    Action, Node as AccessKitNode, NodeId, Rect, Role, Toggled, TreeId, TreeInfo, TreeUpdate,
+};
 use style::properties::longhands::visibility;
 
 impl BaseDocument {
@@ -80,18 +82,33 @@ impl BaseDocument {
             nodes.insert(node_id, (id, builder));
         }
 
-        let mut nodes: Vec<_> = nodes
+        // DownDraft grafts each document beneath its own synthetic window-level
+        // tree, so unlike upstream Blitz this document tree does not add a
+        // second synthetic Window above the DOM Document node. The real root
+        // node id is small/JSON-safe; the graft layer supplies the outer
+        // window/document viewport bounds.
+        let focus_id = self
+            .focus_node_id
+            .filter(|id| nodes.contains_key(id))
+            .map(|id| id.as_u64());
+        let nodes: Vec<_> = nodes
             .into_iter()
             .map(|(_, (id, node))| (id, node))
             .collect();
-        nodes.push((NodeId(u64::MAX), window));
+        drop(window); // only a transient parent target for the root node
 
-        let tree = TreeInfo::new(NodeId(u64::MAX));
+        let root_id = self.root_node_id.as_u64();
+        // display:none/visibility:hidden pruning can make a previously
+        // focused element disappear without a synchronous blur. AccessKit
+        // consumers reject a focus id absent from the node list, so fall back
+        // to the document root in that transitional state.
+        let focus_id = focus_id.unwrap_or(root_id);
+        let tree = TreeInfo::new(NodeId(root_id));
         TreeUpdate {
             tree_id: TreeId::ROOT,
             nodes,
             tree: Some(tree),
-            focus: NodeId(self.focus_node_id.map(|id| id.as_u64()).unwrap_or(u64::MAX)),
+            focus: NodeId(focus_id),
         }
     }
 
@@ -112,6 +129,49 @@ impl BaseDocument {
         let id = NodeId(node.id.as_u64());
 
         let mut builder = AccessKitNode::default();
+
+        // Geometry is document-space CSS px. DownDraft grafts each document
+        // into the window tree with a scale+translation transform, so these
+        // document-space bounds land in physical window coordinates without
+        // every node carrying its own transform. CSS transforms are not yet
+        // represented here; positions do include layout and scroll offsets.
+        // Text nodes do not participate in taffy layout directly; their glyphs
+        // live in the nearest inline root's parley layout. TextBrush carries
+        // the originating DOM text node (without changing hit-test targeting),
+        // letting us expose approximate per-run line-box bounds here.
+        let participates_in_layout = matches!(
+            node.data,
+            NodeData::Element(_) | NodeData::AnonymousBlock(_) | NodeData::Document(_)
+        );
+        if participates_in_layout {
+            let pos = node.unrounded_absolute_position(0.0, 0.0);
+            let size = node.final_layout().size;
+            if pos.x.is_finite()
+                && pos.y.is_finite()
+                && size.width.is_finite()
+                && size.height.is_finite()
+            {
+                builder.set_bounds(Rect {
+                    x0: pos.x as f64,
+                    y0: pos.y as f64,
+                    x1: (pos.x + size.width) as f64,
+                    y1: (pos.y + size.height) as f64,
+                });
+            }
+        }
+
+        if !participates_in_layout
+            && node.is_text_node()
+            && let Some(bounds) = text_run_bounds(node)
+        {
+            builder.set_bounds(bounds);
+        }
+
+        if node.is_focussable() {
+            builder.add_action(Action::Focus);
+            builder.add_action(Action::Blur);
+        }
+
         if node.parent.is_none() {
             builder.set_role(Role::Window)
         } else if let Some(element_data) = node.element_data() {
@@ -138,8 +198,23 @@ impl BaseDocument {
                 builder.set_expanded(aria_expanded);
             }
 
-            if element_data.attr(local_name!("aria-disabled")) == Some("true") {
+            // Native form-control disablement is semantic even when authors
+            // omit aria-disabled; the ARIA attribute remains the override for
+            // custom controls.
+            if element_data.attr(local_name!("disabled")).is_some()
+                || element_data.attr(local_name!("aria-disabled")) == Some("true")
+            {
                 builder.set_disabled();
+            }
+            if element_data.attr(local_name!("readonly")).is_some()
+                || element_data.attr(local_name!("aria-readonly")) == Some("true")
+            {
+                builder.set_read_only();
+            }
+            if element_data.attr(local_name!("required")).is_some()
+                || element_data.attr(local_name!("aria-required")) == Some("true")
+            {
+                builder.set_required();
             }
 
             if let Some(aria_selected) = element_data.attr(local_name!("aria-selected"))
@@ -150,6 +225,24 @@ impl BaseDocument {
 
             if let Some(aria_label) = element_data.attr(local_name!("aria-label")) {
                 builder.set_label(aria_label);
+            } else if name == "img"
+                && let Some(alt) = element_data.attr(local_name!("alt"))
+            {
+                // Text children do not exist for replaced elements, so carry
+                // the standard alt-text accessible name explicitly.
+                builder.set_label(alt);
+            } else if name == "input"
+                && matches!(
+                    element_data.attr(local_name!("type")).unwrap_or("text"),
+                    "button" | "submit" | "reset" | "image"
+                )
+                && let Some(value) = element_data
+                    .attr(local_name!("value"))
+                    .or_else(|| element_data.attr(local_name!("alt")))
+            {
+                // Button-like inputs have no text content; value/alt is their
+                // native accessible-name fallback.
+                builder.set_label(value);
             }
             if let Some(aria_description) = element_data.attr(local_name!("aria-description")) {
                 builder.set_description(aria_description);
@@ -167,6 +260,50 @@ impl BaseDocument {
                 builder.set_level(default_level);
             }
 
+            if let Some(input) = element_data.text_input_data() {
+                builder.set_value(input.editor.text().to_string());
+                builder.add_action(Action::SetValue);
+            }
+
+            if matches!(
+                role,
+                Role::CheckBox
+                    | Role::RadioButton
+                    | Role::MenuItemCheckBox
+                    | Role::MenuItemRadio
+                    | Role::Switch
+            ) {
+                // Native checkbox/radio state lives in SpecialElementData and
+                // changes on activation without rewriting the source `checked`
+                // attribute. Prefer that live state; ARIA/static attributes are
+                // the fallback for custom controls.
+                let checked = element_data.checkbox_input_checked().unwrap_or_else(|| {
+                    element_data.attr(local_name!("checked")).is_some()
+                        || element_data.attr(local_name!("aria-checked")) == Some("true")
+                });
+                builder.set_toggled(Toggled::from(checked));
+            }
+
+            if matches!(
+                role,
+                Role::Button
+                    | Role::Link
+                    | Role::CheckBox
+                    | Role::RadioButton
+                    | Role::MenuItem
+                    | Role::MenuItemCheckBox
+                    | Role::MenuItemRadio
+                    | Role::ListBoxOption
+                    | Role::Tab
+                    | Role::DisclosureTriangle
+                    | Role::Switch
+                    | Role::TextInput
+                    | Role::MultilineTextInput
+                    | Role::ComboBox
+            ) {
+                builder.add_action(Action::Click);
+            }
+
             builder.set_html_tag(name);
         } else if node.is_text_node() {
             builder.set_role(Role::TextRun);
@@ -174,10 +311,101 @@ impl BaseDocument {
             parent.push_labelled_by(id)
         }
 
+        // Scroll containers expose both their offsets/range and directional
+        // scroll actions. The OSR host can route the actions back into the
+        // same scroll mutation API used by keyboard/controller navigation.
+        let (max_x, max_y) = if participates_in_layout {
+            (
+                (node.scroll_width() - node.client_width()).max(0.0) as f64,
+                (node.scroll_height() - node.client_height()).max(0.0) as f64,
+            )
+        } else {
+            (0.0, 0.0)
+        };
+        if max_x > 0.5 {
+            builder.set_scroll_x(node.scroll_offset().x);
+            builder.set_scroll_x_min(0.0);
+            builder.set_scroll_x_max(max_x);
+            builder.add_action(Action::ScrollLeft);
+            builder.add_action(Action::ScrollRight);
+        }
+        if max_y > 0.5 {
+            builder.set_scroll_y(node.scroll_offset().y);
+            builder.set_scroll_y_min(0.0);
+            builder.set_scroll_y_max(max_y);
+            builder.add_action(Action::ScrollUp);
+            builder.add_action(Action::ScrollDown);
+        }
+        if participates_in_layout {
+            // ScrollIntoView applies to the action target itself (any laid-out
+            // element), unlike the directional/absolute scroll actions below
+            // which belong to scroll containers.
+            builder.add_action(Action::ScrollIntoView);
+        }
+        if max_x > 0.5 || max_y > 0.5 {
+            builder.add_action(Action::SetScrollOffset);
+        }
+
         parent.push_child(id);
 
         (id, builder)
     }
+}
+
+/// Union the line-box fragments generated by one DOM text node, converted
+/// into document CSS px. AccessKit has one bounds rect per node rather than a
+/// fragment list, so wrapped text necessarily reports the union of its lines.
+fn text_run_bounds(node: &BlitzDomNode) -> Option<Rect> {
+    use parley::PositionedLayoutItem;
+
+    let inline_root = node.inline_root_ancestor()?;
+    let inline_layout = inline_root.element_data()?.inline_layout_data.as_ref()?;
+    let layout = &inline_layout.layout;
+    let scale = layout.scale();
+    if !scale.is_finite() || scale <= 0.0 {
+        return None;
+    }
+
+    let root_layout = inline_root.unrounded_layout();
+    let content_box_inset = root_layout.padding + root_layout.border;
+    let origin_x = content_box_inset.left;
+    let origin_y = content_box_inset.top + inline_layout.block_offset;
+
+    let mut union: Option<(f32, f32, f32, f32)> = None;
+    for line in layout.lines() {
+        let metrics = line.metrics();
+        for item in line.items() {
+            let PositionedLayoutItem::GlyphRun(glyph_run) = item else {
+                continue;
+            };
+            if glyph_run.style().brush.text_node_id != Some(node.id) {
+                continue;
+            }
+            let x0 = glyph_run.offset();
+            let x1 = x0 + glyph_run.advance();
+            let y0 = metrics.block_min_coord;
+            let y1 = metrics.block_max_coord;
+            union = Some(match union {
+                Some((lx, ty, rx, by)) => (lx.min(x0), ty.min(y0), rx.max(x1), by.max(y1)),
+                None => (x0, y0, x1, y1),
+            });
+        }
+    }
+    let (x0, y0, x1, y1) = union?;
+    let root_pos = inline_root.unrounded_absolute_position(0.0, 0.0);
+    let left = root_pos.x + origin_x + x0 / scale;
+    let top = root_pos.y + origin_y + y0 / scale;
+    let right = root_pos.x + origin_x + x1 / scale;
+    let bottom = root_pos.y + origin_y + y1 / scale;
+    if ![left, top, right, bottom].iter().all(|v| v.is_finite()) || right <= left || bottom <= top {
+        return None;
+    }
+    Some(Rect {
+        x0: left as f64,
+        y0: top as f64,
+        x1: right as f64,
+        y1: bottom as f64,
+    })
 }
 
 impl BlitzDomNode {

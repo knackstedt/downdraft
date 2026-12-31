@@ -36,6 +36,7 @@ try {
     { pkg: "downdraft-platform", dest: nativeDir },
     { pkg: "downdraft-controller", dest: nativeDir },
     { pkg: "downdraft-secrets", dest: nativeDir },
+    { pkg: "downdraft-accessibility", dest: nativeDir },
   ];
   try {
     const req = createRequire(import.meta.url);

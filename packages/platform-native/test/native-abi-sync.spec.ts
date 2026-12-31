@@ -16,6 +16,7 @@ const CASES = [
   ["EXPECTED_PLATFORM_ABI", "DD_ABI_VERSION", "packages/platform-native/native-rs/src/lib.rs"],
   ["EXPECTED_CONTROLLER_ABI", "DD_CONTROLLER_ABI_VERSION", "packages/platform-native/native-controller/src/lib.rs"],
   ["EXPECTED_SECRETS_ABI", "DD_SECRETS_ABI_VERSION", "packages/platform-native/native-secrets/src/lib.rs"],
+  ["EXPECTED_ACCESSIBILITY_ABI", "DD_ACCESSIBILITY_ABI_VERSION", "packages/platform-native/native-accessibility/src/lib.rs"],
   ["EXPECTED_PHYSICS_ABI", "DD_PHYSICS_ABI_VERSION", "packages/engine/libraries/physics-native/native/src/lib.rs"],
   ["EXPECTED_OSR_ABI", "DD_OSR_ABI_VERSION", "packages/engine/libraries/blitz-ui/native-osr/src/lib.rs"],
   ["EXPECTED_AUDIO_ABI", "DD_AUDIO_ABI_VERSION", "packages/engine/libraries/audio-kira/native/src/lib.rs"],

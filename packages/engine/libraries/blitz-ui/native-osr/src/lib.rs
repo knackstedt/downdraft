@@ -32,9 +32,9 @@ use blitz_dom::{BaseDocument, Document, DocumentConfig, EventDriver, FontContext
 use blitz_html::HtmlDocument;
 use blitz_paint::paint_scene;
 use blitz_traits::events::{
-    BlitzFocusEvent, BlitzKeyEvent, BlitzPointerEvent, BlitzPointerId, BlitzWheelDelta,
-    BlitzWheelEvent, DomEvent, DomEventData, KeyState, MouseEventButton, MouseEventButtons,
-    PointerCoords, PointerDetails, UiEvent,
+    BlitzFocusEvent, BlitzImeEvent, BlitzKeyEvent, BlitzPointerEvent, BlitzPointerId,
+    BlitzWheelDelta, BlitzWheelEvent, DomEvent, DomEventData, KeyState, MouseEventButton,
+    MouseEventButtons, PointerCoords, PointerDetails, UiEvent,
 };
 use blitz_traits::shell::{ColorScheme, ShellProvider, Viewport};
 use keyboard_types::{Code, Key, Location, Modifiers, NamedKey};
@@ -601,6 +601,36 @@ pub unsafe extern "C" fn dd_osr_memory_stats(handle: *mut OsrDoc) -> *const u8 {
         json.push('}');
         d.out_buf.clear();
         d.out_buf.extend_from_slice(json.as_bytes());
+        d.out_buf.as_ptr()
+    })
+}
+
+/// Serialize the document's AccessKit tree as JSON into out_buf. The wire
+/// shape is accesskit::TreeUpdate's serde representation; the host rewrites
+/// tree_id when grafting the document into the window-level tree. Length is
+/// read through dd_osr_out_len. Null means the doc is unavailable or the tree
+/// could not be serialized.
+///
+/// This resolves pending DOM damage first so bounds reflect the same layout
+/// the next raster will use. The export is optional in the JS FFI surface —
+/// older cdylibs simply report no accessibility extraction capability.
+///
+/// # Safety
+/// `handle` must be a live OsrDoc from dd_osr_init.
+#[no_mangle]
+pub extern "C" fn dd_osr_accessibility_tree(handle: *mut OsrDoc) -> *const u8 {
+    ffi(std::ptr::null(), || {
+        let Some(mut g) = doc_enter(handle) else {
+            return std::ptr::null();
+        };
+        let d = g.get();
+        resolve_pending_damage(d);
+        let update = d.doc.inner().build_accessibility_tree();
+        let Ok(json) = serde_json::to_vec(&update) else {
+            return std::ptr::null();
+        };
+        d.out_buf.clear();
+        d.out_buf.extend_from_slice(&json);
         d.out_buf.as_ptr()
     })
 }
@@ -2274,6 +2304,57 @@ pub unsafe extern "C" fn dd_osr_key(
     })
 }
 
+/// IME composition event. `kind`: 0=commit, 1=preedit, 2=enabled,
+/// 3=disabled. `text` is the committed or marked UTF-8 string. For preedit,
+/// `cursor_start`/`cursor_end` are byte offsets into that string (-1 hides
+/// the composition cursor); commit/enable/disable ignore them.
+///
+/// # Safety
+/// `handle` must be a live OsrDoc; `text_ptr` must point to `text_len`
+/// readable UTF-8 bytes.
+#[no_mangle]
+pub unsafe extern "C" fn dd_osr_ime(
+    handle: *mut OsrDoc,
+    kind: c_int,
+    text_ptr: *const u8,
+    text_len: usize,
+    cursor_start: c_int,
+    cursor_end: c_int,
+) -> c_int {
+    ffi(-1, || {
+        let Some(mut g) = doc_enter(handle) else {
+            return -1;
+        };
+        let d = g.get();
+        let text = unsafe { read_str(text_ptr, text_len) }.unwrap_or("");
+        let cursor = if cursor_start >= 0 {
+            let start = cursor_start as usize;
+            let end = if cursor_end >= 0 {
+                cursor_end as usize
+            } else {
+                start
+            };
+            if end <= text.len() && text.is_char_boundary(start) && text.is_char_boundary(end) {
+                Some((start, end))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let event = match kind {
+            0 => BlitzImeEvent::Commit(text.to_string()),
+            1 => BlitzImeEvent::Preedit(text.to_string(), cursor),
+            2 => BlitzImeEvent::Enabled,
+            3 => BlitzImeEvent::Disabled,
+            _ => return -2,
+        };
+        dispatch(d, UiEvent::Ime(event));
+        fold_redraw(d);
+        0
+    })
+}
+
 /// Is (x, y) — physical px — over an element marked `data-ui`? Mirrors
 /// `bridge::hit_test` in the Dioxus shell.
 #[no_mangle]
@@ -2443,6 +2524,54 @@ pub unsafe extern "C" fn dd_osr_destroy(handle: *mut OsrDoc) -> c_int {
         maybe_trim_malloc();
         0
     })
+}
+
+#[cfg(test)]
+mod accessibility_tests {
+    use super::*;
+
+    #[test]
+    fn serialized_tree_uses_json_safe_ids_and_roundtrips() {
+        let html = r#"<!doctype html><html><body><main>
+            <h1>Hello</h1><button aria-label="Save">Save</button><input value="abc">
+        </main></body></html>"#;
+        let mut doc = build_doc(200, 100, 1.0, html, Arc::new(AtomicBool::new(false)));
+        doc.inner_mut().resolve(0.0);
+        let tree = doc.inner().build_accessibility_tree();
+        assert!(tree.tree.is_some());
+        let root = tree.tree.as_ref().unwrap().root.0;
+        assert!(
+            root < (1u64 << 53),
+            "root id must round-trip through JSON doubles"
+        );
+        assert!(tree.nodes.iter().all(|(id, _)| id.0 < (1u64 << 53)));
+
+        let json = serde_json::to_string(&tree).expect("serialize tree");
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert!(
+            value["nodes"].is_array(),
+            "nodes shape: {}",
+            &json[..json.len().min(500)]
+        );
+        assert!(
+            value["treeId"].is_string(),
+            "treeId shape: {}",
+            &json[..json.len().min(500)]
+        );
+        assert!(value["focus"].is_number());
+        assert!(
+            json.contains("\"role\":\"button\"") || json.contains("\"role\":\"defaultButton\""),
+            "button role missing: {json}"
+        );
+        assert!(
+            json.contains("\"value\":\"abc\""),
+            "input value missing: {json}"
+        );
+
+        let reparsed: accesskit::TreeUpdate =
+            serde_json::from_str(&json).expect("platform adapter must accept bridge JSON");
+        assert_eq!(reparsed.tree.unwrap().root.0, root);
+    }
 }
 
 #[cfg(test)]

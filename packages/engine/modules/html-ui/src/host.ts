@@ -11,6 +11,7 @@ import type { InputEventControl, RendererInputBus } from "@downdraft/engine/modu
 import { getHostCapabilities, getNativeHost } from "@downdraft/engine/platform/runtime";
 import { createLogger } from "@downdraft/engine/util/logger";
 import { untrackedTimeout } from "@downdraft/engine/util/session-timer";
+import { AccessibilityBridge, type AccessibilityAction, type AccessibilityGeometry } from "./accessibility-bridge";
 import { PanelBlitPass, type CompositePanel } from "./composite";
 import { createLocalBackend, createWorkerBackend, type DocBackend } from "./doc-backend";
 import type { DocInputMsg, DocMutation, NavNodeInfo, UiPointerMsg, WorkerToUi } from "./protocol";
@@ -96,6 +97,14 @@ export interface UiZoomKeysOptions {
   initial?: number;
 }
 
+export interface A11yNodeMeta {
+  role: string;
+  scrollX: number;
+  scrollY: number;
+  width: number;
+  height: number;
+}
+
 interface Panel {
   id: string;
   spec: PanelSpec;
@@ -171,6 +180,9 @@ interface Panel {
   fit: boolean;
   fitDebounceMs: number;
   fitTimer: ReturnType<typeof setTimeout> | null;
+  /** Last accessibility snapshot node metadata — action dispatch needs the
+   *  input kind and current scroll offsets/viewport sizes. */
+  a11yNodes: Map<number, A11yNodeMeta>;
 }
 
 const UI_TRACE = typeof process !== "undefined" && !!process.env?.DD_UI_TRACE;
@@ -195,6 +207,44 @@ export interface UiPanelSprite {
   /** Color/alpha multiplier applied while blitting — [1,1,1,0.85] reads
    *  "lifted" without a full re-style of the card. */
   modulate?: [number, number, number, number];
+}
+
+/** Texture-window rectangle in texel px. */
+export interface UiSrcRect {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+/** Axes texel-snapped by `setSrcRect`: `true`/`"xy"` snap both, `"x"` or
+ *  `"y"` snap only that axis. Snapping rounds the origin and far edge. */
+export type UiSrcRectSnap = boolean | "x" | "y" | "xy";
+
+export interface UiSrcRectOptions {
+  /** Texel-align the texture window for pixel-perfect text/UI scrolling.
+   *  Defaults to `true` (both axes); use `"x"`/`"y"` to leave the other
+   *  axis continuous, or `false` to disable snapping. */
+  snap?: UiSrcRectSnap;
+  /** Explicitly opt into fractional linear sampling for smooth subpixel
+   *  motion. This opts out of the default texel snapping; fractional windows
+   *  resample the raster and can make small text look corrupted. */
+  fractional?: boolean;
+}
+
+function snappedSrcRect(src: UiSrcRect, snap: UiSrcRectSnap | undefined): UiSrcRect {
+  if (!snap) return src;
+  const sx = snap === true || snap === "x" || snap === "xy";
+  const sy = snap === true || snap === "y" || snap === "xy";
+  if (!sx && !sy) return src;
+  const x = sx ? Math.round(src.x) : src.x;
+  const y = sy ? Math.round(src.y) : src.y;
+  return {
+    x,
+    y,
+    w: sx ? Math.max(src.w > 0 ? 1 : 0, Math.round(src.x + src.w) - x) : src.w,
+    h: sy ? Math.max(src.h > 0 ? 1 : 0, Math.round(src.y + src.h) - y) : src.h,
+  };
 }
 
 export interface UiPanelHandle {
@@ -232,8 +282,10 @@ export interface UiPanelHandle {
   setDocWidth(w: number): void;
   /** Set the texture sub-region (texel px) drawn at `rect`, or null for the
    *  full texture. Pure compositor state — no doc repaint, so this is the
-   *  cheap per-frame scroll path. */
-  setSrcRect(src: { x: number; y: number; w: number; h: number } | null): void;
+   *  cheap per-frame scroll path. Windows texel-snap by default so text/UI
+   *  stay pixel-aligned; pass `fractional` (or a per-axis `snap`) only when
+   *  smooth subpixel sampling is intentional. */
+  setSrcRect(src: UiSrcRect | null, opts?: UiSrcRectOptions): void;
   /** Lift a doc-space sub-rect of the panel's raster into a compositor
    *  overlay at `at` (doc CSS px). Draws above the panel on the next frame;
    *  each call is a dirty mark only — pointer-rate updates are free.
@@ -280,6 +332,86 @@ export interface UiPanelHandle {
   dispose(): void;
 }
 
+export interface A11yActionTranslation {
+  ops: DocMutation[];
+  /** AccessKit focus requests also make this panel the host's key-route owner. */
+  focusPanel?: boolean;
+}
+
+/** Pure AccessKit-action → html-ui mutation translation. Kept separate from
+ *  HtmlUiHost so the semantics are testable without a GPU device; unsupported
+ *  actions return null and intentionally no-op per AccessKit's contract. */
+export function translateA11yAction(
+  req: Pick<AccessibilityAction, "action" | "targetNode" | "data">,
+  meta?: A11yNodeMeta,
+): A11yActionTranslation | null {
+  const node = req.targetNode;
+  const actionString = (data: unknown): string | null => {
+    if (!data || typeof data !== "object") return null;
+    const rec = data as Record<string, unknown>;
+    if (typeof rec.value === "string") return rec.value;
+    if (typeof rec.numericValue === "number" && Number.isFinite(rec.numericValue)) return String(rec.numericValue);
+    return null;
+  };
+  const actionPoint = (data: unknown, key: string): { x: number; y: number } | null => {
+    if (!data || typeof data !== "object") return null;
+    const v = (data as Record<string, unknown>)[key];
+    if (!v || typeof v !== "object") return null;
+    const x = Number((v as Record<string, unknown>).x);
+    const y = Number((v as Record<string, unknown>).y);
+    return Number.isFinite(x) && Number.isFinite(y) ? { x, y } : null;
+  };
+  switch (req.action) {
+    case "click":
+      return { ops: [{ op: "click", node }] };
+    case "focus":
+      return { ops: [{ op: "focus", node }], focusPanel: true };
+    case "blur":
+      return { ops: [{ op: "focus" }] };
+    case "scrollIntoView": {
+      const hint = req.data && typeof req.data === "object"
+        ? (req.data as Record<string, unknown>).scrollHint
+        : undefined;
+      const vertical = hint === "topEdge" || hint === "topLeft" ? "start" as const
+        : hint === "bottomEdge" || hint === "bottomRight" ? "end" as const
+        : "nearest" as const;
+      return { ops: [{ op: "scrollIntoView", node, vertical, horizontal: "nearest" }] };
+    }
+    case "scrollUp":
+    case "scrollDown":
+    case "scrollLeft":
+    case "scrollRight": {
+      if (!meta) return null;
+      const dx = req.action === "scrollLeft" ? -1 : req.action === "scrollRight" ? 1 : 0;
+      const dy = req.action === "scrollUp" ? -1 : req.action === "scrollDown" ? 1 : 0;
+      // Platform scroll-direction actions do not carry a distance. Use the
+      // conventional page-ish step (80% viewport, with a floor for tiny boxes);
+      // the document mutation clamps at the real scroll range.
+      const stepX = Math.max(32, meta.width * 0.8);
+      const stepY = Math.max(32, meta.height * 0.8);
+      return { ops: [{ op: "scrollTo", node, x: meta.scrollX + dx * stepX, y: meta.scrollY + dy * stepY }] };
+    }
+    case "setScrollOffset": {
+      const point = actionPoint(req.data, "setScrollOffset");
+      return point ? { ops: [{ op: "scrollTo", node, x: point.x, y: point.y }] } : null;
+    }
+    case "setValue": {
+      const value = actionString(req.data);
+      if (value === null) return null;
+      // Single-line inputs keep their live editor synchronized through the
+      // value attribute (DocumentMutator has that special case). Textareas
+      // derive the editor from textContent, so replace their text instead.
+      return {
+        ops: [meta?.role === "multilineTextInput"
+          ? { op: "text", node, text: value }
+          : { op: "attr", node, name: "value", value }],
+      };
+    }
+    default:
+      return null;
+  }
+}
+
 export class HtmlUiHost {
   private backend: DocBackend;
   private panels = new Map<string, Panel>();
@@ -298,7 +430,7 @@ export class HtmlUiHost {
   private pointerPos = { x: -1, y: -1 };
   /** Doc-backend capabilities from the `ready` handshake — e.g. whether the
    *  loaded cdylib supports appendHtml/trimChildren. */
-  private caps = { incrementalDom: false };
+  private caps = { incrementalDom: false, caretRect: false, accessibility: false, ime: false };
 
   /** App-level UI zoom (zoomKeys) — a multiplier applied on top of each
    *  panel's own `zoom` everywhere the doc scale or input conversion uses
@@ -323,14 +455,32 @@ export class HtmlUiHost {
    *  armed must NOT disarm it, so only our own arm gets released. */
   private imeArmed = false;
 
+  /** Position the native IME candidate window from a document-space rect
+   *  (element or caret rect in CSS px), applying the same srcRect/zoom
+   *  transform as pointer input. */
+  private setImeRectFromDocRect(p: Panel, r: { x: number; y: number; w: number; h: number }): void {
+    const w = (globalThis as { __nativeWindow?: { setTextInputRect?(x: number, y: number, w: number, h: number): void } }).__nativeWindow;
+    if (!w?.setTextInputRect) return;
+    const z = this.effZoom(p), k = z * p.scale;
+    const sx = p.src ? p.src.x / k : 0;
+    const sy = p.src ? p.src.y / k : 0;
+    w.setTextInputRect(
+      Math.round(p.rect.x + (r.x - sx) * z),
+      Math.round(p.rect.y + (r.y - sy) * z),
+      Math.max(1, Math.round(r.w * z)),
+      Math.max(1, Math.round(r.h * z)),
+    );
+  }
+
   /** Native IME wiring — editable focus arms the platform text-input path
    *  (winit set_ime_allowed + TEXTINPUT/Ime::Commit routing) and anchors
    *  the candidate window at the focused element; editable focus leaving
    *  EVERY panel disarms (only when this host armed — see imeArmed).
    *  Duck-typed on __nativeWindow — a no-op under non-native hosts and on
-   *  libs predating the text-input exports.
-   *  Preedit stays unhandled: the Blitz backend has no marked-text
-   *  rendering, so composition text arrives via commit only. */
+   *  libs predating the text-input exports. Preedit/commit are routed to the
+   *  doc through the composition-aware IME input messages when the cdylib
+   *  supports them; older cdylibs simply leave the composition invisible
+   *  until commit. */
   private syncIme(p: Panel, ev: OsrDomEvent): void {
     const w = (globalThis as { __nativeWindow?: { startTextInput?(): void; stopTextInput?(): void; setTextInputRect?(x: number, y: number, w: number, h: number): void } }).__nativeWindow;
     if (!w?.startTextInput || !w.stopTextInput) return;
@@ -342,22 +492,137 @@ export class HtmlUiHost {
       // scroll window, scaled by the panel's effective zoom).
       const reqId = this.nextReqId++;
       this.rectReqs.set(reqId, (r) => {
-        if (!r || !p.editing || !w.setTextInputRect) return;
-        const z = this.effZoom(p), k = z * p.scale;
-        const sx = p.src ? p.src.x / k : 0;
-        const sy = p.src ? p.src.y / k : 0;
-        w.setTextInputRect(
-          Math.round(p.rect.x + (r.x - sx) * z),
-          Math.round(p.rect.y + (r.y - sy) * z),
-          Math.max(1, Math.round(r.w * z)),
-          Math.max(1, Math.round(r.h * z)),
-        );
+        if (!r || !p.editing) return;
+        this.setImeRectFromDocRect(p, r);
       });
       this.send({ type: "getRect", reqId, id: p.id, node: ev.n });
     } else if (this.imeArmed && ![...this.panels.values()].some((q) => q.editing)) {
+      // Native IME shutdown is asynchronous on several platforms; clear the
+      // doc-side composition synchronously so stale marked text cannot
+      // survive focus loss.
+      this.input(p.id, { kind: "imeDisabled" });
       this.imeArmed = false;
       w.stopTextInput();
     }
+  }
+
+  // ── Accessibility bridge ──
+  // Platform-native exposes the optional raw cdylib adapter as a global (the
+  // engine module cannot import platform-native without breaking browser/test
+  // hosts). This host owns tree composition and action semantics; the native
+  // object owns AT-SPI/platform IPC only.
+  private a11yBridge: AccessibilityBridge | null = null;
+  private a11yWindowListeners: Array<[string, (ev: unknown) => void]> = [];
+
+  private a11yGeometry(p: Panel): AccessibilityGeometry {
+    const z = this.effZoom(p);
+    const k = z * p.scale;
+    return {
+      x: p.rect.x,
+      y: p.rect.y,
+      // Semantic geometry is display/physical px per CSS px. The raster
+      // supersample factor is deliberately absent — it changes texel density,
+      // not the size or position of UI elements.
+      scale: z,
+      width: Math.max(1, p.rect.w / z),
+      height: Math.max(1, p.rect.h / z),
+      scrollX: p.src ? p.src.x / k : 0,
+      scrollY: p.src ? p.src.y / k : 0,
+      z: p.z,
+    };
+  }
+
+  private syncA11yGeometry(p: Panel): void {
+    this.a11yBridge?.updateGeometry(p.id, this.a11yGeometry(p));
+  }
+
+  /** Translate an AccessKit ActionRequest into existing document operations.
+   *  Unsupported actions intentionally no-op — that is the AccessKit contract
+   *  for actions an application has not implemented yet. */
+  private handleA11yAction(p: Panel, req: AccessibilityAction): void {
+    const meta = p.a11yNodes.get(req.targetNode);
+    // Action dispatch is asynchronous across AT-SPI → Rust queue → JS → ui
+    // worker. Blitz node handles can be reused after structural edits, so do
+    // not execute an action whose target is absent from the newest snapshot.
+    if (!meta) return;
+    const translated = translateA11yAction(req, meta);
+    if (!translated) return;
+    if (translated.focusPanel) {
+      this.focusedPanel = p.id;
+      this.a11yBridge?.clearFocusExcept(p.id);
+    }
+    this.send({ type: "mutate", id: p.id, ops: translated.ops });
+  }
+
+  private syncA11yWindowState(): void {
+    const nw = (globalThis as { __nativeWindow?: {
+      focused?: boolean;
+      getWindowPos?(): { x: number; y: number };
+      getWindowSize?(): { width: number; height: number };
+      getWindowBorders?(): { top: number; left: number; bottom: number; right: number } | null;
+    } }).__nativeWindow;
+    if (!nw || !this.a11yBridge) return;
+    this.a11yBridge.setWindowFocus(nw.focused !== false);
+    const pos = nw.getWindowPos?.();
+    const size = nw.getWindowSize?.();
+    if (pos && size) {
+      const borders = nw.getWindowBorders?.() ?? { top: 0, left: 0, bottom: 0, right: 0 };
+      // NativeWindow::getWindowPos returns the outer/frame origin. AccessKit
+      // wants outer window bounds plus the client-area bounds; add frame
+      // extents inward for `inner` and outward for `outer`.
+      const ix = pos.x + borders.left;
+      const iy = pos.y + borders.top;
+      const inner = { x0: ix, y0: iy, x1: ix + size.width, y1: iy + size.height };
+      const outer = {
+        x0: pos.x,
+        y0: pos.y,
+        x1: pos.x + borders.left + size.width + borders.right,
+        y1: pos.y + borders.top + size.height + borders.bottom,
+      };
+      this.a11yBridge.setWindowBounds(outer, inner);
+    }
+  }
+
+  /** Bind the optional native platform adapter, if this process has one. */
+  private initAccessibilityBridge(): void {
+    if (this.a11yBridge) return;
+    const raw = (globalThis as { __ddAccessibilityAdapter?: {
+      backend?: string;
+      updateJson(json: string): boolean;
+      pollEvents(): unknown[];
+      setWindowFocus?(focused: boolean): void;
+      setWindowBounds?(
+        outer: { x0: number; y0: number; x1: number; y1: number },
+        inner: { x0: number; y0: number; x1: number; y1: number },
+      ): void;
+    } }).__ddAccessibilityAdapter;
+    if (!raw || typeof raw.updateJson !== "function") return;
+    this.a11yBridge = new AccessibilityBridge({
+      backend: raw.backend ?? "native",
+      update: (update) => raw.updateJson(JSON.stringify(update)),
+      pollEvents: () => raw.pollEvents(),
+      setWindowFocus: (focused) => raw.setWindowFocus?.(focused),
+      setWindowBounds: (outer, inner) => raw.setWindowBounds?.(outer, inner),
+    }, {
+      // Keep semantic-tree serialization lazy just like the platform adapter:
+      // no AT client → no per-pump AccessKit extraction cost. The activation
+      // request itself is already asynchronous across the Rust/JS boundary;
+      // enabling here makes the worker publish full snapshots on its next pump.
+      onActiveChange: (active) => this.send({ type: "accessibility", enabled: active }),
+    });
+    this.syncA11yWindowState();
+    const win = (globalThis as { window?: {
+      addEventListener?(type: string, listener: (ev: unknown) => void): void;
+      removeEventListener?(type: string, listener: (ev: unknown) => void): void;
+    } }).window;
+    if (win?.addEventListener) {
+      ["focus", "blur", "resize", "moved"].forEach((type) => {
+        const listener = () => this.syncA11yWindowState();
+        win.addEventListener?.(type, listener);
+        this.a11yWindowListeners.push([type, listener]);
+      });
+    }
+    log.info("html-ui", `accessibility backend: ${this.a11yBridge.backend}`);
   }
 
   readonly blit: PanelBlitPass;
@@ -402,6 +667,7 @@ export class HtmlUiHost {
     log[gpuDirectPossible ? "debug" : "info"]("html-ui", `doc backend: ${this.backend.kind}`);
     this.attachProfiling();
     this.attachGpu();
+    this.initAccessibilityBridge();
   }
 
   private profilingTag = "ui";
@@ -479,6 +745,7 @@ export class HtmlUiHost {
   mount(spec: PanelSpec): UiPanelHandle {
     this.attachProfiling(); // retry — the profiling bridge may postdate ctor
     this.attachGpu(); // retry — the native host may postdate the ctor
+    this.initAccessibilityBridge(); // retry — native optional cdylib may postdate ctor
     const id = spec.id ?? `panel-${this.nextId++}`;
     const scale = spec.scale ?? 2;
     const zoom = spec.zoom && spec.zoom > 0 ? spec.zoom : 1;
@@ -495,6 +762,7 @@ export class HtmlUiHost {
       fit: !!spec.fit,
       fitDebounceMs: typeof spec.fit === "object" ? Math.max(0, spec.fit.debounceMs ?? 0) : 0,
       fitTimer: null,
+      a11yNodes: new Map(),
     };
     this.panels.set(id, panel);
     this.order.push(id);
@@ -560,6 +828,7 @@ export class HtmlUiHost {
         // Claim key routing host-side too — a panel that asks for DOM focus
         // wants the keys (modal overlays rely on this for Escape etc.).
         this.focusedPanel = p.id;
+        this.a11yBridge?.clearFocusExcept(p.id);
         mutate({ op: "focus", ...(t === undefined ? {} : tgt(t)) });
       },
       setMaxFps: (maxFps) => this.send({ type: "fps", id: p.id, maxFps }),
@@ -579,6 +848,7 @@ export class HtmlUiHost {
         // texture realloc. This is the cheap path for panels that track a
         // scrolled ancestor's content (chart overlays on docH bodies).
         if (resized) this.sendPanelResize(p);
+        this.syncA11yGeometry(p);
       },
       setDocHeight: (h) => {
         if (p.docH === h) return;
@@ -592,11 +862,14 @@ export class HtmlUiHost {
         this.markDirty();
         this.sendPanelResize(p);
       },
-      setSrcRect: (src) => {
-        if (src === null && p.src === null) return;
-        if (src && p.src && src.x === p.src.x && src.y === p.src.y && src.w === p.src.w && src.h === p.src.h) return;
-        p.src = src ? { ...src } : null;
+      setSrcRect: (src, opts) => {
+        const snap = opts?.snap ?? (opts?.fractional ? false : true);
+        const next = src ? snappedSrcRect(src, snap) : null;
+        if (next === null && p.src === null) return;
+        if (next && p.src && next.x === p.src.x && next.y === p.src.y && next.w === p.src.w && next.h === p.src.h) return;
+        p.src = next ? { ...next } : null;
         this.markDirty();
+        this.syncA11yGeometry(p);
       },
       setSprite: (sprite) => {
         if (sprite === null && p.sprite === null) return;
@@ -608,7 +881,7 @@ export class HtmlUiHost {
         p.sprite = sprite ? { src: { ...sprite.src }, at: { ...sprite.at }, modulate: sprite.modulate ? [...sprite.modulate] : undefined } : null;
         this.markDirty();
       },
-      setZ: (z) => { if (p.z === z) return; p.z = z; this.markDirty(); },
+      setZ: (z) => { if (p.z === z) return; p.z = z; this.markDirty(); this.syncA11yGeometry(p); },
       setInteractive: (on) => { p.spec.interactive = on; },
       onEvent: (fn) => { p.handlers.add(fn); return () => { p.handlers.delete(fn); }; },
       watchRects: (sels) => { this.send({ type: "watchRects", id: p.id, sels: [...sels] }); },
@@ -688,11 +961,12 @@ export class HtmlUiHost {
       p.rect = { x: 0, y: 0, w, h };
       p.zoom = z;
       this.markDirty();
-      if (p.fitDebounceMs <= 0) { this.sendPanelResize(p); return; }
+      if (p.fitDebounceMs <= 0) { this.sendPanelResize(p); this.syncA11yGeometry(p); return; }
       if (p.fitTimer) clearTimeout(p.fitTimer);
       p.fitTimer = setTimeout(() => {
         p.fitTimer = null;
         this.sendPanelResize(p);
+        this.syncA11yGeometry(p);
       }, p.fitDebounceMs);
     });
   }
@@ -712,6 +986,7 @@ export class HtmlUiHost {
     this.panels.forEach((p) => {
       if (p.fitTimer) { clearTimeout(p.fitTimer); p.fitTimer = null; }
       this.sendPanelResize(p);
+      this.syncA11yGeometry(p);
     });
   }
 
@@ -735,6 +1010,7 @@ export class HtmlUiHost {
     p.sabI32 = null;
     if (this.focusedPanel === id) this.focusedPanel = null;
     if (this.pointerDownOn === id) { this.pointerDownOn = null; this.onPressChange?.(null); }
+    this.a11yBridge?.removeSource(id);
     this.send({ type: "destroy", id });
   }
 
@@ -767,7 +1043,7 @@ export class HtmlUiHost {
 
   /** Doc-backend capabilities (populated by the `ready` handshake —
    *  `incrementalDom` is false until then, and forever on old cdylibs). */
-  get docCaps(): { incrementalDom: boolean } { return this.caps; }
+  get docCaps(): { incrementalDom: boolean; caretRect: boolean; accessibility: boolean } { return this.caps; }
 
   /** Which doc backend is live — "worker" (raster off-thread) or "local". */
   get backendKind(): "worker" | "local" { return this.backend.kind; }
@@ -992,8 +1268,20 @@ export class HtmlUiHost {
   }
 
   dispose(): void {
+    this.panels.forEach((p) => {
+      if (p.editing) this.input(p.id, { kind: "imeDisabled" });
+    });
+    if (this.imeArmed) {
+      this.imeArmed = false;
+      (globalThis as { __nativeWindow?: { stopTextInput?(): void } }).__nativeWindow?.stopTextInput?.();
+    }
     this.unsubInput.forEach((u) => u());
     this.unsubInput = [];
+    const win = (globalThis as { window?: { removeEventListener?(type: string, listener: (ev: unknown) => void): void } }).window;
+    this.a11yWindowListeners.forEach(([type, listener]) => win?.removeEventListener?.(type, listener));
+    this.a11yWindowListeners = [];
+    this.a11yBridge?.dispose();
+    this.a11yBridge = null;
     this.disarmCaretWake();
     if (this.moveTimer) { clearTimeout(this.moveTimer); this.moveTimer = null; }
     for (const p of this.panels.values()) { if (p.fitTimer) clearTimeout(p.fitTimer); this.retireTexture(p); p.ubo?.destroy(); p.spriteUbo?.destroy(); p.sab = null; p.sabI32 = null; }
@@ -1105,6 +1393,7 @@ export class HtmlUiHost {
           if (this.focusedPanel) {
             this.send({ type: "mutate", id: this.focusedPanel, ops: [{ op: "focus" }] });
             this.focusedPanel = null;
+            this.a11yBridge?.clearFocusExcept(undefined);
           }
           return;
         }
@@ -1115,6 +1404,7 @@ export class HtmlUiHost {
         this.pointerDownOn = p.id;
         this.onPressChange?.(p.id);
         this.focusedPanel = p.id;
+        this.a11yBridge?.clearFocusExcept(p.id);
         const c = local(p, e);
         input(p.id, { kind: "down", ...c, button: btn(e.button), mods: modsOf(e) });
       }, -10),
@@ -1148,7 +1438,7 @@ export class HtmlUiHost {
         // Only eat keys while a text-editable element holds focus — otherwise
         // app hotkeys stay live even when a panel is focused.
         if (p.editing) ctrl.stopPropagation();
-        input(p.id, { kind: "key", down: true, key: e.key, code: e.code, text: e.key.length === 1 ? e.key : undefined, mods: modsOf(e) });
+        input(p.id, { kind: "key", down: true, key: e.key, code: e.code, mods: modsOf(e) });
       }, -10),
       bus.onKeyUp((e: KeyboardEvent, ctrl: InputEventControl) => {
         const p = this.focusedPanel ? this.panels.get(this.focusedPanel) : null;
@@ -1157,6 +1447,46 @@ export class HtmlUiHost {
         input(p.id, { kind: "key", down: false, key: e.key, code: e.code, mods: modsOf(e) });
       }, -10),
     );
+
+    // Text insertion is commit-shaped, not keydown-shaped: winit delivers
+    // printable text as TEXTINPUT after keydown and IME output as Commit,
+    // while preedit carries the live marked composition. Routing insertion
+    // through these events keeps ordinary keys, dead keys, and CJK composition
+    // on one path and prevents raw composition keystrokes from appearing in
+    // the editor before the commit.
+    const win = (globalThis as {
+      window?: {
+        addEventListener?(type: string, listener: (ev: any) => void): void;
+        removeEventListener?(type: string, listener: (ev: any) => void): void;
+      };
+    }).window;
+    if (win?.addEventListener && win.removeEventListener) {
+      const editingPanel = () => {
+        const p = this.focusedPanel ? this.panels.get(this.focusedPanel) : null;
+        return p?.editing ? p : null;
+      };
+      const onTextInput = (ev: { text?: unknown }) => {
+        const p = editingPanel();
+        if (!p || typeof ev.text !== "string" || ev.text.length === 0) return;
+        input(p.id, { kind: "imeCommit", text: ev.text });
+      };
+      const onImePreedit = (ev: { text?: unknown; cursorStart?: unknown; cursorEnd?: unknown }) => {
+        const p = editingPanel();
+        if (!p || typeof ev.text !== "string") return;
+        input(p.id, {
+          kind: "imePreedit",
+          text: ev.text,
+          cursorStart: typeof ev.cursorStart === "number" ? ev.cursorStart : null,
+          cursorEnd: typeof ev.cursorEnd === "number" ? ev.cursorEnd : null,
+        });
+      };
+      win.addEventListener("textinput", onTextInput);
+      win.addEventListener("imepreedit", onImePreedit);
+      this.unsubInput.push(() => {
+        win.removeEventListener?.("textinput", onTextInput);
+        win.removeEventListener?.("imepreedit", onImePreedit);
+      });
+    }
   }
 
   private pointerDownOn: string | null = null;
@@ -1259,6 +1589,7 @@ export class HtmlUiHost {
         const p = this.panels.get(m.id);
         if (!p) return;
         p.caret = m.caret;
+        if (p.editing && this.imeArmed && p.caret) this.setImeRectFromDocRect(p, p.caret);
         this.markDirty();
         break;
       }
@@ -1269,6 +1600,7 @@ export class HtmlUiHost {
         }
         if (!p) return;
         p.caret = m.caret ?? null;
+        if (p.editing && this.imeArmed && p.caret) this.setImeRectFromDocRect(p, p.caret);
         if (m.gpu === true) {
           // GPU-direct: the worker already wrote the dirty rect into the
           // aliased panel texture — nothing to upload when it's the live
@@ -1352,6 +1684,29 @@ export class HtmlUiHost {
         });
         break;
       }
+      case "a11y": {
+        const p = this.panels.get(m.id);
+        if (!p || !this.a11yBridge) return;
+        p.a11yNodes = new Map(m.tree.nodes.map((entry) => {
+          const props = entry[1]?.properties ?? {};
+          const bounds = props.bounds && typeof props.bounds === "object" ? props.bounds as Record<string, unknown> : null;
+          return [Number(entry[0]), {
+            role: String(entry[1]?.role ?? "unknown"),
+            scrollX: Number(props.scrollX ?? 0) || 0,
+            scrollY: Number(props.scrollY ?? 0) || 0,
+            width: bounds ? Math.max(0, Number(bounds.x1 ?? 0) - Number(bounds.x0 ?? 0)) : 0,
+            height: bounds ? Math.max(0, Number(bounds.y1 ?? 0) - Number(bounds.y0 ?? 0)) : 0,
+          } satisfies A11yNodeMeta] as [number, A11yNodeMeta];
+        }));
+        this.a11yBridge.setSource(
+          m.id,
+          m.tree,
+          this.a11yGeometry(p),
+          (action) => this.handleA11yAction(p, action),
+        );
+        if (this.focusedPanel === p.id) this.a11yBridge.setSourceFocus(p.id, true);
+        break;
+      }
       case "attr": {
         const fn = this.attrReqs.get(m.reqId);
         this.attrReqs.delete(m.reqId);
@@ -1391,6 +1746,13 @@ export class HtmlUiHost {
       case "error": log.error("html-ui", `doc ${m.id} backend error: ${m.message}`); break;
       case "ready": {
         this.caps.incrementalDom = m.caps?.incrementalDom === true;
+        this.caps.caretRect = m.caps?.caretRect === true;
+        this.caps.accessibility = m.caps?.accessibility === true;
+        this.caps.ime = m.caps?.ime === true;
+        if (this.a11yBridge && !this.caps.accessibility) {
+          this.send({ type: "accessibility", enabled: false });
+          log.warn("html-ui", "blitz cdylib lacks dd_osr_accessibility_tree — accessibility bridge inactive");
+        }
         break;
       }
     }

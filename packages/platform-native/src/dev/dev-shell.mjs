@@ -787,6 +787,8 @@ async function main() {
           width: n.width ?? 1280,
           height: n.height ?? 720,
           focused: n.focused,
+          hidden: n.hidden,
+          skipTaskbar: n.skipTaskbar,
         },
         appId: n.appId,
         desktopAppId: n.desktopAppId,
