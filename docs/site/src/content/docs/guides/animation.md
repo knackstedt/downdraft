@@ -83,7 +83,17 @@ sm.setParameter("speed", currentSpeed);
 sm.update(dt);
 ```
 
-Transition conditions compare numeric parameters with `>`, `<`, `==`, `!=`, `>=`, `<=`; all conditions in a transition must pass. During a transition the machine blends weights between the two states over `duration`. (The `exitTime` field exists on the transition descriptor but is not currently evaluated by the machine — time-gated transitions need parameter-driven conditions today.)
+Transition conditions compare numeric parameters with `>`, `<`, `==`, `!=`, `>=`, `<=`; all conditions in a transition must pass. During a transition the machine blends weights between the two states over `duration`.
+
+`exitTime` optionally gates a transition on the source state's normalized clip time (`0` = start, `1` = end). The machine tracks state time using the state's `speed` and `loop` settings; a looping state becomes eligible after `exitTime` on each cycle, while a non-looping state remains eligible once it reaches the gate. `exitTime` is a gate, not a replacement for conditions — when both are present, both must pass:
+
+```typescript
+sm.addTransition("attack", "idle", {
+  duration: 0.12,
+  exitTime: 0.85, // don't leave the attack until the final 15% of the clip
+  conditions: [],
+});
+```
 
 ## Blend trees
 

@@ -966,6 +966,52 @@ describe("AnimationStateMachine advanced", () => {
     expect(sm.getCurrentState()).toBe("walk");
   });
 
+  it("should gate transitions on normalized exitTime", () => {
+    const skel = new Skeleton(makeSimpleSkeleton());
+    const player = new AnimationPlayer(skel);
+    const sm = new AnimationStateMachine(player);
+    const clip = makeSimpleClip();
+
+    sm.addState("idle", { clip });
+    sm.addState("walk", { clip });
+    sm.addTransition("idle", "walk", {
+      duration: 0.3,
+      conditions: [{ parameter: "speed", op: ">", value: 0.5 }],
+      exitTime: 0.5,
+    });
+    sm.setInitialState("idle");
+
+    sm.update(0.4, { speed: 1.0 });
+    expect(sm.getCurrentState()).toBe("idle");
+    expect(sm.isTransitioning()).toBe(false);
+
+    sm.update(0.1);
+    expect(sm.getCurrentState()).toBe("walk");
+    expect(sm.isTransitioning()).toBe(true);
+  });
+
+  it("should scale exitTime progress by state speed", () => {
+    const skel = new Skeleton(makeSimpleSkeleton());
+    const player = new AnimationPlayer(skel);
+    const sm = new AnimationStateMachine(player);
+    const clip = makeSimpleClip();
+
+    sm.addState("idle", { clip, speed: 0.5 });
+    sm.addState("walk", { clip });
+    sm.addTransition("idle", "walk", {
+      duration: 0.3,
+      conditions: [],
+      exitTime: 0.5,
+    });
+    sm.setInitialState("idle");
+
+    sm.update(0.9);
+    expect(sm.getCurrentState()).toBe("idle");
+
+    sm.update(0.1);
+    expect(sm.getCurrentState()).toBe("walk");
+  });
+
   it("should support start() as alias for setInitialState", () => {
     const skel = new Skeleton(makeSimpleSkeleton());
     const player = new AnimationPlayer(skel);

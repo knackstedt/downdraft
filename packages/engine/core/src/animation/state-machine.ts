@@ -43,6 +43,7 @@ export class AnimationStateMachine {
   private transitionTime = 0;
   private transitionDuration = 0;
   private transitioning = false;
+  private stateTime = 0;
   private parameters: Map<string, number> = new Map();
   private player: AnimationPlayer | null = null;
 
@@ -71,6 +72,7 @@ export class AnimationStateMachine {
     if (!this.states.has(name)) throw new Error(`State "${name}" not found`);
     this.currentState = name;
     this.transitioning = false;
+    this.stateTime = 0;
     this.playState(name, 1, 0);
   }
 
@@ -93,6 +95,8 @@ export class AnimationStateMachine {
       }
     }
     if (!this.currentState) return;
+
+    this.advanceStateTime(dt);
 
     if (this.transitioning) {
       this.transitionTime += dt;
@@ -230,11 +234,36 @@ export class AnimationStateMachine {
     }
   }
 
+  private advanceStateTime(dt: number): void {
+    if (!this.currentState) return;
+    const state = this.states.get(this.currentState);
+    if (!state) return;
+
+    this.stateTime += dt * state.speed;
+    const clip = this.getStateClip(this.currentState);
+    if (!clip || clip.duration <= 0) return;
+
+    if (state.loop) {
+      this.stateTime = this.stateTime % clip.duration;
+      if (this.stateTime < 0) this.stateTime += clip.duration;
+    } else {
+      this.stateTime = Math.max(0, Math.min(this.stateTime, clip.duration));
+    }
+  }
+
+  private normalizedStateTime(): number {
+    if (!this.currentState) return 0;
+    const clip = this.getStateClip(this.currentState);
+    if (!clip || clip.duration <= 0) return 1;
+    return this.stateTime / clip.duration;
+  }
+
   private checkTransitions(): void {
     if (!this.currentState) return;
 
     for (let _i = 0, _it = this.transitions, _n = _it.length; _i < _n; _i++) { const t = _it[_i];
       if (t.from !== this.currentState) continue;
+      if (t.exitTime !== undefined && this.normalizedStateTime() < t.exitTime) continue;
 
       let allMet = true;
       for (let _i = 0, _it = t.conditions, _n = _it.length; _i < _n; _i++) { const cond = _it[_i];
@@ -262,6 +291,7 @@ export class AnimationStateMachine {
     this.currentState = t.to;
     this.transitioning = true;
     this.transitionTime = 0;
+    this.stateTime = 0;
     this.transitionDuration = t.duration;
 
     const targetClip = this.getStateClip(t.to);
