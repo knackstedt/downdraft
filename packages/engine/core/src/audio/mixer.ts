@@ -10,7 +10,7 @@ export interface MixerChannelState {
 const DEFAULT_CHANNELS: AudioChannel[] = ["master", "sfx", "music", "voice", "ambient", "ui"];
 
 const DEFAULT_EFFECT_PARAMS: Record<AudioEffectType, Record<string, number>> = {
-  reverb: { roomSize: 0.5, decay: 0.5, diffusion: 0.7 },
+  reverb: { roomSize: 0.5, decay: 0.5, diffusion: 0.7, mix: 0.3 },
   lowpass: { cutoff: 1000, resonance: 0.1 },
   highpass: { cutoff: 100, resonance: 0.1 },
   echo: { delay: 0.3, feedback: 0.4, mix: 0.3 },
@@ -21,7 +21,6 @@ const DEFAULT_EFFECT_PARAMS: Record<AudioEffectType, Record<string, number>> = {
 export class AudioMixer {
   private backend: AudioBackend;
   private channels: Map<AudioChannel, MixerChannelState> = new Map();
-  private nextEffectId = 1;
 
   constructor(backend: AudioBackend) {
     this.backend = backend;
@@ -82,7 +81,7 @@ export class AudioMixer {
     return this.isMuted(channel);
   }
 
-  addEffect(channel: AudioChannel, typeOrEffect: AudioEffectType | AudioEffectDesc, params?: Partial<Record<string, number>>, wet = 1.0, dry = 1.0): number {
+  addEffect(channel: AudioChannel, typeOrEffect: AudioEffectType | AudioEffectDesc, params?: Partial<Record<string, number>>, wet?: number, dry?: number): number {
     const state = this.channels.get(channel);
     if (!state) return -1;
     let effect: AudioEffectDesc;
@@ -97,12 +96,11 @@ export class AudioMixer {
       };
     }
     const id = this.backend.addEffect(channel, effect);
-    const safeId = id >= 0 ? id : this.nextEffectId;
-    if (safeId === this.nextEffectId) {
-      this.nextEffectId = (this.nextEffectId + 1) % 0x7fffffff;
-    }
-    state.effects.set(safeId, effect);
-    return safeId;
+    // A backend that cannot realize the effect must not be hidden behind a
+    // local bookkeeping ID — callers need to know the DSP graph did not change.
+    if (id < 0) return -1;
+    state.effects.set(id, effect);
+    return id;
   }
 
   removeEffect(channel: AudioChannel, effectId: number): void {

@@ -91,6 +91,25 @@ describe("AudioMixer", () => {
     mixer.addEffect("master", effect);
     mixer.removeEffect("master", 0);
   });
+
+  it("returns -1 and does not record effects the backend rejects", () => {
+    const backend = makeMockBackend();
+    backend.addEffect = () => -1;
+    const mixer = new AudioMixer(backend);
+    const id = mixer.addEffect("sfx", "lowpass");
+    expect(id).toBe(-1);
+    expect(mixer.getChannelState("sfx")?.effects.size).toBe(0);
+  });
+
+  it("uses backend-issued effect ids", () => {
+    const backend = makeMockBackend();
+    let next = 41;
+    backend.addEffect = () => next++;
+    const mixer = new AudioMixer(backend);
+    const id = mixer.addEffect("sfx", "lowpass");
+    expect(id).toBe(41);
+    expect(mixer.getChannelState("sfx")?.effects.has(41)).toBe(true);
+  });
 });
 
 describe("AudioEngine", () => {

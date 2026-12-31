@@ -20,7 +20,7 @@ export interface ControllerSnapshot {
   /** Button bits 32+ (touchpad/paddles/misc). */
   buttonsHi: number;
   /** lx ly rx ry lt rt dpadX dpadY — triggers 0..1, sticks/dpad -1..1. */
-  axes: number[];
+  axes: ArrayLike<number>;
 }
 
 /**
@@ -205,7 +205,7 @@ export class LocalPlayerManager {
           [0, 0, 0],
           0,
           [snap.buttonsLo, snap.buttonsHi],
-          snap.axes,
+          Array.from(snap.axes),
           device.controllerIndex,
         );
       }

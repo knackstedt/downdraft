@@ -5,6 +5,7 @@
 // is the key inside it ("a", "cross", "dpad-up", ...).
 // ============================================================================
 
+import { describeDigitalControl, type DigitalControl } from "@downdraft/engine/input/action-map";
 import { GP_BTN, PadType, type PadTypeValue } from "@downdraft/engine/sab/controller-devices";
 
 export interface GlyphResult {
@@ -90,4 +91,19 @@ export function glyphFor(padType: PadTypeValue, bit: number): GlyphResult {
     return { set, glyph: common };
   }
   return { set, glyph: `btn-${bit}` };
+}
+
+/** Resolve an action-map digital control to the most specific display glyph
+ *  available for a connected pad. Keyboard/mouse controls fall back to the
+ *  core descriptor token; controller buttons use the pad-family glyph table. */
+export function glyphForDigitalControl(
+  control: DigitalControl,
+  padType: PadTypeValue,
+): GlyphResult & { label: string } {
+  if (control.type === "controllerButton") {
+    const g = glyphFor(padType, control.button);
+    return { ...g, label: g.glyph };
+  }
+  const descriptor = describeDigitalControl(control);
+  return { set: descriptor.device, glyph: descriptor.token, label: descriptor.label };
 }

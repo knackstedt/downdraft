@@ -34,7 +34,7 @@ export interface PadKeyBinding {
 /**
  * Write one device-table slot into a player's app-input fields:
  *   axes 0..7   → gpAxes (lx ly rx ry lt rt dpadX dpadY)
- *   buttonsLo   → gpBtn bitmask (W3C standard order)
+ *   buttonsLo/Hi → gpBtn u32 bitmask pair (W3C standard order)
  *   bindings    → optional synthesized key bits (applied on top of DOM keys)
  *   sets/clears the INP_FLAG.HAS_CONTROLLER flag accordingly.
  */
@@ -49,18 +49,20 @@ export function writePadToInput(
   const d = reader.readSlot(deviceSlot, out);
   if (!d) {
     for (let i = 0; i < AXIS_COUNT; i++) writer.setControllerAxis(playerIdx, i, 0);
-    for (let b = 0; b < BTN_COUNT; b++) writer.setControllerButton(playerIdx, b, false);
+    for (let b = 0; b < BTN_COUNT * 2; b++) writer.setControllerButton(playerIdx, b, false);
     return;
   }
   for (let i = 0; i < AXIS_COUNT; i++) writer.setControllerAxis(playerIdx, i, d.axes[i]);
   for (let b = 0; b < BTN_COUNT; b++) {
     writer.setControllerButton(playerIdx, b, (d.buttonsLo & (1 << b)) !== 0);
+    writer.setControllerButton(playerIdx, 32 + b, (d.buttonsHi & (1 << b)) !== 0);
   }
   if (bindings) {
     for (const bind of bindings.values()) {
       let active = false;
       if (bind.button !== undefined) {
-        active = (d.buttonsLo & (1 << bind.button)) !== 0;
+        const word = bind.button >= 32 ? d.buttonsHi : d.buttonsLo;
+        active = (word & (1 << (bind.button % 32))) !== 0;
       }
       if (!active && bind.axis !== undefined) {
         const v = d.axes[bind.axis];

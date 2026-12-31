@@ -59,15 +59,46 @@ backend.stop(handle.sourceId);
 
 Finished one-shots are reaped automatically on the next `update()` — call `backend.update(dt)` once per sim tick. Note the ABI detail: `pitch`/`pan` ride optional FFI exports, so a stale pre-export cdylib silently no-ops them (a warning is logged at load) — rebuild the native lib if pitch or pan does nothing.
 
-## Positional audio — honest status
+## Positional audio
 
-The API surface for spatial audio exists end to end: sources carry `position`, `velocity`, `minDistance`/`maxDistance`/`rolloffFactor`; the listener (`setListener`) carries position/orientation; an `audio-position` SAB channel schema exists for cross-thread sync. **What is not currently implemented is the attenuation math itself** — nothing in the backend converts source-to-listener distance into volume/pan each frame. Today, positional control means setting `pan` and `volume` yourself (possibly from the positions you already sync). Treat `spatial`/`spatialized` flags and the distance model as forward-looking data, not working attenuation.
+Spatial sources carry `position`, `velocity`, `minDistance`/`maxDistance`/`rolloffFactor`; the listener (`setListener`) carries position/orientation. On each backend `update()` the Kira backend computes stereo pan and distance attenuation for sources with `spatial: true` and applies the result to native playback. Four-component listener orientations are quaternions rotating world-forward `[0,0,-1]`; three-component orientations are treated as forward vectors.
+
+The attenuation model is inverse-distance with a linear fade to silence at `maxDistance`: inside `minDistance` gain is 1, beyond `maxDistance` gain is 0, and `rolloffFactor` controls how quickly the inverse term falls between them. Automatic panning replaces the manual `pan` value for spatial sources; non-spatial sources continue to use their explicit `pan`. Velocity is retained for future Doppler support but is not currently audible.
+
+An `audio-position` SAB channel schema exists for cross-thread sync, and the spatial math helpers (`computeDistanceAttenuation`, `computeSpatialPan`, `computeSpatialization`) are exported from `@downdraft/engine` for apps that need matching CPU-side behavior.
 
 ## Channels and mixing
 
-Sources are tagged with a channel: `master`, `sfx`, `music`, `voice`, `ambient`, `ui`. Per-channel volume multiplies into source volume at the backend (`setChannelVolume(channel, v)`, `setChannelMuted(channel, bool)`), which covers the standard "music volume / sfx volume" settings sliders without touching individual sources.
+Sources are tagged with a channel: `master`, `sfx`, `music`, `voice`, `ambient`, `ui`. With the current native cdylib these are real Kira mixer buses: the master bus is the parent of the five content buses, so master volume/mute and master effects affect the whole mix while channel volume/mute and channel effects affect only that channel. Older cdylibs lacking the optional channel-bus exports degrade to per-source volume multiplication; effects are unavailable in that compatibility mode.
 
-Effects (`reverb`, `lowpass`, `highpass`, `echo`, `distortion`, `chorus`) exist in the shared `AudioBackend` interface and the `AudioMixer` wrapper API — **but the Kira backend currently stubs them** (`addEffect` returns -1). Don't ship a feature depending on mixer effects without verifying backend support first.
+`setChannelVolume(channel, v)` and `setChannelMuted(channel, bool)` cover the standard "music volume / sfx volume" settings sliders without touching individual sources. Moving an already-playing source with `setSourceChannel` re-spawns it on the destination bus at the same playback position because Kira sounds cannot migrate between tracks; expect at most a very small gap and prefer assigning the channel before playback.
+
+### Mixer effects
+
+The shared `AudioBackend` interface and `AudioMixer` wrapper support `reverb`, `lowpass`, `highpass`, `echo`, `distortion`, and `chorus` on the native Kira backend:
+
+```typescript
+const mixer = new AudioMixer(backend);
+const reverb = mixer.addEffect("sfx", "reverb", {
+  decay: 0.7,
+  damping: 0.2,
+  mix: 0.25,
+});
+mixer.updateEffect("sfx", reverb, { damping: 0.4 });
+mixer.removeEffect("sfx", reverb);
+```
+
+`wet` and `dry` are independent post-effect gains. As a convenience, `params.mix` becomes a wet/dry crossfade when explicit `wet`/`dry` values are omitted (`wet = mix`, `dry = 1 - mix`); insert-style effects such as filters default to fully wet. `AudioMixer.addEffect` returns the backend-issued effect id, or `-1` when the backend cannot realize the effect — the failure is not hidden behind local bookkeeping state.
+
+The generic parameter names map onto Kira's DSP as follows:
+
+- `reverb`: `decay`/`feedback` → feedback, `damping` → damping, `stereoWidth`/`roomSize` → stereo width. `diffusion` is accepted for API compatibility but Kira's reverb has no equivalent parameter.
+- `lowpass`/`highpass`: `cutoff`, `resonance`.
+- `echo`: `delay` in seconds, `feedback` as linear amplitude.
+- `distortion`: `drive` is a 0..1 intensity mapped to 0..24 dB; `threshold >= 0.5` selects hard clipping, otherwise soft clipping.
+- `chorus`: `rate` in Hz and `depth` in 0..1, implemented as a custom modulated-delay effect because Kira does not ship a chorus primitive.
+
+Changing DSP parameters other than wet/dry rebuilds that effect node, so echo/reverb tails reset; wet/dry-only updates do not. This favors simple dynamic mixing over clickless structural automation. `seek()` is implemented through the optional native seek export; a stale cdylib lacking it leaves seek as a no-op, as before.
 
 ## The `AudioEngine` convenience wrapper
 

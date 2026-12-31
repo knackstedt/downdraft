@@ -6,7 +6,6 @@ import { RenderPass } from "../index";
 import { pipelinePool } from "../render/pipeline-pool";
 import { createValidatedShaderModule } from "../render/shader-validator";
 import type { ParticleGPUData } from "./particle-data";
-import { packParticleBuffer } from "./particle-data";
 
 // ─── Uniform structs (single source of truth for layout) ───────────────────
 const CameraUniformsStruct: WgslStruct = wgsl.struct("CameraUniforms", {
@@ -61,7 +60,22 @@ fn vs_main(
 
   let corner = corners[vi];
   let rotated = rotate2d(corner, rotation);
-  let worldPos = position + vec3<f32>(rotated * size, 0.0);
+
+  // Spherical billboard basis from the camera position. Dead GPU instances
+  // sit at the origin with size 0, so keep the basis finite even when the
+  // center coincides with the camera.
+  var forward = vec3<f32>(0.0, 0.0, 1.0);
+  let toParticle = position - camera.cameraPos;
+  if (length(toParticle) > 0.000001) {
+    forward = normalize(toParticle);
+  }
+  var upRef = vec3<f32>(0.0, 1.0, 0.0);
+  if (abs(forward.y) > 0.99) {
+    upRef = vec3<f32>(1.0, 0.0, 0.0);
+  }
+  let right = normalize(cross(upRef, forward));
+  let up = cross(forward, right);
+  let worldPos = position + right * (rotated.x * size) + up * (rotated.y * size);
 
   var output: VertexOutput;
   output.clipPosition = camera.viewProj * vec4<f32>(worldPos, 1.0);
@@ -113,7 +127,22 @@ fn vs_main(
 
   let corner = corners[vi];
   let rotated = rotate2d(corner, rotation);
-  let worldPos = position + vec3<f32>(rotated * size, 0.0);
+
+  // Spherical billboard basis from the camera position. Dead GPU instances
+  // sit at the origin with size 0, so keep the basis finite even when the
+  // center coincides with the camera.
+  var forward = vec3<f32>(0.0, 0.0, 1.0);
+  let toParticle = position - camera.cameraPos;
+  if (length(toParticle) > 0.000001) {
+    forward = normalize(toParticle);
+  }
+  var upRef = vec3<f32>(0.0, 1.0, 0.0);
+  if (abs(forward.y) > 0.99) {
+    upRef = vec3<f32>(1.0, 0.0, 0.0);
+  }
+  let right = normalize(cross(upRef, forward));
+  let up = cross(forward, right);
+  let worldPos = position + right * (rotated.x * size) + up * (rotated.y * size);
 
   var output: VertexOutput;
   output.clipPosition = camera.viewProj * vec4<f32>(worldPos, 1.0);
@@ -133,18 +162,62 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
 
 const INSTANCE_STRIDE = 48; // 3 pos + 4 color + 1 size + 1 rot + padding = 12 floats * 4
 
+const ADDITIVE_BLEND: GPUBlendState = {
+  color: { srcFactor: "src-alpha", dstFactor: "one", operation: "add" },
+  alpha: { srcFactor: "one", dstFactor: "one", operation: "add" },
+};
+
+const ALPHA_BLEND: GPUBlendState = {
+  color: { srcFactor: "src-alpha", dstFactor: "one-minus-src-alpha", operation: "add" },
+  alpha: { srcFactor: "one", dstFactor: "one-minus-src-alpha", operation: "add" },
+};
+
+function particlePipelineDescriptor(
+  shaderModule: GPUShaderModule,
+  surfaceFormat: GPUTextureFormat,
+  blend: GPUBlendState,
+): GPURenderPipelineDescriptor {
+  return {
+    layout: "auto",
+    vertex: {
+      module: shaderModule,
+      entryPoint: "vs_main",
+      buffers: [{
+        arrayStride: INSTANCE_STRIDE,
+        stepMode: "instance",
+        attributes: [
+          { shaderLocation: 0, offset: 0, format: "float32x3" },
+          { shaderLocation: 1, offset: 12, format: "float32x4" },
+          { shaderLocation: 2, offset: 28, format: "float32" },
+          { shaderLocation: 3, offset: 32, format: "float32" },
+        ],
+      }],
+    },
+    fragment: {
+      module: shaderModule,
+      entryPoint: "fs_main",
+      targets: [{ format: surfaceFormat, blend }],
+    },
+    primitive: { topology: "triangle-list" },
+  };
+}
+
 export class ParticleRenderPass extends RenderPass {
   name = "particle-render";
   private device: GPUDevice | null = null;
   private surfaceFormat: GPUTextureFormat;
   private pipeline: GPURenderPipeline | null = null;
+  private pipelineAlpha: GPURenderPipeline | null = null;
   private pipelineNoTex: GPURenderPipeline | null = null;
+  private pipelineNoTexAlpha: GPURenderPipeline | null = null;
   private shaderModule: GPUShaderModule | null = null;
   private shaderModuleNoTex: GPUShaderModule | null = null;
   private instanceBuffer: GPUBuffer | null = null;
   private cameraBuffer: GPUBuffer | null = null;
   private bindGroup: GPUBindGroup | null = null;
+  private bindGroupAlpha: GPUBindGroup | null = null;
   private bindGroupNoTex: GPUBindGroup | null = null;
+  private bindGroupNoTexAlpha: GPUBindGroup | null = null;
   private texture: GPUTexture | null = null;
   private textureView: GPUTextureView | null = null;
   private sampler: GPUSampler | null = null;
@@ -195,7 +268,7 @@ export class ParticleRenderPass extends RenderPass {
       minFilter: "linear",
     });
 
-    // Kick both pipeline compiles on the device-wide async pool — they run
+    // Kick pipeline compiles on the device-wide async pool — they run
     // off the render thread; renderInstances() retries acquisition until
     // ready and skips drawing while pending.
     this.ensurePipelines();
@@ -206,95 +279,73 @@ export class ParticleRenderPass extends RenderPass {
     const device = this.device;
     const pool = pipelinePool(device);
     const surfaceFormat = this.surfaceFormat;
+    const shaderModule = this.shaderModule;
+    const shaderModuleNoTex = this.shaderModuleNoTex;
 
-    // Pipeline with texture
     if (!this.pipeline) {
-      const shaderModule = this.shaderModule;
-      this.pipeline = pool.acquireRender(`particles:${surfaceFormat}`, () => ({
-        layout: "auto",
-        vertex: {
-          module: shaderModule,
-          entryPoint: "vs_main",
-          buffers: [{
-            arrayStride: INSTANCE_STRIDE,
-            stepMode: "instance",
-            attributes: [
-              { shaderLocation: 0, offset: 0, format: "float32x3" },   // position
-              { shaderLocation: 1, offset: 12, format: "float32x4" },  // color
-              { shaderLocation: 2, offset: 28, format: "float32" },     // size
-              { shaderLocation: 3, offset: 32, format: "float32" },     // rotation
-            ],
-          }],
-        },
-        fragment: {
-          module: shaderModule,
-          entryPoint: "fs_main",
-          targets: [{
-            format: surfaceFormat,
-            blend: {
-              color: { srcFactor: "src-alpha", dstFactor: "one", operation: "add" },
-              alpha: { srcFactor: "one", dstFactor: "one", operation: "add" },
-            },
-          }],
-        },
-        primitive: { topology: "triangle-list" },
-      }));
+      this.pipeline = pool.acquireRender(`particles:additive:${surfaceFormat}`, () =>
+        particlePipelineDescriptor(shaderModule, surfaceFormat, ADDITIVE_BLEND));
     }
-
-    // Bind group needs the resolved pipeline's layout — build it late.
-    if (this.pipeline && !this.bindGroup && this.textureView && this.sampler) {
-      this.bindGroup = device.createBindGroup({
-        layout: this.pipeline.getBindGroupLayout(0),
-        entries: [
-          { binding: 0, resource: { buffer: this.cameraBuffer } },
-          { binding: 1, resource: this.textureView },
-          { binding: 2, resource: this.sampler },
-        ],
-      });
+    if (!this.pipelineAlpha) {
+      this.pipelineAlpha = pool.acquireRender(`particles:alpha:${surfaceFormat}`, () =>
+        particlePipelineDescriptor(shaderModule, surfaceFormat, ALPHA_BLEND));
     }
-
-    // Pipeline without texture (procedural soft particle)
     if (!this.pipelineNoTex) {
-      const shaderModuleNoTex = this.shaderModuleNoTex;
-      this.pipelineNoTex = pool.acquireRender(`particles-notex:${surfaceFormat}`, () => ({
-        layout: "auto",
-        vertex: {
-          module: shaderModuleNoTex,
-          entryPoint: "vs_main",
-          buffers: [{
-            arrayStride: INSTANCE_STRIDE,
-            stepMode: "instance",
-            attributes: [
-              { shaderLocation: 0, offset: 0, format: "float32x3" },
-              { shaderLocation: 1, offset: 12, format: "float32x4" },
-              { shaderLocation: 2, offset: 28, format: "float32" },
-              { shaderLocation: 3, offset: 32, format: "float32" },
-            ],
-          }],
-        },
-        fragment: {
-          module: shaderModuleNoTex,
-          entryPoint: "fs_main",
-          targets: [{
-            format: surfaceFormat,
-            blend: {
-              color: { srcFactor: "src-alpha", dstFactor: "one", operation: "add" },
-              alpha: { srcFactor: "one", dstFactor: "one", operation: "add" },
-            },
-          }],
-        },
-        primitive: { topology: "triangle-list" },
-      }));
+      this.pipelineNoTex = pool.acquireRender(`particles-notex:additive:${surfaceFormat}`, () =>
+        particlePipelineDescriptor(shaderModuleNoTex, surfaceFormat, ADDITIVE_BLEND));
+    }
+    if (!this.pipelineNoTexAlpha) {
+      this.pipelineNoTexAlpha = pool.acquireRender(`particles-notex:alpha:${surfaceFormat}`, () =>
+        particlePipelineDescriptor(shaderModuleNoTex, surfaceFormat, ALPHA_BLEND));
+    }
+
+    // Bind groups need the resolved pipelines' layouts — build them late.
+    if (this.textureView && this.sampler) {
+      if (this.pipeline && !this.bindGroup) {
+        this.bindGroup = device.createBindGroup({
+          layout: this.pipeline.getBindGroupLayout(0),
+          entries: [
+            { binding: 0, resource: { buffer: this.cameraBuffer } },
+            { binding: 1, resource: this.textureView },
+            { binding: 2, resource: this.sampler },
+          ],
+        });
+      }
+      if (this.pipelineAlpha && !this.bindGroupAlpha) {
+        this.bindGroupAlpha = device.createBindGroup({
+          layout: this.pipelineAlpha.getBindGroupLayout(0),
+          entries: [
+            { binding: 0, resource: { buffer: this.cameraBuffer } },
+            { binding: 1, resource: this.textureView },
+            { binding: 2, resource: this.sampler },
+          ],
+        });
+      }
     }
 
     if (this.pipelineNoTex && !this.bindGroupNoTex) {
       this.bindGroupNoTex = device.createBindGroup({
         layout: this.pipelineNoTex.getBindGroupLayout(0),
-        entries: [
-          { binding: 0, resource: { buffer: this.cameraBuffer } },
-        ],
+        entries: [{ binding: 0, resource: { buffer: this.cameraBuffer } }],
       });
     }
+    if (this.pipelineNoTexAlpha && !this.bindGroupNoTexAlpha) {
+      this.bindGroupNoTexAlpha = device.createBindGroup({
+        layout: this.pipelineNoTexAlpha.getBindGroupLayout(0),
+        entries: [{ binding: 0, resource: { buffer: this.cameraBuffer } }],
+      });
+    }
+  }
+
+  private selectPipeline(additive: boolean): { pipeline: GPURenderPipeline; bindGroup: GPUBindGroup } | null {
+    if (this.useTexture) {
+      const pipeline = additive ? this.pipeline : this.pipelineAlpha;
+      const bindGroup = additive ? this.bindGroup : this.bindGroupAlpha;
+      return pipeline && bindGroup ? { pipeline, bindGroup } : null;
+    }
+    const pipeline = additive ? this.pipelineNoTex : this.pipelineNoTexAlpha;
+    const bindGroup = additive ? this.bindGroupNoTex : this.bindGroupNoTexAlpha;
+    return pipeline && bindGroup ? { pipeline, bindGroup } : null;
   }
 
   setCamera(viewProj: Mat4, cameraPos: [number, number, number]): void {
@@ -311,17 +362,14 @@ export class ParticleRenderPass extends RenderPass {
     // Rebuild the bind group once the pipeline resolves (it may still be
     // compiling asynchronously when setTexture is called).
     this.bindGroup = null;
+    this.bindGroupAlpha = null;
     this.useTexture = true;
     this.ensurePipelines();
   }
 
-  renderInstances(ctx: GraphRenderContext, data: ParticleGPUData, maxParticles: number): void {
+  renderInstances(ctx: GraphRenderContext, data: ParticleGPUData, maxParticles: number, additive: boolean = true): void {
     if (!this.device || !ctx.pass) return;
     this.ensurePipelines();
-    const textured = this.useTexture && this.pipeline !== null && this.bindGroup !== null;
-    if (!textured && !(this.pipelineNoTex && this.bindGroupNoTex)) return;
-
-    const packed = packParticleBuffer(data, maxParticles);
     const activeCount = this._countActive(data, maxParticles);
     if (activeCount === 0) return;
 
@@ -348,15 +396,28 @@ export class ParticleRenderPass extends RenderPass {
 
     const tracked = ctx.pass;
 
-    if (textured) {
-      tracked.setPipeline(this.pipeline!);
-      tracked.setBindGroup(0, this.bindGroup!);
-    } else {
-      tracked.setPipeline(this.pipelineNoTex!);
-      tracked.setBindGroup(0, this.bindGroupNoTex!);
-    }
+    const selected = this.selectPipeline(additive);
+    if (!selected) return;
+    tracked.setPipeline(selected.pipeline);
+    tracked.setBindGroup(0, selected.bindGroup);
     tracked.setVertexBuffer(0, this.instanceBuffer!);
     tracked.draw(6, Math.min(activeCount, this.maxInstances));
+  }
+
+
+  /** Render GPU-computed particles directly from a tightly packed instance
+   * buffer written by ParticleComputePass. Dead instances have size 0 and
+   * collapse to degenerate triangles, so no CPU readback/compaction is needed. */
+  renderGpuInstances(ctx: GraphRenderContext, instanceBuffer: GPUBuffer, maxParticles: number, additive: boolean = true): void {
+    if (!this.device || !ctx.pass || maxParticles <= 0) return;
+    this.ensurePipelines();
+    const tracked = ctx.pass;
+    const selected = this.selectPipeline(additive);
+    if (!selected) return;
+    tracked.setPipeline(selected.pipeline);
+    tracked.setBindGroup(0, selected.bindGroup);
+    tracked.setVertexBuffer(0, instanceBuffer);
+    tracked.draw(6, Math.min(maxParticles, this.maxInstances));
   }
 
   private _countActive(data: ParticleGPUData, max: number): number {
@@ -381,7 +442,13 @@ export class ParticleRenderPass extends RenderPass {
     this.texture = null;
     this.textureView = null;
     this.pipeline = null;
+    this.pipelineAlpha = null;
     this.pipelineNoTex = null;
+    this.pipelineNoTexAlpha = null;
+    this.bindGroup = null;
+    this.bindGroupAlpha = null;
+    this.bindGroupNoTex = null;
+    this.bindGroupNoTexAlpha = null;
     this._cameraView = null;
     this._cameraBuf = null;
   }

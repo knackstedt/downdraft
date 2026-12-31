@@ -178,6 +178,12 @@ export interface SimWorkerControl {
    * the reseeded stream too.
    */
   setSeed(seed: number): void;
+  /**
+   * Deterministic RNG stream exposed as `ctx.rng` during ticks. The returned
+   * closure stays valid across `setSeed()` reseeds, so sim bootstrap code can
+   * pass it to library constructors during `onInit`.
+   */
+  getRng(): RngFn;
 }
 
 export interface CreateSimWorkerOptions {
@@ -480,6 +486,7 @@ export function createSimWorker(opts: CreateSimWorkerOptions): SimWorkerControl 
   const control: SimWorkerControl = {
     pause: () => { paused = true; },
     setSeed: (seed: number) => { rngImpl = mulberry32(seed); },
+    getRng: () => rng,
     resume: () => {
       paused = false;
       lastTick = performance.now();

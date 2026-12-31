@@ -15,11 +15,13 @@ export class WeatherSystem {
   private targetWindSpeed = 2;
   private weatherIntensityMul = 1.0;
   private simTime = 0;
+  private rng: () => number;
 
-  constructor(biomeProvider: BiomeProvider, weatherIntensityMul = 1.0, config?: Partial<WeatherConfig>) {
+  constructor(biomeProvider: BiomeProvider, weatherIntensityMul = 1.0, config?: Partial<WeatherConfig>, rng?: () => number) {
     this.biomeProvider = biomeProvider;
     this.weatherIntensityMul = weatherIntensityMul;
     this.config = { ...DEFAULT_WEATHER_CONFIG, ...config };
+    this.rng = rng ?? Math.random;
     this.state = {
       type: WeatherType.Clear,
       intensity: 0,
@@ -60,10 +62,10 @@ export class WeatherSystem {
 
   private transitionWeather(timeOfDay: number): void {
     const isNight = timeOfDay > this.config.nightStartFrac || timeOfDay < this.config.nightEndFrac;
-    const roll = Math.random();
+    const roll = this.rng();
 
     if (roll < this.config.clearChance) {
-      const cloudRoll = Math.random();
+      const cloudRoll = this.rng();
       if (cloudRoll < this.config.fullClearChance) {
         this.state.type = WeatherType.Clear;
         this.state.intensity = 0;
@@ -75,13 +77,13 @@ export class WeatherSystem {
         this.state.intensity = 0.6 * this.weatherIntensityMul;
       }
     } else {
-      const stormRoll = Math.random();
+      const stormRoll = this.rng();
       if (stormRoll < 0.4) {
         this.state.type = WeatherType.Rain;
-        this.state.intensity = (0.5 + Math.random() * 0.3) * this.weatherIntensityMul;
+        this.state.intensity = (0.5 + this.rng() * 0.3) * this.weatherIntensityMul;
       } else if (stormRoll < 0.65) {
         this.state.type = WeatherType.Storm;
-        this.state.intensity = (0.7 + Math.random() * 0.3) * this.weatherIntensityMul;
+        this.state.intensity = (0.7 + this.rng() * 0.3) * this.weatherIntensityMul;
       } else if (stormRoll < 0.85) {
         this.state.type = WeatherType.Fog;
         this.state.intensity = 0.4 * this.weatherIntensityMul;
@@ -91,8 +93,8 @@ export class WeatherSystem {
       }
     }
 
-    if (Math.random() < this.config.rareEventChance) {
-      const rareRoll = Math.random();
+    if (this.rng() < this.config.rareEventChance) {
+      const rareRoll = this.rng();
       if (rareRoll < 0.34) {
         this.state.type = WeatherType.Eclipse;
         this.state.intensity = 0.8;
@@ -121,14 +123,14 @@ export class WeatherSystem {
     } else if (this.state.isRareEvent) {
       this.state.duration = this.config.maxDuration;
     } else {
-      this.state.duration = this.config.minDuration + Math.random() * (this.config.maxDuration - this.config.minDuration);
+      this.state.duration = this.config.minDuration + this.rng() * (this.config.maxDuration - this.config.minDuration);
     }
     this.state.cooldown = 5;
 
     if (this.state.type === WeatherType.Storm || this.state.type === WeatherType.HellStorm) {
-      this.targetWindSpeed = 15 + Math.random() * 10;
+      this.targetWindSpeed = 15 + this.rng() * 10;
     } else if (this.state.type === WeatherType.Rain) {
-      this.targetWindSpeed = 8 + Math.random() * 4;
+      this.targetWindSpeed = 8 + this.rng() * 4;
     } else if (this.state.type === WeatherType.Overcast || this.state.type === WeatherType.Snow) {
       this.targetWindSpeed = 5;
     } else {

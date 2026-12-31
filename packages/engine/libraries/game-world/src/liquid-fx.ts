@@ -14,7 +14,7 @@
 // splashes/explosions); this module is purely visual.
 // ============================================================================
 
-import { ENT } from "@downdraft/engine";
+import { ENT, type RngFn } from "@downdraft/engine";
 import {
     LIQUID_KINDS, LIQUID_PATTERN_ID, liquidKind,
     type LiquidBodyDef, type LiquidKindDef, type LiquidKindId,
@@ -659,6 +659,7 @@ export class LiquidFX {
 
   private dummyHeightTex: GPUTexture | null = null;
   private time = 0;
+  private rng: RngFn;
   /** Crust-pattern shader variant (0-3) — dev preview switcher, MCP-drivable. */
 
 
@@ -670,6 +671,7 @@ export class LiquidFX {
     lightingBuf: GPUBuffer,
     shadowRes?: { buf: GPUBuffer; view: GPUTextureView; sampler: GPUSampler } | null,
     defs: LiquidBodyDef[] = [],
+    rng: RngFn = Math.random,
   ) {
     this.device = device;
     this.format = format;
@@ -678,6 +680,7 @@ export class LiquidFX {
     this.shadowBuf = shadowRes?.buf ?? null;
     this.shadowView = shadowRes?.view ?? null;
     this.shadowSampler = shadowRes?.sampler ?? null;
+    this.rng = rng;
     this.buildPipelines();
     this.buildBodies(defs);
   }
@@ -948,22 +951,22 @@ export class LiquidFX {
     const n = Math.min(40, Math.round(4 + d.speed * 5 * kind.splashiness));
     const steam = d.steam === 1;
     for (let i = 0; i < n; i++) {
-      const a = Math.random() * Math.PI * 2;
-      const sp = (0.5 + Math.random() * 1.5) * Math.min(4, 0.5 + d.speed * 0.5);
+      const a = this.rng() * Math.PI * 2;
+      const sp = (0.5 + this.rng() * 1.5) * Math.min(4, 0.5 + d.speed * 0.5);
       this.spawn({
         x: d.x, y: d.y + 0.02, z: d.z,
         vx: Math.cos(a) * sp * (steam ? 0.3 : 1),
-        vy: steam ? 0.8 + Math.random() : (1.5 + Math.random() * 2.5) * Math.min(3, 0.4 + d.speed * 0.35),
+        vy: steam ? 0.8 + this.rng() : (1.5 + this.rng() * 2.5) * Math.min(3, 0.4 + d.speed * 0.35),
         vz: Math.sin(a) * sp * (steam ? 0.3 : 1),
-        age: 0, life: steam ? 1.2 + Math.random() * 0.8 : 0.5 + Math.random() * 0.4,
-        s0: steam ? 0.15 : 0.05 + Math.random() * 0.06,
+        age: 0, life: steam ? 1.2 + this.rng() * 0.8 : 0.5 + this.rng() * 0.4,
+        s0: steam ? 0.15 : 0.05 + this.rng() * 0.06,
         s1: steam ? 0.9 : 0.02,
         r: steam ? 0.75 : kind.color[0] * 1.4 + 0.15,
         g: steam ? 0.75 : kind.color[1] * 1.4 + 0.15,
         b: steam ? 0.78 : kind.color[2] * 1.4 + 0.25,
         a: steam ? 0.35 : 0.85,
         grav: steam ? -0.6 : 9.8, drag: steam ? 0.98 : 0.995,
-        flat: false, ring: false, rot: Math.random() * 6.28, spin: 0,
+        flat: false, ring: false, rot: this.rng() * 6.28, spin: 0,
         additive: false,
       });
     }
@@ -997,28 +1000,28 @@ export class LiquidFX {
     // Fire + embers + smoke.
     const nFire = Math.min(28, 10 + Math.round(d.power));
     for (let i = 0; i < nFire; i++) {
-      const a = Math.random() * Math.PI * 2, up = Math.random();
-      const sp = (1 - up * 0.6) * (2 + Math.random() * d.power * 0.35);
+      const a = this.rng() * Math.PI * 2, up = this.rng();
+      const sp = (1 - up * 0.6) * (2 + this.rng() * d.power * 0.35);
       this.spawn({
         x: d.x, y: d.y + 0.1, z: d.z,
         vx: Math.cos(a) * sp, vy: 1.5 + up * d.power * 0.4, vz: Math.sin(a) * sp,
-        age: 0, life: 0.4 + Math.random() * 0.5,
-        s0: 0.3 + Math.random() * 0.4, s1: 0.05,
-        r: 1.0, g: 0.35 + Math.random() * 0.4, b: 0.08, a: 0.95,
+        age: 0, life: 0.4 + this.rng() * 0.5,
+        s0: 0.3 + this.rng() * 0.4, s1: 0.05,
+        r: 1.0, g: 0.35 + this.rng() * 0.4, b: 0.08, a: 0.95,
         grav: 4, drag: 0.96, flat: false, ring: false,
-        rot: Math.random() * 6.28, spin: (Math.random() - 0.5) * 8, additive: true,
+        rot: this.rng() * 6.28, spin: (this.rng() - 0.5) * 8, additive: true,
       });
     }
     for (let i = 0; i < 14; i++) {
-      const a = Math.random() * Math.PI * 2;
+      const a = this.rng() * Math.PI * 2;
       this.spawn({
         x: d.x, y: d.y + 0.2, z: d.z,
-        vx: Math.cos(a) * (0.5 + Math.random()), vy: 1 + Math.random() * 2.2, vz: Math.sin(a) * (0.5 + Math.random()),
-        age: 0, life: 1.6 + Math.random() * 1.4,
-        s0: 0.4 + Math.random() * 0.4, s1: 2.2 + Math.random() * 1.5,
+        vx: Math.cos(a) * (0.5 + this.rng()), vy: 1 + this.rng() * 2.2, vz: Math.sin(a) * (0.5 + this.rng()),
+        age: 0, life: 1.6 + this.rng() * 1.4,
+        s0: 0.4 + this.rng() * 0.4, s1: 2.2 + this.rng() * 1.5,
         r: 0.22, g: 0.2, b: 0.19, a: 0.4,
         grav: -0.5, drag: 0.985, flat: false, ring: false,
-        rot: Math.random() * 6.28, spin: (Math.random() - 0.5) * 2, additive: false,
+        rot: this.rng() * 6.28, spin: (this.rng() - 0.5) * 2, additive: false,
       });
     }
     // Splashes inside liquid bodies are emitted by the sim as liquid_splash.
@@ -1057,30 +1060,30 @@ export class LiquidFX {
       const pz = interp ? interp[off + 2] : sv.f32[ENT.POS_Z];
       const sc = (interp ? interp[off + 7] : sv.f32[ENT.SCALE]) || 1;
       // Flame particles — spawn rate ∝ intensity (probabilistic per frame).
-      if (Math.random() < intensity * 60 * dt * 0.5) {
-        const ox = (Math.random() - 0.5) * sc * 0.7;
-        const oz = (Math.random() - 0.5) * sc * 0.7;
+      if (this.rng() < intensity * 60 * dt * 0.5) {
+        const ox = (this.rng() - 0.5) * sc * 0.7;
+        const oz = (this.rng() - 0.5) * sc * 0.7;
         this.spawn({
           x: px + ox, y: py + sc * 0.2, z: pz + oz,
-          vx: ox * 0.4, vy: 1.0 + Math.random() * 1.4 * intensity, vz: oz * 0.4,
-          age: 0, life: 0.35 + Math.random() * 0.45,
-          s0: (0.12 + Math.random() * 0.18) * sc * (0.4 + intensity * 0.6),
+          vx: ox * 0.4, vy: 1.0 + this.rng() * 1.4 * intensity, vz: oz * 0.4,
+          age: 0, life: 0.35 + this.rng() * 0.45,
+          s0: (0.12 + this.rng() * 0.18) * sc * (0.4 + intensity * 0.6),
           s1: 0.02,
-          r: 1.0, g: 0.3 + Math.random() * 0.45, b: 0.05, a: 0.9,
+          r: 1.0, g: 0.3 + this.rng() * 0.45, b: 0.05, a: 0.9,
           grav: -2.5, drag: 0.97, flat: false, ring: false,
-          rot: Math.random() * 6.28, spin: (Math.random() - 0.5) * 6, additive: true,
+          rot: this.rng() * 6.28, spin: (this.rng() - 0.5) * 6, additive: true,
         });
       }
       // Smoke — lower rate.
-      if (Math.random() < intensity * 22 * dt) {
+      if (this.rng() < intensity * 22 * dt) {
         this.spawn({
           x: px, y: py + sc * 0.5, z: pz,
-          vx: (Math.random() - 0.5) * 0.4, vy: 0.8 + Math.random() * 0.8, vz: (Math.random() - 0.5) * 0.4,
-          age: 0, life: 1.4 + Math.random(),
-          s0: 0.2 * sc, s1: (0.8 + Math.random() * 0.6) * sc,
+          vx: (this.rng() - 0.5) * 0.4, vy: 0.8 + this.rng() * 0.8, vz: (this.rng() - 0.5) * 0.4,
+          age: 0, life: 1.4 + this.rng(),
+          s0: 0.2 * sc, s1: (0.8 + this.rng() * 0.6) * sc,
           r: 0.16, g: 0.15, b: 0.15, a: 0.32,
           grav: -0.8, drag: 0.99, flat: false, ring: false,
-          rot: Math.random() * 6.28, spin: (Math.random() - 0.5) * 1.5, additive: false,
+          rot: this.rng() * 6.28, spin: (this.rng() - 0.5) * 1.5, additive: false,
         });
       }
     }
@@ -1096,17 +1099,17 @@ export class LiquidFX {
       for (let i = 0; i < n; i++) {
         let x = 0, z = 0;
         if (sh.shape === "basin") {
-          x = sh.x0 + Math.random() * (sh.x1 - sh.x0);
-          z = sh.z0 + Math.random() * (sh.z1 - sh.z0);
+          x = sh.x0 + this.rng() * (sh.x1 - sh.x0);
+          z = sh.z0 + this.rng() * (sh.z1 - sh.z0);
         } else {
-          const a = Math.random() * Math.PI * 2, r = Math.random() * sh.radius;
+          const a = this.rng() * Math.PI * 2, r = this.rng() * sh.radius;
           x = sh.cx + Math.cos(a) * r; z = sh.cz + Math.sin(a) * r;
         }
         this.spawn({
           x, y: sh.surfaceY + 0.05, z,
-          vx: 0, vy: 0.3 + Math.random() * 0.7, vz: 0,
-          age: 0, life: 0.15 + Math.random() * 0.2,
-          s0: 0.05 + Math.random() * 0.08, s1: 0.01,
+          vx: 0, vy: 0.3 + this.rng() * 0.7, vz: 0,
+          age: 0, life: 0.15 + this.rng() * 0.2,
+          s0: 0.05 + this.rng() * 0.08, s1: 0.01,
           r: 0.55, g: 0.85, b: 1.0, a: 0.95,
           grav: 0, drag: 1, flat: false, ring: false,
           rot: 0, spin: 0, additive: true,

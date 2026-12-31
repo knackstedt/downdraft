@@ -25,7 +25,7 @@ createSimWorker({
     void f32;
   },
 
-  onTick(dt) {
+  onTick(dt, ctx) {
     tick++;
     // Integrate.
     ents.forEach((e) => {
@@ -46,7 +46,7 @@ createSimWorker({
     // Churn entity count occasionally (spawn/kill waves).
     if (tick % 600 === 0) ents = ents.slice(0, MAX_ENTS / 2);
     if (tick % 600 === 300) {
-      for (; ents.length < MAX_ENTS;) ents.push({ x: 0, y: 0, vx: Math.random() * 4, vy: Math.random() * 2 });
+      for (; ents.length < MAX_ENTS;) ents.push({ x: 0, y: 0, vx: ctx.rng() * 4, vy: ctx.rng() * 2 });
     }
   },
 

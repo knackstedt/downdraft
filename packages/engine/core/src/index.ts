@@ -110,6 +110,59 @@ export { createDomInputHandler } from "./input/dom-handler";
 export type { DomInjectedFrame, DomInputHandler, DomInputOptions } from "./input/dom-handler";
 export { LocalPlayerManager } from "./input/local-player-manager";
 export type { DeviceConnectCallback, DeviceDisconnectCallback, InputDevice } from "./input/local-player-manager";
+export {
+  ACTION_MAP_VERSION,
+  defineActionMap,
+  describeDigitalControl,
+  detectBindingConflicts,
+  digitalControlEquals,
+  keyLabel,
+  parseActionMapDefinition,
+  serializeActionMapDefinition,
+  validateActionMapDefinition,
+} from "./input/action-map";
+export type {
+  ActionDefinition,
+  ActionMapDefinition,
+  Axis2Binding,
+  Axis2Source,
+  AxisBinding,
+  AxisSource,
+  BindingConflict,
+  ControlDescriptor,
+  DigitalActionDefinition,
+  DigitalBinding,
+  DigitalControl,
+  DigitalTrigger,
+} from "./input/action-map";
+export {
+  ActionInputBufferWriter,
+  ActionInputFrameReader,
+  ActionInputPlayerRouter,
+  InputBindingCapture,
+  actionFrameFromInputState,
+  cloneActionInputFrame,
+  emptyActionInputFrame,
+  mergeControllerSnapshot,
+} from "./input/action-input";
+export type { ActionInputFrame, ActionPlayerAssignment, BindingCaptureOptions, CapturedInput } from "./input/action-input";
+export {
+  ACTION_MAP_COMMAND_TYPE,
+  ActionMapReplication,
+  ActionMapRuntime,
+  actionMapDefinitionWithBindings,
+  isActionMapCommand,
+  isDigitalControlDown,
+  validateActionMapReplacement,
+} from "./input/action-runtime";
+export type {
+  ActionMapCommand,
+  ActionMapCommandSink,
+  ActionDigitalBindingState,
+  ActionMapRuntimeCapture,
+  ActionSnapshot,
+  DigitalActionState,
+} from "./input/action-runtime";
 export { InputMapping } from "./input/mapping";
 export { createMultiInputBridge, createMultiInputWriter, MultiInputSABBridge, MultiInputSABWriter } from "./input/multi-sab-bridge";
 export { MultiInputState } from "./input/multi-state";
@@ -280,6 +333,8 @@ export type { MixerChannelState } from "./audio/mixer";
 export { audioBackendRegistry } from "./audio/registry";
 export { AudioSABChannel, AudioSABChannelDef } from "./audio/sab";
 export type { AudioSABData } from "./audio/sab";
+export { computeDistanceAttenuation, computeSpatialization, computeSpatialPan, listenerForward } from "./audio/spatial";
+export type { SpatializationResult } from "./audio/spatial";
 export { AudioSource, createAmbientAudioSource, createAudioSource, createSpatialAudioSource } from "./audio/source";
 export type { AudioSourceData } from "./audio/source";
 

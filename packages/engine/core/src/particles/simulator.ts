@@ -1,26 +1,23 @@
+import type { RngFn } from "../math/rng";
 import type { EmitterShapeData, ParticleEmitterData } from "./emitter";
 import type { ParticleGPUData } from "./particle-data";
 
 const TWO_PI = Math.PI * 2;
 
-function rand(): number {
-  return Math.random();
+function randRange(rng: RngFn, min: number, max: number): number {
+  return min + rng() * (max - min);
 }
 
-function randRange(min: number, max: number): number {
-  return min + rand() * (max - min);
-}
-
-function sampleShape(shape: EmitterShapeData | string, size: [number, number, number]): [number, number, number] {
+function sampleShape(shape: EmitterShapeData | string, size: [number, number, number], rng: RngFn): [number, number, number] {
   const [sx, sy, sz] = size;
   const type = typeof shape === "string" ? shape : shape?.type ?? "point";
   switch (type) {
     case "point":
       return [0, 0, 0];
     case "sphere": {
-      const theta = rand() * TWO_PI;
-      const phi = Math.acos(rand() * 2 - 1);
-      const r = sx * Math.cbrt(rand());
+      const theta = rng() * TWO_PI;
+      const phi = Math.acos(rng() * 2 - 1);
+      const r = sx * Math.cbrt(rng());
       return [
         r * Math.sin(phi) * Math.cos(theta),
         r * Math.sin(phi) * Math.sin(theta),
@@ -28,15 +25,15 @@ function sampleShape(shape: EmitterShapeData | string, size: [number, number, nu
       ];
     }
     case "box":
-      return [randRange(-sx, sx), randRange(-sy, sy), randRange(-sz, sz)];
+      return [randRange(rng, -sx, sx), randRange(rng, -sy, sy), randRange(rng, -sz, sz)];
     case "cone": {
-      const angle = rand() * TWO_PI;
-      const r = sx * Math.sqrt(rand());
+      const angle = rng() * TWO_PI;
+      const r = sx * Math.sqrt(rng());
       return [r * Math.cos(angle), 0, r * Math.sin(angle)];
     }
     case "disc": {
-      const angle = rand() * TWO_PI;
-      const r = sx * Math.sqrt(rand());
+      const angle = rng() * TWO_PI;
+      const r = sx * Math.sqrt(rng());
       return [r * Math.cos(angle), 0, r * Math.sin(angle)];
     }
     default:
@@ -58,7 +55,7 @@ function cross(a: [number, number, number], b: [number, number, number]): [numbe
   ];
 }
 
-function sampleConeDirection(dir: [number, number, number], angle: number): [number, number, number] {
+function sampleConeDirection(dir: [number, number, number], angle: number, rng: RngFn): [number, number, number] {
   const n = normalize(dir);
   // Find an arbitrary perpendicular
   const up: [number, number, number] = Math.abs(n[1]) < 0.99 ? [0, 1, 0] : [1, 0, 0];
@@ -66,8 +63,8 @@ function sampleConeDirection(dir: [number, number, number], angle: number): [num
   const bitangent = cross(n, tangent);
 
   const cosAngle = Math.cos(angle);
-  const phi = rand() * TWO_PI;
-  const theta = Math.acos(randRange(cosAngle, 1));
+  const phi = rng() * TWO_PI;
+  const theta = Math.acos(randRange(rng, cosAngle, 1));
 
   const sinTheta = Math.sin(theta);
   const cosTheta = Math.cos(theta);
@@ -83,19 +80,24 @@ function sampleConeDirection(dir: [number, number, number], angle: number): [num
 
 export interface ParticleSimulatorConfig {
   maxParticlesPerEmitter: number;
+  /** Optional deterministic randomness source (defaults to Math.random). */
+  rng?: RngFn;
 }
 
 export class ParticleSimulator {
   private emitter: ParticleEmitterData;
   private gpuData: ParticleGPUData;
   private cursor: number = 0;
+  private emissionAccumulator: number = 0;
   private config: ParticleSimulatorConfig;
+  private rng: RngFn;
 
   constructor(emitter: ParticleEmitterData, config: Partial<ParticleSimulatorConfig> = {}) {
     this.emitter = emitter;
     this.config = {
       maxParticlesPerEmitter: config.maxParticlesPerEmitter ?? 10000,
     };
+    this.rng = config.rng ?? Math.random;
     const capped = Math.min(emitter.maxParticles, this.config.maxParticlesPerEmitter);
     this.gpuData = this._createData(capped);
   }
@@ -106,6 +108,7 @@ export class ParticleSimulator {
       velocity: new Float32Array(max * 3),
       color: new Float32Array(max * 4),
       size: new Float32Array(max),
+      sizeOffset: new Float32Array(max),
       lifetime: new Float32Array(max),
       maxLifetime: new Float32Array(max),
       rotation: new Float32Array(max),
@@ -121,18 +124,19 @@ export class ParticleSimulator {
   update(dt: number): ParticleGPUData {
     const emitter = this.emitter;
     const data = this.gpuData;
-    const max = Math.min(emitter.maxParticles, this.config.maxParticlesPerEmitter);
+    const capacity = data.position.length / 3;
+    const max = Math.min(emitter.maxParticles, this.config.maxParticlesPerEmitter, capacity);
     let cursor = this.cursor;
 
     // Emit new particles
     if (emitter.active) {
-      const toEmit = Math.min(
-        Math.ceil(emitter.emissionRate * dt),
-        max - this._countActive(data, max),
-      );
+      this.emissionAccumulator += emitter.emissionRate * dt;
+      const requested = Math.floor(this.emissionAccumulator);
+      this.emissionAccumulator -= requested;
+      const toEmit = Math.min(requested, max - this._countActive(data, max));
 
       for (let i = 0; i < toEmit; i++) {
-        const offset = sampleShape(emitter.shape, emitter.shapeSize ?? emitter.shape?.size ?? [0, 0, 0]);
+        const offset = sampleShape(emitter.shape, emitter.shape?.size ?? emitter.shapeSize ?? [0, 0, 0], this.rng);
         const px = emitter.position[0] + offset[0];
         const py = emitter.position[1] + offset[1];
         const pz = emitter.position[2] + offset[2];
@@ -141,23 +145,24 @@ export class ParticleSimulator {
         const shapeType = typeof emitter.shape === "string" ? emitter.shape : emitter.shape?.type ?? "point";
         if (shapeType === "cone") {
           const coneAngle = Math.PI / 6;
-          dir = sampleConeDirection(emitter.direction, coneAngle);
+          dir = sampleConeDirection(emitter.direction, coneAngle, this.rng);
         } else if (shapeType === "sphere") {
           dir = normalize([offset[0], offset[1], offset[2]]);
         } else {
           dir = normalize(emitter.direction);
           dir = [
-            dir[0] + randRange(-0.2, 0.2),
-            dir[1] + randRange(-0.2, 0.2),
-            dir[2] + randRange(-0.2, 0.2),
+            dir[0] + randRange(this.rng, -0.2, 0.2),
+            dir[1] + randRange(this.rng, -0.2, 0.2),
+            dir[2] + randRange(this.rng, -0.2, 0.2),
           ];
           dir = normalize(dir);
         }
 
-        const speed = emitter.speed + randRange(-emitter.speedVariance, emitter.speedVariance);
-        const life = emitter.lifetime + randRange(-emitter.lifetimeVariance, emitter.lifetimeVariance);
-        const sz = emitter.startSize + randRange(-emitter.sizeVariance, emitter.sizeVariance);
-        const angVel = emitter.angularVelocity + randRange(-emitter.angularVelocityVariance, emitter.angularVelocityVariance);
+        const speed = emitter.speed + randRange(this.rng, -emitter.speedVariance, emitter.speedVariance);
+        const life = emitter.lifetime + randRange(this.rng, -emitter.lifetimeVariance, emitter.lifetimeVariance);
+        const sizeOffset = randRange(this.rng, -emitter.sizeVariance, emitter.sizeVariance);
+        const sz = emitter.startSize + sizeOffset;
+        const angVel = emitter.angularVelocity + randRange(this.rng, -emitter.angularVelocityVariance, emitter.angularVelocityVariance);
 
         const idx = cursor;
         data.position[idx * 3 + 0] = px;
@@ -171,9 +176,10 @@ export class ParticleSimulator {
         data.color[idx * 4 + 2] = emitter.startColor[2];
         data.color[idx * 4 + 3] = emitter.startColor[3];
         data.size[idx] = sz;
+        data.sizeOffset[idx] = sizeOffset;
         data.lifetime[idx] = life;
         data.maxLifetime[idx] = life;
-        data.rotation[idx] = rand() * TWO_PI;
+        data.rotation[idx] = this.rng() * TWO_PI;
         data.angularVelocity[idx] = angVel;
         data.active[idx] = 1;
 
@@ -181,6 +187,9 @@ export class ParticleSimulator {
       }
 
       this.cursor = cursor;
+      emitter.emitted += toEmit;
+    } else {
+      this.emissionAccumulator = 0;
     }
 
     // Update existing particles
@@ -225,13 +234,14 @@ export class ParticleSimulator {
       data.color[i * 4 + 1] = emitter.startColor[1] + (emitter.endColor[1] - emitter.startColor[1]) * t;
       data.color[i * 4 + 2] = emitter.startColor[2] + (emitter.endColor[2] - emitter.startColor[2]) * t;
       data.color[i * 4 + 3] = emitter.startColor[3] + (emitter.endColor[3] - emitter.startColor[3]) * t;
-      data.size[i] = emitter.startSize + (emitter.endSize - emitter.startSize) * t;
+      data.size[i] = emitter.startSize + (emitter.endSize - emitter.startSize) * t + data.sizeOffset[i];
     }
 
     return data;
   }
 
   simulate(emitterId: number, emitter: ParticleEmitterData, dt: number): ParticleGPUData {
+    this.emitter = emitter;
     return this.update(dt);
   }
 
@@ -251,6 +261,7 @@ export class ParticleSimulator {
     this.gpuData.active.fill(0);
     this.gpuData.lifetime.fill(0);
     this.cursor = 0;
+    this.emissionAccumulator = 0;
   }
 
   dispose(): void {

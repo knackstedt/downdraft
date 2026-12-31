@@ -10,7 +10,7 @@ export const MAX_INPUT_PLAYERS = 4;
 export const InputChannel = defineChannel({
   name: "app-input",
   magic: 0x494e5054,
-  version: 1,
+  version: 2,
   mode: "slots",
   header: {
     size: 64,
@@ -30,7 +30,7 @@ export const InputChannel = defineChannel({
         mouseBtn: { type: "u32" },
         wheel: { type: "f32" },
         gpAxes: { type: "f32", count: 8 },
-        gpBtn: { type: "u32" },
+        gpBtn: { type: "u32", count: 2 },
         flags: { type: "u32" },
         mouseDx: { type: "f32" },
         mouseDy: { type: "f32" },
@@ -45,7 +45,7 @@ export const InputChannel = defineChannel({
 });
 
 export const INPUT_MAGIC = 0x494e5054;
-export const INPUT_VERSION = 1;
+export const INPUT_VERSION = 2;
 
 export const INP_HDR = {
   MAGIC: 0,
@@ -62,14 +62,14 @@ export const INP = {
   WHEEL: 11,
   GP_AXES: 12,
   GP_BTN: 20,
-  FLAGS: 21,
-  MOUSE_DX: 22,
-  MOUSE_DY: 23,
-  CAMERA_ZOOM: 24,
-  LOOK_HEADING: 25,
-  LOOK_PITCH: 26,
-  BUILDER_CELL_TYPE: 27,
-  BUILDER_ROTATION: 28,
+  FLAGS: 22,
+  MOUSE_DX: 23,
+  MOUSE_DY: 24,
+  CAMERA_ZOOM: 25,
+  LOOK_HEADING: 26,
+  LOOK_PITCH: 27,
+  BUILDER_CELL_TYPE: 28,
+  BUILDER_ROTATION: 29,
 } as const;
 
 export const INP_FLAG = {
@@ -168,10 +168,12 @@ export class InputBufferWriter {
   setControllerButton(playerIdx: number, button: number, pressed: boolean) {
     const sv = this.slot(playerIdx);
     const f = InputChannel.offsets.sections.players.fields;
+    const wordIdx = Math.floor(button / 32);
+    const bitIdx = button % 32;
     if (pressed) {
-      sv.u32[f.gpBtn] |= (1 << button);
+      sv.u32[f.gpBtn + wordIdx] |= (1 << bitIdx);
     } else {
-      sv.u32[f.gpBtn] &= ~(1 << button);
+      sv.u32[f.gpBtn + wordIdx] &= ~(1 << bitIdx);
     }
   }
 
@@ -302,7 +304,9 @@ export class InputBufferReader {
   isControllerButtonDown(playerIdx: number, button: number): boolean {
     const sv = this.slot(playerIdx);
     const f = InputChannel.offsets.sections.players.fields;
-    return (sv.u32[f.gpBtn] & (1 << button)) !== 0;
+    const wordIdx = Math.floor(button / 32);
+    const bitIdx = button % 32;
+    return (sv.u32[f.gpBtn + wordIdx] & (1 << bitIdx)) !== 0;
   }
 
   getFlags(playerIdx: number): number {

@@ -5,7 +5,7 @@
 // Readers: renderer/main thread (device discovery, nav, enrichment output).
 //
 // This channel is a *device table* — identity, connection, battery, name — and
-// a raw-state mirror. Per-player routed input lives in MultiInputChannel.
+// a raw-state mirror. Per-player routed gameplay input lives in the app-input channel; MultiInputChannel remains for legacy/networking users.
 // ============================================================================
 
 import { defineChannel } from "./define";

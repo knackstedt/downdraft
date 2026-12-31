@@ -1,7 +1,19 @@
+import { mulberry32 } from "../math/rng";
 import { createExplosionEmitter, createFireEmitter, createParticleEmitter, createSmokeEmitter, createSparkEmitter } from "./emitter";
+import { ParticleComputePass } from "./compute-pass";
 import { createParticleGPUData, packParticleBuffer } from "./particle-data";
+import { ParticleRenderPass } from "./render-pass";
 import { ParticleSimulator } from "./simulator";
 import { ParticleSystem } from "./system";
+
+const gpuGlobals = globalThis as unknown as Record<string, unknown>;
+gpuGlobals.GPUBufferUsage ??= {
+  MAP_READ: 0x1, MAP_WRITE: 0x2, COPY_SRC: 0x4, COPY_DST: 0x8, INDEX: 0x10,
+  VERTEX: 0x20, UNIFORM: 0x40, STORAGE: 0x80, INDIRECT: 0x100, QUERY_RESOLVE: 0x200,
+};
+gpuGlobals.GPUTextureUsage ??= {
+  COPY_SRC: 0x1, COPY_DST: 0x2, TEXTURE_BINDING: 0x4, STORAGE_BINDING: 0x8, RENDER_ATTACHMENT: 0x10,
+};
 
 describe("ParticleEmitter", () => {
   it("should create a default emitter", () => {
@@ -116,6 +128,22 @@ describe("ParticleSimulator", () => {
     expect(activeCount).toBeGreaterThan(0);
   });
 
+  it("should reproduce emissions for identical seeded RNG streams", () => {
+    const emitterA = createParticleEmitter({ maxParticles: 32, shape: { type: "sphere", size: [1, 1, 1] } });
+    const emitterB = createParticleEmitter({ maxParticles: 32, shape: { type: "sphere", size: [1, 1, 1] } });
+    const simA = new ParticleSimulator(emitterA, { rng: mulberry32(1234) });
+    const simB = new ParticleSimulator(emitterB, { rng: mulberry32(1234) });
+    for (let i = 0; i < 10; i++) {
+      simA.update(0.016);
+      simB.update(0.016);
+    }
+    const a = simA.getParticleData();
+    const b = simB.getParticleData();
+    expect(Array.from(a.position)).toEqual(Array.from(b.position));
+    expect(Array.from(a.velocity)).toEqual(Array.from(b.velocity));
+    expect(Array.from(a.rotation)).toEqual(Array.from(b.rotation));
+  });
+
   it("should respect max particles", () => {
     const emitter = createParticleEmitter();
     emitter.maxParticles = 10;
@@ -190,5 +218,121 @@ describe("ParticleSystem emitter IDs", () => {
     const id = sys.registerEmitter(createParticleEmitter());
     expect(id).toBeGreaterThanOrEqual(0);
     expect(id).toBeLessThan(0x7fffffff);
+  });
+});
+
+
+describe("ParticleSystem CPU emitter isolation", () => {
+  it("simulates each registered emitter with its own data and state", () => {
+    const sys = new ParticleSystem({ maxParticlesPerEmitter: 16, useGPUCompute: false, surfaceFormat: "rgba8unorm" });
+    const a = createParticleEmitter({
+      maxParticles: 8,
+      emissionRate: 50,
+      position: [1, 0, 0],
+      speed: 0,
+      gravity: [0, 0, 0],
+      shape: { type: "point", size: [0, 0, 0] },
+    });
+    const b = createParticleEmitter({
+      maxParticles: 8,
+      emissionRate: 50,
+      position: [5, 0, 0],
+      speed: 0,
+      gravity: [0, 0, 0],
+      shape: { type: "point", size: [0, 0, 0] },
+    });
+    const idA = sys.registerEmitter(a);
+    const idB = sys.registerEmitter(b);
+
+    for (let i = 0; i < 10; i++) sys.update(0.016);
+
+    const dataA = sys.getEmitterSimulator(idA)!.getParticleData();
+    const dataB = sys.getEmitterSimulator(idB)!.getParticleData();
+    expect(dataA).not.toBe(dataB);
+    expect(dataA.active[0]).toBe(1);
+    expect(dataB.active[0]).toBe(1);
+    expect(dataA.position[0]).toBeCloseTo(1, 5);
+    expect(dataB.position[0]).toBeCloseTo(5, 5);
+    sys.destroy();
+  });
+
+  it("accumulates fractional emission instead of rounding every frame up", () => {
+    const emitter = createParticleEmitter({ maxParticles: 8, emissionRate: 1, speed: 0, gravity: [0, 0, 0] });
+    const sim = new ParticleSimulator(emitter, { rng: mulberry32(7) });
+    sim.update(0.25);
+    expect(sim.getActiveCount(sim.getParticleData(), 8)).toBe(0);
+    sim.update(0.25);
+    expect(sim.getActiveCount(sim.getParticleData(), 8)).toBe(0);
+    sim.update(0.25);
+    expect(sim.getActiveCount(sim.getParticleData(), 8)).toBe(0);
+    sim.update(0.25);
+    expect(sim.getActiveCount(sim.getParticleData(), 8)).toBe(1);
+  });
+});
+
+function createParticleMockDevice(): any {
+  const buffers: any[] = [];
+  const bindGroups: any[] = [];
+  return {
+    createBuffer: (desc: any) => {
+      const buf = { size: desc.size, usage: desc.usage, destroy: () => {}, _desc: desc };
+      buffers.push(buf);
+      return buf;
+    },
+    createTexture: () => ({ createView: () => ({}), destroy: () => {} }),
+    createSampler: () => ({}),
+    createShaderModule: (desc: any) => ({ code: desc.code, label: desc.label }),
+    createRenderPipeline: (desc: any) => ({ ...desc, getBindGroupLayout: () => ({}) }),
+    createComputePipeline: (desc: any) => ({ ...desc, getBindGroupLayout: () => ({}) }),
+    createBindGroup: (desc: any) => {
+      const bg = { ...desc };
+      bindGroups.push(bg);
+      return bg;
+    },
+    queue: { writeBuffer: () => {}, writeTexture: () => {}, submit: () => {} },
+    _buffers: buffers,
+    _bindGroups: bindGroups,
+  };
+}
+
+describe("GPU particle buffers", () => {
+  it("allocates the 64-byte simulation stride and a vertex-visible 48-byte render stride", () => {
+    const device = createParticleMockDevice();
+    const compute = new ParticleComputePass(8, mulberry32(1));
+    compute.prepare(device);
+
+    const simBuffer = device._buffers.find((b: any) => b.size === 8 * 64);
+    const renderBuffer = device._buffers.find((b: any) => b.size === 8 * 48);
+    expect(simBuffer).toBeDefined();
+    expect(renderBuffer).toBeDefined();
+    expect(renderBuffer.usage & GPUBufferUsage.VERTEX).toBe(GPUBufferUsage.VERTEX);
+    expect(renderBuffer.usage & GPUBufferUsage.STORAGE).toBe(GPUBufferUsage.STORAGE);
+    expect(compute.getRenderBuffer()).toBe(renderBuffer);
+    expect(device._bindGroups.some((bg: any) => bg.entries?.some((e: any) => e.binding === 3 && e.resource.buffer === renderBuffer))).toBe(true);
+    compute.destroy();
+  });
+
+  it("renders GPU instances directly from the compute render buffer", () => {
+    const device = createParticleMockDevice();
+    const compute = new ParticleComputePass(8, mulberry32(1));
+    compute.prepare(device);
+    const render = new ParticleRenderPass("rgba8unorm", 16);
+    render.prepare(device);
+
+    const calls: Array<[string, unknown[]]> = [];
+    const tracked = {
+      setPipeline: (...args: unknown[]) => calls.push(["setPipeline", args]),
+      setBindGroup: (...args: unknown[]) => calls.push(["setBindGroup", args]),
+      setVertexBuffer: (...args: unknown[]) => calls.push(["setVertexBuffer", args]),
+      draw: (...args: unknown[]) => calls.push(["draw", args]),
+    };
+    render.renderGpuInstances({ pass: tracked } as any, compute.getRenderBuffer() as GPUBuffer, 8);
+
+    const vertex = calls.find(([name]) => name === "setVertexBuffer");
+    const draw = calls.find(([name]) => name === "draw");
+    expect(vertex?.[1]?.[1]).toBe(compute.getRenderBuffer());
+    expect(draw?.[1]).toEqual([6, 8]);
+    render.destroy();
+    compute.destroy();
   });
 });

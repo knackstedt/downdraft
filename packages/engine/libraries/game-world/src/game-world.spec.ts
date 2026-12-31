@@ -4,6 +4,7 @@ import { ImpactSystem } from "./impact-system";
 import { buildWeldGroups, compactHoleIndices, dentCarve, rebuildNormals } from "./mesh-deform";
 import { portalLocalPoint, portalQuatFromNormal, portalTransformPoint, type PortalDef } from "./portals";
 import { decodeSnapshot, encodeSnapshot } from "./session-codec";
+import { HazardSystem, type HazardHost, type HazardProp } from "./hazard-system";
 
 function flatMask(n: number): Float32Array { return new Float32Array(n).fill(1); }
 
@@ -87,6 +88,66 @@ describe("mesh deformation utilities", () => {
     rebuildNormals(verts, 6, 3, indices);
     holes.fill(1);
     expect(compactHoleIndices(indices, indices.length, holes)).toBe(0);
+  });
+});
+
+describe("HazardSystem deterministic fire spread", () => {
+  function makeHarness(rng: () => number) {
+    const positions = new Map<number, [number, number, number]>([
+      [1, [0, 0, 0]],
+      [2, [0.5, 0, 0]],
+    ]);
+    const props = new Map<number, HazardProp>();
+    positions.forEach((pos, id) => {
+      props.set(id, {
+        body: { id, realmId: 0, entity: { index: id, generation: 0 } },
+        slotIdx: id,
+        shape: "box",
+        halfExtents: [0.25, 0.25, 0.25],
+        radius: 0,
+        mass: 1,
+        hp: 100,
+        flammability: 0.5,
+        inLiquids: new Set(),
+      });
+      void pos;
+    });
+    const host: HazardHost = {
+      api: () => null,
+      props: () => props,
+      propPos: (rec, out, off = 0) => {
+        const p = positions.get(rec.slotIdx)!;
+        out[off] = p[0]; out[off + 1] = p[1]; out[off + 2] = p[2];
+      },
+      propVel: (_rec, out, off = 0) => { out[off] = 0; out[off + 1] = 0; out[off + 2] = 0; },
+      setBurnSlot: () => {},
+      setBurnFlag: () => {},
+      damageProp: () => {},
+      playerPids: () => [],
+      damagePlayer: () => {},
+      setHeadUnder: () => {},
+      setSwimming: () => {},
+      playerFeet: () => [0, 0, 0],
+      playerHeight: () => 1.8,
+      igniteTrailsAt: () => {},
+      emit: () => {},
+    };
+    const system = new HazardSystem(host, [], rng);
+    system.ignite(1);
+    const burn = props.get(1)!.burn!;
+    burn.intensity = 0.5;
+    burn.spreadT = 0;
+    return { props, system };
+  }
+
+  test("injected rng controls whether fire spreads", () => {
+    const spreading = makeHarness(() => 0);
+    spreading.system.update(0.016);
+    expect(spreading.props.get(2)?.burn).toBeDefined();
+
+    const notSpreading = makeHarness(() => 0.99);
+    notSpreading.system.update(0.016);
+    expect(notSpreading.props.get(2)?.burn).toBeUndefined();
   });
 });
 

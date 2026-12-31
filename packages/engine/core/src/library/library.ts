@@ -69,6 +69,9 @@ export interface LibrarySimContext {
   /** Inject a resource from the DI graph (e.g. another library's output). */
   inject<T>(token: ResourceToken<T>): T;
   injectOptional<T>(token: ResourceToken<T>): T | undefined;
+  /** Deterministic sim RNG when the host provides one. Libraries should use
+   * this instead of Math.random() for simulation decisions. */
+  rng?: () => number;
 }
 
 /** Context passed to `LibrarySimSetup.tick()`. */

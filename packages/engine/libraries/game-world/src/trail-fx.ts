@@ -12,6 +12,7 @@
 // as more upserts (the sim re-resolves their world position each tick).
 // ============================================================================
 
+import type { RngFn } from "@downdraft/engine";
 import {
   powderKind,
   trailCol,
@@ -590,13 +591,15 @@ export class TrailFX {
   private viewPartRes: ({ ubuf: GPUBuffer; bg: GPUBindGroup } | null)[] = [null, null];
 
   private time = 0;
+  private rng: RngFn;
 
   constructor(device: GPUDevice, format: GPUTextureFormat, depthFormat: GPUTextureFormat,
-    lightBuf: GPUBuffer) {
+    lightBuf: GPUBuffer, rng: RngFn = Math.random) {
     this.device = device;
     this.format = format;
     this.depthFormat = depthFormat;
     this.lightBuf = lightBuf;
+    this.rng = rng;
     this.buildPipelines();
   }
 
@@ -749,7 +752,7 @@ export class TrailFX {
             age: 0, life: 0.9, s0: 0.15, s1: 0.7,
             r: 0.2, g: 0.19, b: 0.18, a: 0.3,
             grav: -0.4, drag: 0.98, flat: false, ring: false,
-            rot: Math.random() * 6.28, spin: 1, stretch: 0, additive: false,
+            rot: this.rng() * 6.28, spin: 1, stretch: 0, additive: false,
           });
         }
         c.state = w.state;
@@ -827,15 +830,15 @@ export class TrailFX {
     });
     const n = fuse ? 6 : 3;
     for (let i = 0; i < n; i++) {
-      const a = Math.random() * Math.PI * 2;
+      const a = this.rng() * Math.PI * 2;
       this.spawn({
         x: c.x, y: c.y + 0.03, z: c.z,
-        vx: Math.cos(a) * (0.4 + Math.random() * 0.8),
-        vy: fuse ? 1.2 + Math.random() * 2 : 0.6 + Math.random() * 1.2,
-        vz: Math.sin(a) * (0.4 + Math.random() * 0.8),
-        age: 0, life: fuse ? 0.2 + Math.random() * 0.2 : 0.3 + Math.random() * 0.3,
-        s0: 0.05 + Math.random() * 0.05, s1: 0.01,
-        r: 1.0, g: fuse ? 0.85 : 0.5 + Math.random() * 0.3, b: fuse ? 0.5 : 0.1,
+        vx: Math.cos(a) * (0.4 + this.rng() * 0.8),
+        vy: fuse ? 1.2 + this.rng() * 2 : 0.6 + this.rng() * 1.2,
+        vz: Math.sin(a) * (0.4 + this.rng() * 0.8),
+        age: 0, life: fuse ? 0.2 + this.rng() * 0.2 : 0.3 + this.rng() * 0.3,
+        s0: 0.05 + this.rng() * 0.05, s1: 0.01,
+        r: 1.0, g: fuse ? 0.85 : 0.5 + this.rng() * 0.3, b: fuse ? 0.5 : 0.1,
         a: 0.95, grav: fuse ? 6 : -1.5, drag: 0.96,
         flat: false, ring: false, rot: 0, spin: 0, stretch: 0, additive: true,
       });
@@ -855,50 +858,50 @@ export class TrailFX {
       const def = powderKind(c.kind);
       const fuse = c.kind === "gunpowder";
       // Flame tongue.
-      if (Math.random() < rate * dt * (fuse ? 40 : 26) * Math.min(1.4, c.amount)) {
+      if (this.rng() < rate * dt * (fuse ? 40 : 26) * Math.min(1.4, c.amount)) {
         this.spawn({
-          x: c.x + (Math.random() - 0.5) * TRAIL_CELL * 0.6,
-          y: c.y + 0.02, z: c.z + (Math.random() - 0.5) * TRAIL_CELL * 0.6,
-          vx: (Math.random() - 0.5) * 0.3,
-          vy: fuse ? 0.8 + Math.random() * 1.2 : 0.9 + Math.random() * 1.1 * Math.min(1.5, c.amount),
-          vz: (Math.random() - 0.5) * 0.3,
-          age: 0, life: fuse ? 0.25 + Math.random() * 0.2 : 0.35 + Math.random() * 0.4,
-          s0: (fuse ? 0.08 : 0.12) + Math.random() * 0.1 * Math.min(1.5, c.amount),
+          x: c.x + (this.rng() - 0.5) * TRAIL_CELL * 0.6,
+          y: c.y + 0.02, z: c.z + (this.rng() - 0.5) * TRAIL_CELL * 0.6,
+          vx: (this.rng() - 0.5) * 0.3,
+          vy: fuse ? 0.8 + this.rng() * 1.2 : 0.9 + this.rng() * 1.1 * Math.min(1.5, c.amount),
+          vz: (this.rng() - 0.5) * 0.3,
+          age: 0, life: fuse ? 0.25 + this.rng() * 0.2 : 0.35 + this.rng() * 0.4,
+          s0: (fuse ? 0.08 : 0.12) + this.rng() * 0.1 * Math.min(1.5, c.amount),
           s1: 0.02,
-          r: 1.0, g: fuse ? 0.7 + Math.random() * 0.25 : 0.42 + Math.random() * 0.3,
+          r: 1.0, g: fuse ? 0.7 + this.rng() * 0.25 : 0.42 + this.rng() * 0.3,
           b: fuse ? 0.3 : 0.05, a: 0.9,
           grav: fuse ? 1 : -2.5, drag: 0.97,
           flat: false, ring: false,
-          rot: Math.random() * 6.28, spin: (Math.random() - 0.5) * (fuse ? 6 : 3),
+          rot: this.rng() * 6.28, spin: (this.rng() - 0.5) * (fuse ? 6 : 3),
           // Gasoline tongues render as upright stretched flames.
-          stretch: fuse ? 0 : 2.3 + Math.random() * 1.3,
+          stretch: fuse ? 0 : 2.3 + this.rng() * 1.3,
           additive: true,
         });
         // Gasoline gets a small white-hot core licking up inside the tongue.
-        if (!fuse && Math.random() < 0.3) {
+        if (!fuse && this.rng() < 0.3) {
           this.spawn({
             x: c.x, y: c.y + 0.02, z: c.z,
-            vx: 0, vy: 1.1 + Math.random() * 0.8, vz: 0,
-            age: 0, life: 0.25 + Math.random() * 0.25,
-            s0: 0.05 + Math.random() * 0.05, s1: 0.01,
+            vx: 0, vy: 1.1 + this.rng() * 0.8, vz: 0,
+            age: 0, life: 0.25 + this.rng() * 0.25,
+            s0: 0.05 + this.rng() * 0.05, s1: 0.01,
             r: 1.0, g: 0.8, b: 0.45, a: 0.8,
             grav: -2.5, drag: 0.97,
             flat: false, ring: false, rot: 0, spin: 0,
-            stretch: 2.6 + Math.random() * 1.2,
+            stretch: 2.6 + this.rng() * 1.2,
             additive: true,
           });
         }
       }
       // Smoke — gasoline smoke is thick + dark, gunpowder's is thin + gray.
-      if (Math.random() < rate * dt * (fuse ? 8 : 10)) {
+      if (this.rng() < rate * dt * (fuse ? 8 : 10)) {
         this.spawn({
           x: c.x, y: c.y + 0.1, z: c.z,
-          vx: (Math.random() - 0.5) * 0.3, vy: 0.7 + Math.random() * 0.7, vz: (Math.random() - 0.5) * 0.3,
-          age: 0, life: 1.2 + Math.random() * 1.2,
-          s0: 0.1, s1: 0.6 + Math.random() * 0.5,
+          vx: (this.rng() - 0.5) * 0.3, vy: 0.7 + this.rng() * 0.7, vz: (this.rng() - 0.5) * 0.3,
+          age: 0, life: 1.2 + this.rng() * 1.2,
+          s0: 0.1, s1: 0.6 + this.rng() * 0.5,
           r: fuse ? 0.35 : 0.12, g: fuse ? 0.34 : 0.11, b: fuse ? 0.33 : 0.1, a: fuse ? 0.22 : 0.3,
           grav: -0.8, drag: 0.99, flat: false, ring: false,
-          rot: Math.random() * 6.28, spin: (Math.random() - 0.5) * 1.5, stretch: 0, additive: false,
+          rot: this.rng() * 6.28, spin: (this.rng() - 0.5) * 1.5, stretch: 0, additive: false,
         });
       }
       void def;
@@ -906,11 +909,11 @@ export class TrailFX {
     // Powered amberstone glimmers occasionally.
     for (const c of this.cells.values()) {
       if (c.kind !== "amberstone" || c.power <= 0.05) continue;
-      if (Math.random() < c.power * dt * 0.5) {
+      if (this.rng() < c.power * dt * 0.5) {
         this.spawn({
-          x: c.x + (Math.random() - 0.5) * 0.15, y: c.y + 0.03, z: c.z + (Math.random() - 0.5) * 0.15,
-          vx: 0, vy: 0.25 + Math.random() * 0.3, vz: 0,
-          age: 0, life: 0.3 + Math.random() * 0.3,
+          x: c.x + (this.rng() - 0.5) * 0.15, y: c.y + 0.03, z: c.z + (this.rng() - 0.5) * 0.15,
+          vx: 0, vy: 0.25 + this.rng() * 0.3, vz: 0,
+          age: 0, life: 0.3 + this.rng() * 0.3,
           s0: 0.03, s1: 0.008,
           r: 1.0, g: 0.4, b: 0.1, a: 0.8,
           grav: 0, drag: 1, flat: false, ring: false, rot: 0, spin: 0, stretch: 0, additive: true,

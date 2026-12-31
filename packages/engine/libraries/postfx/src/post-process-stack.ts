@@ -11,7 +11,7 @@
 // A final blit copies the result to the canvas-format swapchain view.
 // ============================================================================
 
-import { createValidatedShaderModule } from "@downdraft/engine";
+import { createValidatedShaderModule, mulberry32 } from "@downdraft/engine";
 
 export interface ViewportRect { x: number; y: number; w: number; h: number; }
 export interface PostProcessStackOptions {
@@ -562,9 +562,10 @@ export class PostProcessStack {
   private createNoiseTexture(): void {
     const size = 4;
     const data = new Uint8Array(size * size * 4);
+    const rng = mulberry32(0x5f3759df);
     for (let i = 0; i < data.length; i += 4) {
-      data[i] = Math.floor(Math.random() * 255);
-      data[i + 1] = Math.floor(Math.random() * 255);
+      data[i] = Math.floor(rng() * 255);
+      data[i + 1] = Math.floor(rng() * 255);
       data[i + 2] = 0; data[i + 3] = 255;
     }
     this.noiseTex = this.device.createTexture({

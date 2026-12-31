@@ -145,6 +145,7 @@ export class LibraryHostImpl implements LibraryHost {
         },
         inject: ctx.inject,
         injectOptional: ctx.injectOptional,
+        rng: ctx.rng,
       };
       const created = active.lib.sim.create(active.config, libCtx);
       if (typeof (created as PromiseLike<unknown> | null)?.then === "function") {

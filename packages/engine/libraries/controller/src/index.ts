@@ -3,7 +3,7 @@
 export { getHostControllerReader, writePadToInput } from "./feed-input";
 export type { PadKeyBinding } from "./feed-input";
 export { isAuxDeviceName, isLikelyControllerName } from "./filters";
-export { glyphFor } from "./glyphs";
+export { glyphFor, glyphForDigitalControl } from "./glyphs";
 export type { GlyphResult } from "./glyphs";
 export { ControllerDevice, ControllerHub } from "./hub";
 export type { ControllerDeviceInfo, ControllerHubOptions } from "./hub";

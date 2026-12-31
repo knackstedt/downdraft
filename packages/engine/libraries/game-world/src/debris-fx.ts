@@ -7,6 +7,7 @@
 // this pass gives every game-world adopter a complete standard visual.
 // ============================================================================
 
+import type { RngFn } from "@downdraft/engine";
 import type { Vec3 } from "./types";
 
 const DEBRIS_MAX = 1024;
@@ -89,6 +90,8 @@ export interface DebrisFXOptions {
   sunDir?: Vec3;
   ambient?: number;
   gravity?: number;
+  /** Optional deterministic randomness source (defaults to Math.random). */
+  rng?: RngFn;
 }
 
 export class DebrisFX {
@@ -107,6 +110,7 @@ export class DebrisFX {
   sunDir: Vec3;
   ambient: number;
   gravity: number;
+  private rng: RngFn;
 
   constructor(options: DebrisFXOptions) {
     this.device = options.device;
@@ -116,6 +120,7 @@ export class DebrisFX {
     this.sunDir = options.sunDir ?? [-0.45, -0.8, -0.35];
     this.ambient = options.ambient ?? 0.45;
     this.gravity = options.gravity ?? 9.8;
+    this.rng = options.rng ?? Math.random;
     this.build();
   }
 
@@ -128,28 +133,28 @@ export class DebrisFX {
     const power = opts.power ?? 1;
     for (let i = 0; i < count; i++) {
       if (this.particles.length >= DEBRIS_MAX) this.particles.shift();
-      const a = Math.random() * Math.PI * 2;
-      const up = Math.random();
-      const sp = (0.8 + Math.random() * 2.2) * power * Math.min(3, 0.6 + scale * 0.35);
-      const size = (0.06 + Math.random() * 0.1) * Math.min(2.5, Math.max(0.55, scale * 0.45));
-      const q = randomQuat();
+      const a = this.rng() * Math.PI * 2;
+      const up = this.rng();
+      const sp = (0.8 + this.rng() * 2.2) * power * Math.min(3, 0.6 + scale * 0.35);
+      const size = (0.06 + this.rng() * 0.1) * Math.min(2.5, Math.max(0.55, scale * 0.45));
+      const q = randomQuat(this.rng);
       this.particles.push({
-        x: opts.position[0] + (Math.random() - 0.5) * scale * 0.4,
-        y: opts.position[1] + (Math.random() - 0.5) * scale * 0.4,
-        z: opts.position[2] + (Math.random() - 0.5) * scale * 0.4,
+        x: opts.position[0] + (this.rng() - 0.5) * scale * 0.4,
+        y: opts.position[1] + (this.rng() - 0.5) * scale * 0.4,
+        z: opts.position[2] + (this.rng() - 0.5) * scale * 0.4,
         vx: Math.cos(a) * sp * (1 - up * 0.45),
         vy: 1.2 + up * sp * 1.5,
         vz: Math.sin(a) * sp * (1 - up * 0.45),
         qx: q[0], qy: q[1], qz: q[2], qw: q[3],
-        wx: (Math.random() - 0.5) * 10,
-        wy: (Math.random() - 0.5) * 10,
-        wz: (Math.random() - 0.5) * 10,
+        wx: (this.rng() - 0.5) * 10,
+        wy: (this.rng() - 0.5) * 10,
+        wz: (this.rng() - 0.5) * 10,
         age: 0,
-        life: 1.0 + Math.random() * 0.9,
+        life: 1.0 + this.rng() * 0.9,
         size,
-        r: color[0] * (0.75 + Math.random() * 0.5),
-        g: color[1] * (0.75 + Math.random() * 0.5),
-        b: color[2] * (0.75 + Math.random() * 0.5),
+        r: color[0] * (0.75 + this.rng() * 0.5),
+        g: color[1] * (0.75 + this.rng() * 0.5),
+        b: color[2] * (0.75 + this.rng() * 0.5),
         a: 1,
       });
     }
@@ -258,10 +263,10 @@ export class DebrisFX {
   }
 }
 
-function randomQuat(): [number, number, number, number] {
-  const x = Math.random() * 2 - 1, y = Math.random() * 2 - 1, z = Math.random() * 2 - 1;
+function randomQuat(rng: RngFn): [number, number, number, number] {
+  const x = rng() * 2 - 1, y = rng() * 2 - 1, z = rng() * 2 - 1;
   const l = Math.hypot(x, y, z) || 1;
-  const angle = Math.random() * Math.PI * 2;
+  const angle = rng() * Math.PI * 2;
   const s = Math.sin(angle / 2) / l;
   return [x * s, y * s, z * s, Math.cos(angle / 2)];
 }

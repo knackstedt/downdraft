@@ -28,6 +28,8 @@ export interface WeatherLibConfig {
   weatherIntensityMul?: number;
   /** Partial weather config overrides (merged with DEFAULT_WEATHER_CONFIG). */
   weatherConfig?: Partial<WeatherConfig>;
+  /** Random source for weather transitions. Pass the sim tick RNG in deterministic apps. */
+  rng?: () => number;
 }
 
 // ── Typed tokens (DI) ──
@@ -49,6 +51,7 @@ export const WeatherLib: EngineLibrary<WeatherLibConfig> = {
         config.biomeProvider,
         config.weatherIntensityMul ?? 1.0,
         config.weatherConfig,
+        config.rng ?? ctx.rng,
       );
       ctx.provide(WeatherTok, weather);
       return weather;

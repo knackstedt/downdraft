@@ -7,8 +7,10 @@ import {
     PAD_FLAG,
     PadType,
 } from "@downdraft/engine/sab/controller-devices";
+import { InputBufferReader, InputBufferWriter, InputChannel, KEY } from "@downdraft/engine/sab/app-input";
 import { describe, expect, it } from "bun:test";
 import { isAuxDeviceName, isLikelyControllerName } from "./filters";
+import { writePadToInput } from "./feed-input";
 import { glyphFor } from "./glyphs";
 import { ControllerHub } from "./hub";
 import { SabControllerSource } from "./source-sab";
@@ -175,6 +177,17 @@ describe("hostMeta writer", () => {
     const d = new ControllerDevicesReader(sab).readSlot(0)!;
     expect(d.rssi).toBe(77);
     expect(d.flags).toBe(PAD_FLAG.FF_SUPPORTED);
+  });
+});
+
+describe("writePadToInput", () => {
+  it("maps high controller buttons in synthesized key bindings", () => {
+    const devices = ControllerDevicesChannel.allocate();
+    writePad(devices, 0, { buttonsHi: 1, axes: [] });
+    const inputSab = InputChannel.allocate();
+    const writer = new InputBufferWriter(inputSab);
+    writePadToInput(writer, new ControllerDevicesReader(devices), 0, 0, [{ key: KEY.E, button: 32 }]);
+    expect(new InputBufferReader(inputSab).isKeyDown(0, KEY.E)).toBe(true);
   });
 });
 

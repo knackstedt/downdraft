@@ -1,5 +1,6 @@
 import type { StructView, WgslStruct } from "@downdraft/engine/shader-graph";
 import { f32, u32, vec3f, vec4f, wgsl } from "@downdraft/engine/shader-graph";
+import type { RngFn } from "../math/rng";
 import type { GraphRenderContext } from "../index";
 import { RenderPass } from "../index";
 import { pipelinePool } from "../render/pipeline-pool";
@@ -41,15 +42,19 @@ const EmitParamsStruct: WgslStruct = wgsl.struct("EmitParams", {
   startColor: vec4f,
   emitterPos: vec3f,
   emitterDir: vec3f,
+  angularVelocity: f32,
+  angularVelocityVariance: f32,
   seed: u32,
+  shapeType: u32,
+  shapeSize: vec3f,
 });
 
 const PARTICLE_COMPUTE_SHADER = `
 struct Particle {
   position: vec3<f32>,
-  _pad0: f32,
+  angularVelocity: f32,
   velocity: vec3<f32>,
-  _pad1: f32,
+  sizeOffset: f32,
   color: vec4<f32>,
   size: f32,
   lifetime: f32,
@@ -67,6 +72,23 @@ struct Counter {
 @group(0) @binding(0) var<storage, read_write> particles: array<Particle>;
 @group(0) @binding(1) var<uniform> params: SimParams;
 @group(0) @binding(2) var<storage, read_write> counter: Counter;
+@group(0) @binding(3) var<storage, read_write> renderData: array<f32>;
+
+fn writeRenderParticle(pi: u32, position: vec3<f32>, color: vec4<f32>, size: f32, rotation: f32) {
+  let base = pi * 12u;
+  renderData[base + 0u] = position.x;
+  renderData[base + 1u] = position.y;
+  renderData[base + 2u] = position.z;
+  renderData[base + 3u] = color.r;
+  renderData[base + 4u] = color.g;
+  renderData[base + 5u] = color.b;
+  renderData[base + 6u] = color.a;
+  renderData[base + 7u] = size;
+  renderData[base + 8u] = rotation;
+  renderData[base + 9u] = 0.0;
+  renderData[base + 10u] = 0.0;
+  renderData[base + 11u] = 0.0;
+}
 
 fn hash(seed: ptr<function, u32>) -> f32 {
   *seed = *seed * 1103515245u + 12345u;
@@ -95,7 +117,7 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
     particles[idx].position += particles[idx].velocity * params.deltaTime;
 
     // Update rotation
-    particles[idx].rotation += params.angularVelocity * params.deltaTime;
+    particles[idx].rotation += particles[idx].angularVelocity * params.deltaTime;
 
     // Decrease lifetime
     particles[idx].lifetime -= params.deltaTime;
@@ -103,15 +125,15 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (particles[idx].lifetime <= 0.0) {
       particles[idx].lifetime = 0.0;
       particles[idx].size = 0.0;
+      writeRenderParticle(idx, particles[idx].position, particles[idx].color, 0.0, particles[idx].rotation);
       return;
     }
 
     // Interpolate color and size
     let t = 1.0 - particles[idx].lifetime / particles[idx].maxLifetime;
     particles[idx].color = mix(params.startColor, params.endColor, t);
-    // randRange wants ptr<function> — copy the uniform seed into a local var.
-    var seed = params.seed;
-    particles[idx].size = mix(params.startSize, params.endSize, t) + randRange(&seed, -params.sizeVariance, params.sizeVariance);
+    particles[idx].size = mix(params.startSize, params.endSize, t) + particles[idx].sizeOffset;
+    writeRenderParticle(idx, particles[idx].position, particles[idx].color, particles[idx].size, particles[idx].rotation);
   }
 }
 `;
@@ -119,9 +141,9 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
 const PARTICLE_COMPUTE_EMIT_SHADER = `
 struct Particle {
   position: vec3<f32>,
-  _pad0: f32,
+  angularVelocity: f32,
   velocity: vec3<f32>,
-  _pad1: f32,
+  sizeOffset: f32,
   color: vec4<f32>,
   size: f32,
   lifetime: f32,
@@ -139,6 +161,23 @@ struct Counter {
 @group(0) @binding(0) var<storage, read_write> particles: array<Particle>;
 @group(0) @binding(1) var<uniform> params: EmitParams;
 @group(0) @binding(2) var<storage, read_write> counter: Counter;
+@group(0) @binding(3) var<storage, read_write> renderData: array<f32>;
+
+fn writeRenderParticle(pi: u32, position: vec3<f32>, color: vec4<f32>, size: f32, rotation: f32) {
+  let base = pi * 12u;
+  renderData[base + 0u] = position.x;
+  renderData[base + 1u] = position.y;
+  renderData[base + 2u] = position.z;
+  renderData[base + 3u] = color.r;
+  renderData[base + 4u] = color.g;
+  renderData[base + 5u] = color.b;
+  renderData[base + 6u] = color.a;
+  renderData[base + 7u] = size;
+  renderData[base + 8u] = rotation;
+  renderData[base + 9u] = 0.0;
+  renderData[base + 10u] = 0.0;
+  renderData[base + 11u] = 0.0;
+}
 
 fn hash(seed: ptr<function, u32>) -> f32 {
   *seed = *seed * 1103515245u + 12345u;
@@ -147,6 +186,59 @@ fn hash(seed: ptr<function, u32>) -> f32 {
 
 fn randRange(seed: ptr<function, u32>, min: f32, max: f32) -> f32 {
   return min + hash(seed) * (max - min);
+}
+
+fn normalizeOrUp(v: vec3<f32>) -> vec3<f32> {
+  let len = length(v);
+  if (len < 0.0000001) { return vec3<f32>(0.0, 1.0, 0.0); }
+  return v / len;
+}
+
+fn sampleShapeOffset(shapeType: u32, shapeSize: vec3<f32>, seed: ptr<function, u32>) -> vec3<f32> {
+  if (shapeType == 1u) {
+    // sphere — radius in shapeSize.x, uniformly distributed through the volume
+    let theta = hash(seed) * 6.2831853;
+    let phi = acos(clamp(hash(seed) * 2.0 - 1.0, -1.0, 1.0));
+    let r = shapeSize.x * pow(hash(seed), 0.3333333);
+    return vec3<f32>(
+      r * sin(phi) * cos(theta),
+      r * sin(phi) * sin(theta),
+      r * cos(phi),
+    );
+  }
+  if (shapeType == 2u) {
+    // box
+    return vec3<f32>(
+      randRange(seed, -shapeSize.x, shapeSize.x),
+      randRange(seed, -shapeSize.y, shapeSize.y),
+      randRange(seed, -shapeSize.z, shapeSize.z),
+    );
+  }
+  if (shapeType == 3u || shapeType == 4u) {
+    // cone/disc emission footprint — radius in shapeSize.x in the XZ plane
+    let angle = hash(seed) * 6.2831853;
+    let r = shapeSize.x * sqrt(hash(seed));
+    return vec3<f32>(r * cos(angle), 0.0, r * sin(angle));
+  }
+  return vec3<f32>(0.0, 0.0, 0.0);
+}
+
+fn sampleConeDirection(dir: vec3<f32>, angle: f32, seed: ptr<function, u32>) -> vec3<f32> {
+  let n = normalizeOrUp(dir);
+  var up = vec3<f32>(0.0, 1.0, 0.0);
+  if (abs(n.y) >= 0.99) { up = vec3<f32>(1.0, 0.0, 0.0); }
+  let tangent = normalizeOrUp(cross(up, n));
+  let bitangent = cross(n, tangent);
+
+  let cosAngle = cos(angle);
+  let phi = hash(seed) * 6.2831853;
+  let theta = acos(randRange(seed, cosAngle, 1.0));
+  let sinTheta = sin(theta);
+  return normalizeOrUp(
+    n * cos(theta) +
+    tangent * (sinTheta * cos(phi)) +
+    bitangent * (sinTheta * sin(phi)
+  ));
 }
 
 @compute @workgroup_size(64)
@@ -161,15 +253,33 @@ fn cs_emit(@builtin(global_invocation_id) gid: vec3<u32>) {
 
   let speed = params.speed + randRange(&seed, -params.speedVariance, params.speedVariance);
   let life = params.lifetime + randRange(&seed, -params.lifetimeVariance, params.lifetimeVariance);
-  let sz = params.startSize + randRange(&seed, -params.sizeVariance, params.sizeVariance);
+  let sizeOffset = randRange(&seed, -params.sizeVariance, params.sizeVariance);
+  let sz = params.startSize + sizeOffset;
+  let shapeOffset = sampleShapeOffset(params.shapeType, params.shapeSize, &seed);
 
-  particles[pi].position = params.emitterPos;
-  particles[pi].velocity = params.emitterDir * speed;
+  var dir: vec3<f32>;
+  if (params.shapeType == 3u) {
+    dir = sampleConeDirection(params.emitterDir, 0.5235988, &seed);
+  } else if (params.shapeType == 1u) {
+    dir = normalizeOrUp(shapeOffset);
+  } else {
+    dir = normalizeOrUp(params.emitterDir + vec3<f32>(
+      randRange(&seed, -0.2, 0.2),
+      randRange(&seed, -0.2, 0.2),
+      randRange(&seed, -0.2, 0.2),
+    ));
+  }
+
+  particles[pi].position = params.emitterPos + shapeOffset;
+  particles[pi].angularVelocity = params.angularVelocity + randRange(&seed, -params.angularVelocityVariance, params.angularVelocityVariance);
+  particles[pi].velocity = dir * speed;
+  particles[pi].sizeOffset = sizeOffset;
   particles[pi].color = params.startColor;
   particles[pi].size = sz;
   particles[pi].lifetime = life;
   particles[pi].maxLifetime = life;
   particles[pi].rotation = hash(&seed) * 6.2831853;
+  writeRenderParticle(pi, particles[pi].position, particles[pi].color, particles[pi].size, particles[pi].rotation);
 }
 `;
 
@@ -192,6 +302,11 @@ export interface ParticleComputeParams {
   angularVelocityVariance: number;
   emitterPos: [number, number, number];
   emitterDir: [number, number, number];
+  /** Emission-shape override used by emit(); 0 point, 1 sphere, 2 box, 3 cone, 4 disc. */
+  shapeType?: number;
+  shapeSize?: [number, number, number];
+  /** Explicit integer emission count. When omitted emit() derives one from emissionRate × deltaTime. */
+  emitCount?: number;
 }
 
 export class ParticleComputePass extends RenderPass {
@@ -202,6 +317,7 @@ export class ParticleComputePass extends RenderPass {
   private updateShader: GPUShaderModule | null = null;
   private emitShader: GPUShaderModule | null = null;
   private particleBuffer: GPUBuffer | null = null;
+  private renderBuffer: GPUBuffer | null = null;
   private paramBuffer: GPUBuffer | null = null;
   private emitParamBuffer: GPUBuffer | null = null;
   private counterBuffer: GPUBuffer | null = null;
@@ -213,9 +329,16 @@ export class ParticleComputePass extends RenderPass {
   private _emitView: StructView | null = null;
   private _emitBuf: Float32Array | null = null;
 
-  constructor(maxParticles: number = 10000) {
+  private rng: RngFn;
+
+  constructor(maxParticles: number = 10000, rng: RngFn = Math.random) {
     super();
     this.maxParticles = maxParticles;
+    this.rng = rng;
+  }
+
+  private nextSeed(): number {
+    return Math.floor(this.rng() * 0xFFFFFFFF);
   }
 
   prepare(device: GPUDevice): void {
@@ -227,10 +350,17 @@ export class ParticleComputePass extends RenderPass {
     // acquisition and skip while pending.
     this.ensurePipelines();
 
-    const particleSize = 48; // bytes per particle
+    // WGSL lays the sim Particle struct out at 64 bytes per element because
+    // vec3 members have 16-byte alignment. The render-side copy is a tightly
+    // packed 48-byte instance instead, matching ParticleRenderPass's vertex layout.
+    const particleSize = 64;
     this.particleBuffer = device.createBuffer({
       size: this.maxParticles * particleSize,
       usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC,
+    });
+    this.renderBuffer = device.createBuffer({
+      size: this.maxParticles * 48,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC,
     });
 
     this.paramBuffer = device.createBuffer({
@@ -241,7 +371,7 @@ export class ParticleComputePass extends RenderPass {
     this._paramView = SimParamsStruct.view(this._paramBuf);
 
     this.emitParamBuffer = device.createBuffer({
-      size: 96,
+      size: EmitParamsStruct.size,
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
     });
     this._emitBuf = new Float32Array(EmitParamsStruct.floatCount);
@@ -279,24 +409,26 @@ export class ParticleComputePass extends RenderPass {
     }
 
     // Bind groups need the resolved pipelines' layouts — build them late.
-    if (this.updatePipeline && !this.bindGroup && this.particleBuffer && this.paramBuffer && this.counterBuffer) {
+    if (this.updatePipeline && !this.bindGroup && this.particleBuffer && this.renderBuffer && this.paramBuffer && this.counterBuffer) {
       this.bindGroup = device.createBindGroup({
         layout: this.updatePipeline.getBindGroupLayout(0),
         entries: [
           { binding: 0, resource: { buffer: this.particleBuffer } },
           { binding: 1, resource: { buffer: this.paramBuffer } },
           { binding: 2, resource: { buffer: this.counterBuffer } },
+          { binding: 3, resource: { buffer: this.renderBuffer } },
         ],
       });
     }
 
-    if (this.emitPipeline && !this.emitBindGroup && this.particleBuffer && this.emitParamBuffer && this.counterBuffer) {
+    if (this.emitPipeline && !this.emitBindGroup && this.particleBuffer && this.renderBuffer && this.emitParamBuffer && this.counterBuffer) {
       this.emitBindGroup = device.createBindGroup({
         layout: this.emitPipeline.getBindGroupLayout(0),
         entries: [
           { binding: 0, resource: { buffer: this.particleBuffer } },
           { binding: 1, resource: { buffer: this.emitParamBuffer } },
           { binding: 2, resource: { buffer: this.counterBuffer } },
+          { binding: 3, resource: { buffer: this.renderBuffer } },
         ],
       });
     }
@@ -306,23 +438,29 @@ export class ParticleComputePass extends RenderPass {
     return this.particleBuffer;
   }
 
+  /** Tightly packed instance data written by the compute shaders. Layout
+   *  matches ParticleRenderPass's 48-byte vertex-instance format. */
+  getRenderBuffer(): GPUBuffer | null {
+    return this.renderBuffer;
+  }
+
   getMaxParticles(): number {
     return this.maxParticles;
   }
 
-  emit(params: Partial<ParticleComputeParams>): void {
+  emit(params: Partial<ParticleComputeParams>): number {
     this.ensurePipelines();
-    if (!this.device || !this.emitPipeline || !this.emitBindGroup) return;
+    if (!this.device || !this.emitPipeline || !this.emitBindGroup) return 0;
 
     const dt = params.deltaTime ?? 0.016;
-    if (!(dt > 0) || !Number.isFinite(dt)) return;
+    if (!(dt > 0) || !Number.isFinite(dt)) return 0;
 
     const emitCount = Math.min(
-      Math.ceil((params.emissionRate ?? 50) * dt),
+      Math.max(0, Math.floor(params.emitCount ?? (params.emissionRate ?? 50) * dt)),
       this.maxParticles,
     );
 
-    if (emitCount === 0) return;
+    if (emitCount === 0) return 0;
 
     const view = this._emitView!;
     view.setU32("emitCount", emitCount);
@@ -336,7 +474,11 @@ export class ParticleComputePass extends RenderPass {
     view.set("startColor", params.startColor ?? [1, 1, 1, 1]);
     view.set("emitterPos", params.emitterPos ?? [0, 0, 0]);
     view.set("emitterDir", params.emitterDir ?? [0, 1, 0]);
-    view.setU32("seed", Math.floor(Math.random() * 0xFFFFFFFF));
+    view.set("angularVelocity", params.angularVelocity ?? 0);
+    view.set("angularVelocityVariance", params.angularVelocityVariance ?? 0);
+    view.setU32("seed", this.nextSeed());
+    view.setU32("shapeType", params.shapeType ?? 0);
+    view.set("shapeSize", params.shapeSize ?? [0, 0, 0]);
     this.device.queue.writeBuffer(this.emitParamBuffer!, 0, this._emitBuf! as unknown as BufferSource);
 
     const encoder = this.device.createCommandEncoder();
@@ -346,6 +488,7 @@ export class ParticleComputePass extends RenderPass {
     pass.dispatchWorkgroups(Math.ceil(emitCount / 64));
     pass.end();
     this.device.queue.submit([encoder.finish()]);
+    return emitCount;
   }
 
   update(params: ParticleComputeParams): void {
@@ -358,7 +501,7 @@ export class ParticleComputePass extends RenderPass {
     view.set("gravity", params.gravity);
     view.set("drag", params.drag);
     view.setU32("emitCount", 0);
-    view.setU32("maxParticles", params.maxParticles);
+    view.setU32("maxParticles", Math.min(params.maxParticles, this.maxParticles));
     view.set("emissionRate", params.emissionRate);
     view.set("speed", params.speed);
     view.set("speedVariance", params.speedVariance);
@@ -373,7 +516,7 @@ export class ParticleComputePass extends RenderPass {
     view.set("angularVelocityVariance", params.angularVelocityVariance);
     view.set("emitterPos", params.emitterPos);
     view.set("emitterDir", params.emitterDir);
-    view.setU32("seed", Math.floor(Math.random() * 0xFFFFFFFF));
+    view.setU32("seed", this.nextSeed());
     this.device.queue.writeBuffer(this.paramBuffer!, 0, this._paramBuf! as unknown as BufferSource);
 
     const encoder = this.device.createCommandEncoder();
@@ -391,10 +534,12 @@ export class ParticleComputePass extends RenderPass {
 
   destroy(): void {
     this.particleBuffer?.destroy();
+    this.renderBuffer?.destroy();
     this.paramBuffer?.destroy();
     this.emitParamBuffer?.destroy();
     this.counterBuffer?.destroy();
     this.particleBuffer = null;
+    this.renderBuffer = null;
     this.paramBuffer = null;
     this.emitParamBuffer = null;
     this.counterBuffer = null;

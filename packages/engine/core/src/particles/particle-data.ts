@@ -3,6 +3,7 @@ export interface ParticleGPUData {
   velocity: Float32Array;   // xyz
   color: Float32Array;      // rgba
   size: Float32Array;       // 1f
+  sizeOffset: Float32Array; // stable per-particle randomized size offset
   lifetime: Float32Array;   // current remaining
   maxLifetime: Float32Array;// initial lifetime
   rotation: Float32Array;   // 1f
@@ -18,6 +19,7 @@ export function createParticleGPUData(maxParticles: number): ParticleGPUData {
     velocity: new Float32Array(maxParticles * 3),
     color: new Float32Array(maxParticles * 4),
     size: new Float32Array(maxParticles),
+    sizeOffset: new Float32Array(maxParticles),
     lifetime: new Float32Array(maxParticles),
     maxLifetime: new Float32Array(maxParticles),
     rotation: new Float32Array(maxParticles),

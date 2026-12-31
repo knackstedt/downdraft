@@ -51,7 +51,10 @@ function makeConfig(): AudioBackendConfig {
 }
 
 // ============================================================================
-// KiraAudioBackend Tests (JS fallback mode — no native lib loaded)
+// KiraAudioBackend integration tests. The native cdylib is used when the host
+// has a working audio device; otherwise the backend intentionally degrades to
+// its silent JS mode, so native-capability assertions probe the private lib
+// handle instead of assuming host audio hardware exists.
 // ============================================================================
 
 describe("KiraAudioBackend", () => {
@@ -365,9 +368,20 @@ describe("KiraAudioBackend", () => {
       await audio.init(makeConfig());
     });
 
-    it("should return -1 for addEffect (not implemented)", () => {
-      const id = audio.addEffect("sfx", { type: "reverb", params: { decay: 0.5 } });
-      expect(id).toBe(-1);
+    it("returns an effect id exactly when native effect DSP is available", () => {
+      const supported = !!(audio as unknown as { lib?: { addEffect?: unknown } | null }).lib?.addEffect;
+      const id = audio.addEffect("sfx", { type: "reverb", params: { decay: 0.5, mix: 0.3 } });
+      expect(id >= 0).toBe(supported);
+    });
+
+    it("accepts every public effect type when native effect DSP is available", () => {
+      const supported = !!(audio as unknown as { lib?: { addEffect?: unknown } | null }).lib?.addEffect;
+      if (!supported) return;
+      (["reverb", "lowpass", "highpass", "echo", "distortion", "chorus"] as const).forEach((type) => {
+        const id = audio.addEffect("music", { type, params: { mix: 0.3, delay: 0.05, cutoff: 500 } });
+        expect(id).toBeGreaterThanOrEqual(0);
+        audio.removeEffect("music", id);
+      });
     });
 
     it("should handle removeEffect gracefully", () => {
@@ -388,6 +402,44 @@ describe("KiraAudioBackend", () => {
       const buf = loadTestBuffer(audio, "wav", 100);
       audio.play(buf.id);
       expect(() => audio.update(0.016)).not.toThrow();
+    });
+  });
+
+  describe("Spatial attenuation", () => {
+    it("applies distance attenuation and automatic panning to native playback", async () => {
+      await audio.init({ ...makeConfig(), spatialEnabled: true });
+      const buf = loadTestBuffer(audio, "wav", 100);
+      (buf as unknown as { _nativeId?: number })._nativeId = 99;
+
+      const calls = { playVolume: -1, panning: 0, volumes: [] as number[] };
+      (audio as unknown as { lib: unknown }).lib = {
+        init: () => 0,
+        destroy: () => 0,
+        loadBuffer: () => 99,
+        unloadBuffer: () => 0,
+        play: (_bufferId: number, _loop: number, volume: number) => { calls.playVolume = volume; return 77; },
+        stop: () => 0,
+        pause: () => 0,
+        resume: () => 0,
+        setVolume: (_id: number, volume: number) => { calls.volumes.push(volume); return 0; },
+        setPanning: (_id: number, pan: number) => { calls.panning = pan; return 0; },
+        setMasterVolume: () => 0,
+        update: () => 0,
+        isPlaying: () => 1,
+      };
+
+      audio.play(buf.id, {
+        volume: 1,
+        spatial: true,
+        position: [10, 0, 0],
+        minDistance: 1,
+        maxDistance: 100,
+        rolloffFactor: 1,
+      });
+
+      expect(calls.playVolume).toBeGreaterThan(0);
+      expect(calls.playVolume).toBeLessThan(0.8); // sfx channel gain before distance attenuation
+      expect(calls.panning).toBeCloseTo(1);
     });
   });
 

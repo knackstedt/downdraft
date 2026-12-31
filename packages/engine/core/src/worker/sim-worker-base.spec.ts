@@ -236,6 +236,21 @@ describe("createSimWorker save/command plumbing", () => {
     expect(seqB).toEqual(seqA);
   });
 
+  it("control.getRng returns a bootstrap-stable stream across reseeds", () => {
+    const control = createSimWorker({
+      fixedDt: 0.005,
+      seed: 1,
+      onInit: () => {},
+      onTick: () => {},
+    });
+    const bootstrapRng = control.getRng();
+    control.setSeed(42);
+    const a = bootstrapRng();
+    control.setSeed(42);
+    const b = bootstrapRng();
+    expect(b).toBe(a);
+  });
+
   it("withLoopStopped is a hard barrier — restore waits for an in-flight tick", async () => {
     let gate: (() => void) | null = null;
     let tickRunning = false;

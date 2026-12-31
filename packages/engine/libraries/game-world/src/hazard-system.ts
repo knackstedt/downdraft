@@ -9,7 +9,7 @@
 // meter-scale volumes).
 // ============================================================================
 
-import type { PhysicsBody } from "@downdraft/engine";
+import type { PhysicsBody, RngFn } from "@downdraft/engine";
 import type { UniversalPhysicsAPI } from "@downdraft/engine/libraries/physics-rapier";
 import {
     floorYAt, inFootprint, LIQUID_KINDS, liquidKind,
@@ -156,8 +156,10 @@ export class HazardSystem {
   private draining = false;
   private _posScratch: number[] = [];
   private _tmpP: number[] = [0, 0, 0];
+  private rng: RngFn;
 
-  constructor(private host: HazardHost, defs: LiquidBodyDef[]) {
+  constructor(private host: HazardHost, defs: LiquidBodyDef[], rng: RngFn = Math.random) {
+    this.rng = rng;
     this.bodies = defs.map((def) => {
       // Same grid resolution as the renderer (buildSurfaceGrid(48, 40)) so
       // deposits land on matching cells.
@@ -516,7 +518,7 @@ export class HazardSystem {
           if (oid === entityId || orec.burn || (orec.flammability ?? 0) <= 0.05) continue;
           const dx = this._posScratch[o] - p[0], dy = this._posScratch[o + 1] - p[1], dz = this._posScratch[o + 2] - p[2];
           if (dx * dx + dy * dy + dz * dz > rr * rr) continue;
-          if (Math.random() < orec.flammability! * 0.55) this.ignite(oid);
+          if (this.rng() < orec.flammability! * 0.55) this.ignite(oid);
         }
         // A burning prop also lights powder poured on/around it (trail cells
         // anchored to the prop surface, or trails underneath it).

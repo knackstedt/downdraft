@@ -95,7 +95,12 @@ Simulation code must be deterministic-reproducible: test harnesses run with
 - Use **`ctx.rng`** (mulberry32) for all randomness in sim code — never
   `Math.random()`. Seed it with `createSimWorker({ seed })` or, when the
   seed only becomes known inside `onInit` (e.g. from the sim config),
-  `control.setSeed(seed)`.
+  `control.setSeed(seed)`. During `onInit`, pass `control.getRng()` to
+  stochastic engine systems/libraries (`WeatherSystem`, `HazardSystem`,
+  particle systems, and visual FX when deterministic replay visuals matter);
+  the closure remains valid across later `setSeed()` calls. When initializing
+  a `LibraryHost` in the worker, pass that closure as `LibrarySimContext.rng`;
+  descriptors such as `WeatherLib` use it for their internal systems.
 - In deterministic mode `Math.random` is trapped: calls draw from the same
   seeded stream *and log a warning once per callsite*, so stray entropy is
   both reproducible and visible as a migration target.

@@ -12,7 +12,7 @@ import { ParticleSystem, createFireEmitter } from "@downdraft/engine";
 
 const particles = new ParticleSystem({
   maxParticlesPerEmitter: 5000,
-  useGPUCompute: false,          // see the honest-status note below
+  useGPUCompute: true,           // simulate + render without CPU readback
   surfaceFormat: "rgba16float",  // must match the target the pass renders into
 });
 particles.prepare(device);       // device from your renderer
@@ -30,11 +30,13 @@ particles.render(ctx, viewProj, cameraPos);
 
 `render(ctx, viewProj, cameraPos)` draws instanced billboards into the pass encoder on `ctx` — it must be called from inside a frame-graph pass whose target matches `surfaceFormat`. The render pass is camera-facing billboarded quads with an optional texture (`ParticleRenderPass.setTexture`) and additive-or-normal blending per emitter.
 
-## Honest status: `useGPUCompute`
+## CPU and GPU compute paths
 
-`ParticleComputePass` — emission and integration as GPU compute shaders — exists and is what `useGPUCompute: true` drives in `update()`. **But the stock render path only draws CPU-simulated data** (`renderInstances` packs a CPU `Float32Array` per frame), and the compute path does not read results back — so with the core `ParticleSystem`, GPU-compute emitters simulate without rendering through the stock calls. Treat the core compute passes as building blocks for a custom integration, and use `useGPUCompute: false` (CPU simulation) with the stock system. The CPU simulator handles thousands of particles per emitter comfortably; profile before assuming you need more.
+`useGPUCompute: true` runs emission and integration in compute shaders and renders the resulting instance buffer directly — there is no CPU readback or per-frame repacking. It supports the same core emitter behavior as the CPU path: point/sphere/box/cone/disc emission shapes, fractional emission accumulation, speed/lifetime/size variance, color and size interpolation, gravity, drag, rotation, and per-emitter additive or alpha blending.
 
-The `weatherfx` library (`@downdraft/engine/libraries/weatherfx`) is the reference for a full GPU particle pipeline — compute simulation, instanced rendering straight from GPU buffers, voxel collision, and LOD — wired as an engine library (`WeatherFxLib`, `WeatherFxTok`).
+`useGPUCompute: false` uses a per-emitter CPU simulator and compacts/uploads only live particles each frame. The CPU path is often sufficient for thousands of particles and is easier to inspect or customize; the GPU path avoids the upload and is the better default for high-count visual noise. Neither core path provides particle collision, lighting, sorting, or LOD. The `weatherfx` library (`@downdraft/engine/libraries/weatherfx`) is the reference for that fuller GPU pipeline — compute simulation, instanced rendering straight from GPU buffers, voxel collision, and LOD — wired as an engine library (`WeatherFxLib`, `WeatherFxTok`).
+
+Some declarative fields are still reserved rather than implemented by the stock renderer: `textureIndex` (the pass has one texture slot, not an atlas selector), `worldSpace` (emitter positions are always interpreted in world space), and positive `loops` (continuous emitters do not yet count emission cycles). `active: false` does pause emission and drops any fractional emission backlog rather than releasing it as a burst on resume.
 
 ## Built-in emitters
 
@@ -68,7 +70,7 @@ const emitter = createParticleEmitter({
 });
 ```
 
-`loops: 0` means emit forever; a positive loop count limits emission cycles. Set `active: false` (or `updateEmitter(id, { active: false })`) to pause emission without destroying the emitter. `unregisterEmitter(id)` removes it entirely.
+`loops: 0` means emit forever. Positive loop counts are reserved metadata but are not enforced yet. Set `active: false` (or `updateEmitter(id, { active: false })`) to pause emission without destroying the emitter. `unregisterEmitter(id)` removes it entirely.
 
 ## Per-frame cost model
 

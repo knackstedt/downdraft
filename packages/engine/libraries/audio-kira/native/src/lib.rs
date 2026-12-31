@@ -1,11 +1,13 @@
 #![deny(clippy::print_stdout, clippy::print_stderr)]
 mod direct_backend;
+mod effects;
 mod engine;
 mod mixer;
 mod source;
 
 downdraft_native_log::dd_native_log_export!();
 
+use effects::EffectSpec;
 use engine::AudioEngine;
 use std::os::raw::{c_double, c_float, c_int};
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -29,6 +31,13 @@ where
     F: FnOnce() -> c_int,
 {
     catch_unwind(AssertUnwindSafe(f)).unwrap_or(-2)
+}
+
+fn ffi_double<F>(f: F) -> c_double
+where
+    F: FnOnce() -> c_double,
+{
+    catch_unwind(AssertUnwindSafe(f)).unwrap_or(-2.0)
 }
 
 #[no_mangle]
@@ -72,7 +81,7 @@ pub extern "C" fn dd_audio_destroy() -> c_int {
                 .main_track()
                 .set_volume(kira::Decibels::SILENCE, immediate);
             for sound in engine.sounds.values_mut() {
-                sound.stop(immediate);
+                sound.handle.stop(immediate);
             }
             drop(engine);
         }
@@ -246,6 +255,167 @@ pub extern "C" fn dd_audio_is_playing(sound_id: c_int) -> c_int {
         } else {
             0
         }
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn dd_audio_play_on_channel(
+    buffer_id: c_int,
+    channel: c_int,
+    loop_sound: c_int,
+    volume: c_float,
+) -> c_int {
+    ffi(|| {
+        let mut state = lock_audio_state();
+        let state = match state.as_mut() {
+            Some(s) => s,
+            None => return -1,
+        };
+        source::play_on_channel(state, buffer_id, channel, loop_sound, volume)
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn dd_audio_set_sound_channel(sound_id: c_int, channel: c_int) -> c_int {
+    ffi(|| {
+        let mut state = lock_audio_state();
+        let state = match state.as_mut() {
+            Some(s) => s,
+            None => return -1,
+        };
+        if source::set_sound_channel(state, sound_id, channel) {
+            0
+        } else {
+            -1
+        }
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn dd_audio_seek(sound_id: c_int, position: c_double) -> c_int {
+    ffi(|| {
+        let mut state = lock_audio_state();
+        let state = match state.as_mut() {
+            Some(s) => s,
+            None => return -1,
+        };
+        source::seek(state, sound_id, position);
+        0
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn dd_audio_set_channel_volume(channel: c_int, volume: c_float) -> c_int {
+    ffi(|| {
+        let mut state = lock_audio_state();
+        let state = match state.as_mut() {
+            Some(s) => s,
+            None => return -1,
+        };
+        mixer::set_channel_volume(state, channel, volume);
+        0
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+#[no_mangle]
+pub extern "C" fn dd_audio_add_effect(
+    channel: c_int,
+    kind: c_int,
+    p1: c_double,
+    p2: c_double,
+    p3: c_double,
+    p4: c_double,
+    wet: c_float,
+    dry: c_float,
+) -> c_int {
+    ffi(|| {
+        let mut state = lock_audio_state();
+        let state = match state.as_mut() {
+            Some(s) => s,
+            None => return -1,
+        };
+        mixer::add_effect(
+            state,
+            channel,
+            EffectSpec {
+                kind,
+                p1,
+                p2,
+                p3,
+                p4,
+                wet,
+                dry,
+            },
+        )
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn dd_audio_remove_effect(channel: c_int, effect_id: c_int) -> c_int {
+    ffi(|| {
+        let mut state = lock_audio_state();
+        let state = match state.as_mut() {
+            Some(s) => s,
+            None => return -1,
+        };
+        if mixer::remove_effect(state, channel, effect_id) {
+            0
+        } else {
+            -1
+        }
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+#[no_mangle]
+pub extern "C" fn dd_audio_update_effect(
+    channel: c_int,
+    effect_id: c_int,
+    kind: c_int,
+    p1: c_double,
+    p2: c_double,
+    p3: c_double,
+    p4: c_double,
+    wet: c_float,
+    dry: c_float,
+) -> c_int {
+    ffi(|| {
+        let mut state = lock_audio_state();
+        let state = match state.as_mut() {
+            Some(s) => s,
+            None => return -1,
+        };
+        if mixer::update_effect(
+            state,
+            channel,
+            effect_id,
+            EffectSpec {
+                kind,
+                p1,
+                p2,
+                p3,
+                p4,
+                wet,
+                dry,
+            },
+        ) {
+            0
+        } else {
+            -1
+        }
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn dd_audio_get_position(sound_id: c_int) -> c_double {
+    ffi_double(|| {
+        let state = lock_audio_state();
+        let state = match state.as_ref() {
+            Some(s) => s,
+            None => return -1.0,
+        };
+        source::position(state, sound_id)
     })
 }
 
