@@ -23,7 +23,7 @@ use taffy::AvailableSpace;
 use crate::{
     BaseDocument,
     layout::{
-        LayoutPassState,
+        LayoutPassState, clear_hoisted_child_links,
         construct::{
             ConstructionTask, ConstructionTaskData, ConstructionTaskResult,
             ConstructionTaskResultData, LayoutChildren, build_inline_layout_into,
@@ -262,6 +262,8 @@ impl BaseDocument {
 
             if damage.intersects(CONSTRUCT_FC | CONSTRUCT_BOX) {
                 //} || flags.contains(NodeFlags::IS_INLINE_ROOT) {
+
+                clear_hoisted_child_links(doc, node_id);
 
                 // Deallocate the anonymous blocks created for this node in the
                 // previous construction round. They live only in the slab, so

@@ -102,6 +102,20 @@ pub(crate) struct LayoutPassState<'doc> {
     pub(crate) orthogonal_percent_basis: Option<(crate::NodeId, f32)>,
 }
 
+pub(crate) fn clear_hoisted_child_links(doc: &BaseDocument, node_id: crate::NodeId) {
+    let mut hoisted = doc.nodes[node_id].hoisted_children.borrow_mut();
+    for &hoisted_id in hoisted.iter() {
+        // A box which has since been claimed by another containing block
+        // must keep pointing at that one.
+        if let Some(node) = doc.nodes.get(hoisted_id) {
+            if node.oof_containing_block.get() == Some(node_id) {
+                node.oof_containing_block.set(None);
+            }
+        }
+    }
+    hoisted.clear();
+}
+
 impl<'doc> LayoutPassState<'doc> {
     /// The containing block's inline size when `dom_id` is the box currently laid out in an orthogonal
     /// flow: its percentage padding resolves against it (see `layout::writing_mode`).
@@ -694,18 +708,7 @@ impl LayoutContainingBlock for LayoutPassState<'_> {
     }
 
     fn clear_hoisted_children(&mut self, node_id: NodeId) {
-        let containing_block = dom_node_id(node_id);
-        let mut hoisted = self.node_from_id(node_id).hoisted_children.borrow_mut();
-        for &hoisted_id in hoisted.iter() {
-            // A box which has since been claimed by another containing block
-            // must keep pointing at that one.
-            if let Some(node) = self.nodes.get(hoisted_id) {
-                if node.oof_containing_block.get() == Some(containing_block) {
-                    node.oof_containing_block.set(None);
-                }
-            }
-        }
-        hoisted.clear();
+        clear_hoisted_child_links(self.doc, dom_node_id(node_id));
     }
 
     fn add_hoisted_children(&mut self, node_id: NodeId, hoisted: &[NodeId]) {

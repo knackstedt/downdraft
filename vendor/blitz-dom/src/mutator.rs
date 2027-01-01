@@ -605,6 +605,8 @@ impl DocumentMutator<'_> {
         let parent = &mut self.doc.nodes[node_id];
         let parent_is_in_doc = parent.flags.is_in_document();
 
+        parent.insert_damage(ALL_DAMAGE);
+
         // TODO: make this fine grained / conditional based on ElementSelectorFlags
         if parent_is_in_doc {
             if let Some(mut data) = parent
@@ -1564,6 +1566,53 @@ mod test {
         fn request_redraw(&self) {
             self.redraw_requests.fetch_add(1, Ordering::Relaxed);
         }
+    }
+
+    #[test]
+    fn remove_all_children_reconstructs_layout_children() {
+        let mut document = BaseDocument::new(DocumentConfig {
+            viewport: Some(Viewport::new(800, 600, 1.0, ColorScheme::Light)),
+            ..Default::default()
+        });
+        let root_id = document.root_node().id;
+        let parent_id = {
+            let mut mutator = document.mutate();
+            let parent_id = mutator.create_element(qual_name!("div", html), vec![]);
+            let child_id = mutator.create_element(qual_name!("div", html), vec![]);
+            let text_id = mutator.create_text_node("modal");
+            mutator.append_children(child_id, &[text_id]);
+            mutator.append_children(parent_id, &[child_id]);
+            mutator.append_children(root_id, &[parent_id]);
+            parent_id
+        };
+        document.resolve(0.0);
+        assert!(
+            document
+                .get_node(parent_id)
+                .unwrap()
+                .layout_children
+                .borrow()
+                .as_ref()
+                .is_some_and(|children| !children.is_empty()),
+            "test setup must construct a layout child"
+        );
+
+        {
+            let mut mutator = document.mutate();
+            mutator.remove_and_drop_all_children(parent_id);
+        }
+        document.resolve(0.1);
+
+        assert!(
+            document
+                .get_node(parent_id)
+                .unwrap()
+                .layout_children
+                .borrow()
+                .as_ref()
+                .is_none_or(|children| children.is_empty()),
+            "dropped children must not remain cached as layout children"
+        );
     }
 
     #[test]

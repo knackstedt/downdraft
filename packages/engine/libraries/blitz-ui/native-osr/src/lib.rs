@@ -2870,6 +2870,41 @@ mod region_tests {
     }
 }
 
+#[cfg(test)]
+mod mutation_tests {
+    use super::*;
+
+    #[test]
+    fn empty_positioned_inner_html_rebuilds_hoisted_children() {
+        let html = r#"<!doctype html><html><body>
+            <div id="overlay" style="position:absolute;left:0;top:0;width:300px;height:200px;">
+                <div style="position:absolute;left:0;top:0;width:300px;height:200px;">
+                    <div style="position:absolute;left:0;top:0;width:300px;height:200px;"></div>
+                    <div style="position:absolute;left:40px;top:30px;width:160px;height:100px;">
+                        <div style="width:80px;height:24px;">Cancel</div>
+                        <div style="width:100px;height:24px;">Send SIGTERM</div>
+                    </div>
+                </div>
+            </div>
+        </body></html>"#;
+        let mut doc = build_doc(300, 200, 1.0, html, Arc::new(AtomicBool::new(false)));
+        doc.inner_mut().resolve(0.0);
+        let id = doc
+            .inner()
+            .query_selector("#overlay")
+            .unwrap()
+            .expect("node #overlay");
+        {
+            let mut inner = doc.inner_mut();
+            let mut m = blitz_dom::DocumentMutator::new(&mut inner);
+            m.set_style_property(id, "display", "none");
+            m.set_inner_html(id, "");
+            drop(m);
+            inner.resolve(0.1);
+        }
+    }
+}
+
 /// ABI version — bump whenever this cdylib's exported symbol surface or wire
 /// layout changes in a way the JS FFI layer cannot safely consume. The JS side
 /// binds `dd_abi_version` before the full spec so stale fetched/dev artifacts
