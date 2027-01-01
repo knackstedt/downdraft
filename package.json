@@ -1,6 +1,6 @@
 {
   "name": "downdraft-engine",
-  "version": "0.16.0",
+  "version": "0.17.0",
   "description": "TypeScript-first app engine — native winit + wgpu runtime (Bun, Node, or Deno host)",
   "license": "MIT",
   "type": "module",
