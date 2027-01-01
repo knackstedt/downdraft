@@ -109,6 +109,7 @@ const CELL_ATTACHED = 3;
  *  shared devices without knowing which subsystem shared them. Cells leave
  *  the set when retireSharedDevice() settles (detached or timed out). */
 const LIVE_CELLS = new Set<SharedArrayBuffer>();
+const RETIRE_PROMISES = new WeakMap<SharedArrayBuffer, Promise<boolean>>();
 
 export function createDeviceStateCells(generation = 1): DeviceStateCells {
   const sab = new SharedArrayBuffer(32);
@@ -129,6 +130,7 @@ export function createDeviceStateCells(generation = 1): DeviceStateCells {
  * shareDevice() again, which bumps the generation.
  */
 export function shareDevice(device: WgpuDevice, cells: DeviceStateCells): GpuDeviceHandle {
+  RETIRE_PROMISES.delete(cells.sab);
   const generation = Number(Atomics.load(cells.i64, CELL_GENERATION)) + 1;
   Atomics.store(cells.i64, CELL_GENERATION, BigInt(generation));
   Atomics.store(cells.i64, CELL_ALIVE, 1n);
@@ -168,9 +170,21 @@ export function sharedDeviceAlive(cells: DeviceStateCells | SharedArrayBuffer): 
  * event loop must stay live for the workers' detach to be observable anyway
  * (workers typically detach from a posted teardown message, not polling).
  */
-export async function retireSharedDevice(
+export function retireSharedDevice(
   cells: DeviceStateCells | SharedArrayBuffer,
   timeoutMs = 5000,
+): Promise<boolean> {
+  const sab = cells instanceof SharedArrayBuffer ? cells : cells.sab;
+  const existing = RETIRE_PROMISES.get(sab);
+  if (existing) return existing;
+  const promise = retireSharedDeviceInner(cells, timeoutMs);
+  RETIRE_PROMISES.set(sab, promise);
+  return promise;
+}
+
+async function retireSharedDeviceInner(
+  cells: DeviceStateCells | SharedArrayBuffer,
+  timeoutMs: number,
 ): Promise<boolean> {
   const sab = cells instanceof SharedArrayBuffer ? cells : cells.sab;
   const i64 = cells instanceof SharedArrayBuffer ? new BigInt64Array(cells) : cells.i64;

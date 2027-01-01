@@ -181,6 +181,18 @@ describe.skipIf(!GPU_OK)("shared GPU device across workers", () => {
     device.destroy();
   });
 
+  it("retireSharedDevice joins the first retirement instead of waiting twice", async () => {
+    const { device } = makeDevice();
+    const cells = createDeviceStateCells();
+    const handle = shareDevice(device, cells);
+    const view = attachSharedDevice(handle, cells.sab);
+    const first = retireSharedDevice(cells, 50);
+    expect(retireSharedDevice(cells, 5_000)).toBe(first);
+    expect(await first).toBe(false);
+    view.detach();
+    device.destroy();
+  });
+
   it("exportCommandBuffer/importCommandBuffer transfer ownership to the submitter", () => {
     const { device } = makeDevice();
     const enc = device.createCommandEncoder();
