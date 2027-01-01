@@ -230,7 +230,7 @@ pub unsafe extern "C" fn dd_accessibility_update(
 /// # Safety
 /// `handle` must be a live adapter from dd_accessibility_create.
 #[no_mangle]
-pub extern "C" fn dd_accessibility_poll_events(handle: *mut A11yAdapter) -> *const u8 {
+pub unsafe extern "C" fn dd_accessibility_poll_events(handle: *mut A11yAdapter) -> *const u8 {
     ffi(std::ptr::null(), || {
         if handle.is_null() {
             return std::ptr::null();
@@ -247,8 +247,11 @@ pub extern "C" fn dd_accessibility_poll_events(handle: *mut A11yAdapter) -> *con
 }
 
 /// Byte length of the last dd_accessibility_poll_events buffer.
+///
+/// # Safety
+/// `handle` must be a live adapter from dd_accessibility_create.
 #[no_mangle]
-pub extern "C" fn dd_accessibility_events_len(handle: *mut A11yAdapter) -> usize {
+pub unsafe extern "C" fn dd_accessibility_events_len(handle: *mut A11yAdapter) -> usize {
     ffi(0, || {
         if handle.is_null() {
             return 0;
@@ -259,8 +262,14 @@ pub extern "C" fn dd_accessibility_events_len(handle: *mut A11yAdapter) -> usize
 
 /// Update the platform adapter's window-focus state. AT-SPI stores it for
 /// initial activation; desktop adapters that need it can consume it later.
+///
+/// # Safety
+/// `handle` must be a live adapter from dd_accessibility_create.
 #[no_mangle]
-pub extern "C" fn dd_accessibility_set_window_focus(handle: *mut A11yAdapter, focused: c_int) {
+pub unsafe extern "C" fn dd_accessibility_set_window_focus(
+    handle: *mut A11yAdapter,
+    focused: c_int,
+) {
     ffi((), || {
         if handle.is_null() {
             return;
@@ -276,8 +285,11 @@ pub extern "C" fn dd_accessibility_set_window_focus(handle: *mut A11yAdapter, fo
 /// a no-op-ish bookkeeping update under Wayland. UIA/NSAccessibility consume
 /// the same ABI but perform client-to-screen conversion through their native
 /// window/view instead.
+///
+/// # Safety
+/// `handle` must be a live adapter from dd_accessibility_create.
 #[no_mangle]
-pub extern "C" fn dd_accessibility_set_window_bounds(
+pub unsafe extern "C" fn dd_accessibility_set_window_bounds(
     handle: *mut A11yAdapter,
     outer_x0: f64,
     outer_y0: f64,
@@ -318,7 +330,7 @@ pub extern "C" fn dd_accessibility_set_window_bounds(
 /// `handle` must be a live adapter pointer, or null (no-op). It must not be
 /// used after this call.
 #[no_mangle]
-pub extern "C" fn dd_accessibility_destroy(handle: *mut A11yAdapter) {
+pub unsafe extern "C" fn dd_accessibility_destroy(handle: *mut A11yAdapter) {
     ffi((), || {
         if handle.is_null() {
             return;
