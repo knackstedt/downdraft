@@ -57,7 +57,21 @@ export class NativeCanvasContext {
   // Consecutive acquire failures — throttled logging, and lets callers
   // distinguish a transient failure from a wedged swapchain.
   private acquireFailures = 0;
-  private lastAcquireLog = 0;
+  private lastAcquireDebugLog = -Infinity;
+  private lastAcquireWarnLog = -Infinity;
+  // Frame-acquire failure rate, aggregated into 250ms buckets over a rolling
+  // 5s window. Isolated drops are compositor noise; a sustained ≥10% failure
+  // rate is rendering health signal and deserves a warning.
+  private static readonly ACQUIRE_RATE_BUCKET_MS = 250;
+  private static readonly ACQUIRE_RATE_BUCKETS = 20;
+  private static readonly ACQUIRE_RATE_WINDOW_MS = 5000;
+  private static readonly ACQUIRE_WARN_FAILURE_RATE = 0.10;
+  private static readonly ACQUIRE_WARN_MIN_COVERAGE_MS = 2000;
+  private static readonly ACQUIRE_WARN_MIN_FAILURES = 2;
+  private readonly acquireRateBucketIds = new Float64Array(NativeCanvasContext.ACQUIRE_RATE_BUCKETS).fill(-1);
+  private readonly acquireRateAttempts = new Uint16Array(NativeCanvasContext.ACQUIRE_RATE_BUCKETS);
+  private readonly acquireRateFailures = new Uint16Array(NativeCanvasContext.ACQUIRE_RATE_BUCKETS);
+  private readonly acquireRateSnapshot = { attempts: 0, failures: 0, coverageMs: 0, rate: 0 };
   // Dead-surface backoff — see the outdated/lost arm in getCurrentTexture.
   private lastHealConfigureMs = 0;
   // Swapchain-dead escalation — when reconfiguring at the real extent still
@@ -194,6 +208,40 @@ export class NativeCanvasContext {
     this.currentTexture = null;
   }
 
+  /** Record one frame-acquire outcome and snapshot the rolling failure rate. */
+  private recordAcquireOutcome(failed: boolean) {
+    const now = performance.now();
+    const bucketCount = NativeCanvasContext.ACQUIRE_RATE_BUCKETS;
+    const bucket = Math.floor(now / NativeCanvasContext.ACQUIRE_RATE_BUCKET_MS);
+    const slot = bucket % bucketCount;
+
+    if (this.acquireRateBucketIds[slot] !== bucket) {
+      this.acquireRateBucketIds[slot] = bucket;
+      this.acquireRateAttempts[slot] = 0;
+      this.acquireRateFailures[slot] = 0;
+    }
+    this.acquireRateAttempts[slot]++;
+    if (failed) this.acquireRateFailures[slot]++;
+
+    let attempts = 0;
+    let failures = 0;
+    let oldestLiveBucket = Infinity;
+    for (let i = 0; i < bucketCount; i++) {
+      const age = bucket - this.acquireRateBucketIds[i];
+      if (age >= 0 && age < bucketCount) {
+        attempts += this.acquireRateAttempts[i];
+        failures += this.acquireRateFailures[i];
+        oldestLiveBucket = Math.min(oldestLiveBucket, this.acquireRateBucketIds[i]);
+      }
+    }
+    const snapshot = this.acquireRateSnapshot;
+    snapshot.attempts = attempts;
+    snapshot.failures = failures;
+    snapshot.coverageMs = Math.max(0, now - oldestLiveBucket * NativeCanvasContext.ACQUIRE_RATE_BUCKET_MS);
+    snapshot.rate = failures / Math.max(1, attempts);
+    return snapshot;
+  }
+
   getCurrentTexture(): WgpuTexture | null {
     if (!this.configured || !this.surfacePtr || !this.device) return null;
 
@@ -230,6 +278,7 @@ export class NativeCanvasContext {
       const texPtr = this.acquireOut[0];
 
       if (texPtr !== 0n) {
+        this.recordAcquireOutcome(false);
         if (!NativeCanvasContext.loggedFirstAcquire) {
           NativeCanvasContext.loggedFirstAcquire = true;
           log.debug("surface", `first swapchain acquire ok — fmt=${this.format} ${this.width}x${this.height}`);
@@ -302,18 +351,32 @@ export class NativeCanvasContext {
         log.warn("surface", `acquire still failing after ${this.acquireFailures} frames — recreating the wgpu surface`);
         try { this.onSwapchainDead?.(); } catch (e) { log.error("surface", `surface recreation failed: ${e}`); }
       }
-      // Throttle the log — a minimized/occluded window otherwise spams this
-      // every frame for the entire occlusion.
+      // Isolated drops are routine compositor noise — keep them at debug.
+      // Escalate only when failures make up a sustained fraction of frame
+      // production; a minimized/occluded window otherwise spams either level
+      // at frame rate for the entire occlusion.
+      const rate = this.recordAcquireOutcome(true);
+      const sustained = rate.failures >= NativeCanvasContext.ACQUIRE_WARN_MIN_FAILURES
+        && rate.coverageMs >= NativeCanvasContext.ACQUIRE_WARN_MIN_COVERAGE_MS
+        && rate.rate >= NativeCanvasContext.ACQUIRE_WARN_FAILURE_RATE;
       const now = performance.now();
-      if (this.acquireFailures === 1 || now - this.lastAcquireLog > 5000) {
-        this.lastAcquireLog = now;
-        const name = status === SURFACE_TEX_TIMEOUT ? "timeout"
-          : status === SURFACE_TEX_OCCLUDED ? "occluded"
-          : status === SURFACE_TEX_ERROR ? "error"
-          : status === SURFACE_TEX_OUTDATED ? "outdated"
-          : status === SURFACE_TEX_LOST ? "lost"
-          : `status ${status}`;
-        log.warn("surface", `getCurrentTexture failed (${name}) — skipping frame (streak ${this.acquireFailures})`);
+      const name = status === SURFACE_TEX_TIMEOUT ? "timeout"
+        : status === SURFACE_TEX_OCCLUDED ? "occluded"
+        : status === SURFACE_TEX_ERROR ? "error"
+        : status === SURFACE_TEX_OUTDATED ? "outdated"
+        : status === SURFACE_TEX_LOST ? "lost"
+        : `status ${status}`;
+      if (sustained) {
+        if (now - this.lastAcquireWarnLog > 5000) {
+          this.lastAcquireWarnLog = now;
+          const pct = (rate.rate * 100).toFixed(1);
+          const windowSec = NativeCanvasContext.ACQUIRE_RATE_WINDOW_MS / 1000;
+          log.warn("surface",
+            `sustained getCurrentTexture failures (${name}) — ${rate.failures}/${rate.attempts} frame acquires failed in the last ${windowSec}s (${pct}%) — skipping frame (streak ${this.acquireFailures})`);
+        }
+      } else if (this.acquireFailures === 1 || now - this.lastAcquireDebugLog > 5000) {
+        this.lastAcquireDebugLog = now;
+        log.debug("surface", `getCurrentTexture failed (${name}) — skipping frame (streak ${this.acquireFailures})`);
       }
       return null;
     }

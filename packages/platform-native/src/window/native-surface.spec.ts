@@ -11,6 +11,31 @@ let nextTexturePtr = 0x1000n;
 // >0 → acquire returns Outdated (each frame consumes 2 decrements — the
 // attempt-0 failure reconfigures then attempt-1 fails too).
 let acquireOutdated = 0;
+// Per-call status override for rate/logging tests — null falls through to
+// the normal success path.
+let acquireStatusHook: (() => number | null) | null = null;
+const logEntries: { level: string; module: string; message: string }[] = [];
+
+mock.module("@downdraft/engine/util/logger", () => {
+  const write = (level: string) => (module: string, message: string) => {
+    logEntries.push({ level, module, message });
+  };
+  const logger = () => ({
+    trace: write("trace"),
+    debug: write("debug"),
+    info: write("info"),
+    warn: write("warn"),
+    error: write("error"),
+    fatal: write("fatal"),
+  });
+  return {
+    createLogger: logger,
+    addLogSink: () => () => {},
+    getRecentLogs: () => [],
+    setThreadTag: () => {},
+    getLogTheme: () => "dark",
+  };
+});
 
 mock.module("../gpu/wgpu-ffi", () => ({
   wgpu: {
@@ -19,6 +44,8 @@ mock.module("../gpu/wgpu-ffi", () => ({
     wgpu_shim_surface_unconfigure: () => {},
     wgpu_shim_surface_get_current_texture: (_s: number, out: BigUint64Array) => {
       out[0] = 0n; // the real shim nulls the out-param before attempting
+      const forced = acquireStatusHook?.();
+      if (forced !== null && forced !== undefined) return forced;
       if (acquireOutdated > 0) {
         acquireOutdated--;
         return 4; // Outdated
@@ -46,6 +73,31 @@ function makeConfiguredContext() {
 }
 
 describe("NativeCanvasContext surface texture lifecycle", () => {
+  function runTimeoutPattern(failEvery: number): void {
+    const realNow = performance.now;
+    let nowMs = 0;
+    let frame = 0;
+    performance.now = () => nowMs;
+    acquireStatusHook = () => {
+      frame++;
+      return frame % failEvery === 0 ? 3 : null; // Timeout
+    };
+    try {
+      const ctx = makeConfiguredContext();
+      for (let i = 0; i < 313; i++) { // ~5s at 60fps
+        nowMs = i * 16;
+        const tex = ctx.getCurrentTexture();
+        if (tex) {
+          (tex as any).__ddWritten = true;
+          ctx.present();
+        }
+      }
+    } finally {
+      acquireStatusHook = null;
+      performance.now = realNow;
+    }
+  }
+
   it("present() releases the acquired texture handle", () => {
     const ctx = makeConfiguredContext();
     releasedTextures.length = 0;
@@ -91,6 +143,53 @@ describe("NativeCanvasContext surface texture lifecycle", () => {
     (tex as any).__ddWritten = true;
     ctx.present();
     expect(ctx.peekCurrentTexture()).toBeNull();
+  });
+
+  it("logs an isolated acquire drop at debug rather than warning", () => {
+    logEntries.length = 0;
+    let failOnce = true;
+    acquireStatusHook = () => {
+      if (!failOnce) return null;
+      failOnce = false;
+      return 3; // Timeout
+    };
+    try {
+      const ctx = makeConfiguredContext();
+      expect(ctx.getCurrentTexture()).toBeNull();
+
+      const drops = logEntries.filter((e) => e.module === "surface" && e.message.includes("getCurrentTexture failed"));
+      expect(drops).toHaveLength(1);
+      expect(drops[0].level).toBe("debug");
+      expect(logEntries.some((e) => e.level === "warn" && e.message.includes("getCurrentTexture"))).toBe(false);
+    } finally {
+      acquireStatusHook = null;
+    }
+  });
+
+  it("warns when frame-acquire failures stay at or above 10% over a sustained window", () => {
+    logEntries.length = 0;
+    runTimeoutPattern(10);
+
+    const warning = logEntries.find((e) =>
+      e.level === "warn"
+      && e.module === "surface"
+      && e.message.includes("sustained getCurrentTexture failures (timeout)"));
+    expect(warning).toBeDefined();
+    expect(warning!.message).toMatch(/\d+\/\d+ frame acquires failed in the last 5s/);
+  });
+
+  it("does not warn for sporadic acquire failures below the sustained 10% threshold", () => {
+    logEntries.length = 0;
+    runTimeoutPattern(20); // 5% failure rate
+
+    expect(logEntries.some((e) =>
+      e.level === "warn"
+      && e.module === "surface"
+      && e.message.includes("sustained getCurrentTexture failures"))).toBe(false);
+    expect(logEntries.some((e) =>
+      e.level === "debug"
+      && e.module === "surface"
+      && e.message.includes("getCurrentTexture failed (timeout)"))).toBe(true);
   });
 
   it("fires onSwapchainDead on a sustained outdated streak, capped per episode", () => {
