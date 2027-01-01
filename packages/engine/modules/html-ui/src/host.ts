@@ -1468,7 +1468,16 @@ export class HtmlUiHost {
       const onTextInput = (ev: { text?: unknown }) => {
         const p = editingPanel();
         if (!p || typeof ev.text !== "string" || ev.text.length === 0) return;
-        input(p.id, { kind: "imeCommit", text: ev.text });
+        // Native key text can carry editor control characters (Backspace/Delete)
+        // on stacks where the platform shim did not filter them. They are editing
+        // commands, never insertable text — strip them defensively here too.
+        let text = "";
+        for (let i = 0; i < ev.text.length; i++) {
+          const code = ev.text.charCodeAt(i);
+          if (code >= 0x20 && (code < 0x7f || code > 0x9f)) text += ev.text[i];
+        }
+        if (text.length === 0) return;
+        input(p.id, { kind: "imeCommit", text });
       };
       const onImePreedit = (ev: { text?: unknown; cursorStart?: unknown; cursorEnd?: unknown }) => {
         const p = editingPanel();

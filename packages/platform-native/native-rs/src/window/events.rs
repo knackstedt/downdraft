@@ -307,6 +307,21 @@ fn text_payloads_clear() {
         .clear();
 }
 
+/// Key-event text is insertion text only when it carries printable
+/// characters. Several platforms report editor control keys as control
+/// characters here (Backspace → \u{8}, Delete → \u{7f}); forwarding those as
+/// TEXTINPUT inserts tofu after the keydown already performed the edit.
+fn key_insertion_text(text: &str) -> Option<String> {
+    if text.is_empty() {
+        return None;
+    }
+    if !text.chars().any(|c| c.is_control()) {
+        return Some(text.to_string());
+    }
+    let filtered = text.chars().filter(|c| !c.is_control()).collect::<String>();
+    (!filtered.is_empty()).then_some(filtered)
+}
+
 /// Copy at most max_bytes of a UTF-8 string without splitting a codepoint.
 fn copy_utf8_prefix(out: *mut u8, s: &str, max_bytes: usize) {
     let bytes = s.as_bytes();
@@ -1018,8 +1033,10 @@ pub fn translate_window_event(
                     // produce legitimate characters on several layouts.
                     let chorded = (ctx.mods & KMOD_GUI) != 0
                         || (ctx.mods & KMOD_CTRL) != 0 && (ctx.mods & KMOD_ALT) == 0;
-                    if !text.is_empty() && !chorded {
-                        push(wid, Ev::Text(text.to_string()));
+                    if !chorded {
+                        if let Some(insertion) = key_insertion_text(text) {
+                            push(wid, Ev::Text(insertion));
+                        }
                     }
                 }
             }
@@ -1345,6 +1362,16 @@ mod tests {
 
     fn slot(buf: &[u8; 64], idx: usize) -> i32 {
         i32::from_ne_bytes(buf[idx * 4..idx * 4 + 4].try_into().unwrap())
+    }
+
+    #[test]
+    fn key_insertion_text_drops_editor_control_characters() {
+        assert_eq!(key_insertion_text(""), None);
+        assert_eq!(key_insertion_text("\u{8}"), None);
+        assert_eq!(key_insertion_text("\u{7f}"), None);
+        assert_eq!(key_insertion_text("x"), Some("x".to_string()));
+        assert_eq!(key_insertion_text("héllo"), Some("héllo".to_string()));
+        assert_eq!(key_insertion_text("a\u{8}b"), Some("ab".to_string()));
     }
 
     #[test]

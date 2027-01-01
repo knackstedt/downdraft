@@ -882,6 +882,15 @@ describe("html-ui host IME routing", () => {
       const commit = msgs.find((m) => m.type === "input" && m.msg.kind === "imeCommit") as Extract<UiToWorker, { type: "input" }> | undefined;
       expect(commit?.msg).toEqual({ kind: "imeCommit", text: "x" });
 
+      // Editor keys' control-character key text is not insertion text. Pure
+      // control payloads drop entirely; mixed payloads keep only printable text.
+      msgs.length = 0;
+      listeners.get("textinput")?.({ text: "\u0008" });
+      expect(msgs.some((m) => m.type === "input")).toBe(false);
+      listeners.get("textinput")?.({ text: "a\u0008b" });
+      const stripped = msgs.find((m) => m.type === "input" && m.msg.kind === "imeCommit") as Extract<UiToWorker, { type: "input" }> | undefined;
+      expect(stripped?.msg).toEqual({ kind: "imeCommit", text: "ab" });
+
       listeners.get("imepreedit")?.({ text: "\u304b\u306a", cursorStart: 0, cursorEnd: 6 });
       const preedit = msgs.find((m) => m.type === "input" && m.msg.kind === "imePreedit") as Extract<UiToWorker, { type: "input" }> | undefined;
       expect(preedit?.msg).toEqual({ kind: "imePreedit", text: "\u304b\u306a", cursorStart: 0, cursorEnd: 6 });
