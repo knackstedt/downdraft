@@ -154,8 +154,10 @@ export interface DocGpuView {
  *  GPU-raster counterpart of writeTexture upload. Both pointers are raw
  *  shim handles (the platform lib's own registry); enc is the
  *  *const vello_encoding::Encoding OsrDoc.frameVello() just produced.
- *  Returns 0 on success — anything else means the caller should fall back
- *  to the CPU raster path for the session. */
+ *  The platform's vendored vello shader writes premultiplied RGBA, matching
+ *  the CPU raster and the panel compositor. Returns 0 on success — anything
+ *  else means the caller should fall back to the CPU raster path for the
+ *  session. */
 export type DocVelloRender = (
   devicePtr: number | bigint,
   texPtr: number | bigint,

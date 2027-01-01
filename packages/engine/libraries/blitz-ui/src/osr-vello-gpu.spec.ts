@@ -178,6 +178,94 @@ describe.skipIf(!loadOsrLib())("osr vello gpu raster", () => {
     gpuDoc!.destroy();
   });
 
+  it("writes premultiplied alpha suitable for html-ui panel compositing", async () => {
+    if (!OsrDoc.caps.velloGpu) {
+      console.log("  (skip) OSR cdylib lacks dd_osr_frame_vello");
+      return;
+    }
+    const ctx = await tryBootGpu().catch(() => null);
+    if (!ctx) {
+      if (process.env.DD_REQUIRE_GPU === "1") {
+        throw new Error("DD_REQUIRE_GPU=1 but no wgpu adapter was available");
+      }
+      console.log("  (skip) no wgpu adapter — native lib or GPU driver unavailable");
+      return;
+    }
+    const { device } = ctx;
+    const { loadWgpuVello } = await import("@downdraft/platform-native/gpu/wgpu-ffi");
+    const shim = loadWgpuVello();
+    if (!shim) {
+      console.log("  (skip) platform lib lacks wgpu_shim_vello_render");
+      return;
+    }
+
+    const alphaHtml = `<html><body style="margin:0;background:transparent;color:#fff;font:20px sans-serif"><div style="position:absolute;left:16px;top:16px">Alpha edge</div></body></html>`;
+    const target = device.createTexture({
+      size: { width: W, height: H },
+      format: "rgba8unorm",
+      usage:
+        GPUTextureUsage.STORAGE_BINDING |
+        GPUTextureUsage.COPY_SRC |
+        GPUTextureUsage.TEXTURE_BINDING |
+        GPUTextureUsage.COPY_DST,
+    }) as unknown as GPUTexture & { ptr: number | bigint };
+    const doc = OsrDoc.create(W, H, 1, alphaHtml);
+    expect(doc).not.toBeNull();
+    const enc = doc!.frameVello();
+    expect(enc).not.toBe(0);
+    expect(enc).not.toBe(0n);
+    const rc = shim.wgpu_shim_vello_render(
+      (device as unknown as WgpuDevice).ptr,
+      target.ptr,
+      enc,
+      doc!.velloEncAbi(),
+      W,
+      H,
+      0,
+    );
+    expect(rc).toBe(0);
+
+    const bytesPerRow = Math.ceil((W * 4) / 256) * 256;
+    const readback = device.createBuffer({
+      size: bytesPerRow * H,
+      usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,
+    });
+    const encoder = device.createCommandEncoder();
+    encoder.copyTextureToBuffer(
+      { texture: target },
+      { buffer: readback, bytesPerRow },
+      { width: W, height: H },
+    );
+    device.queue.submit([encoder.finish()]);
+    await readback.mapAsync(GPUMapMode.READ);
+    const gpu = new Uint8Array(readback.getMappedRange()).slice();
+    readback.unmap();
+
+    // Panel textures are sampled with linear filtering and composited as
+    // premultiplied alpha. Upstream vello's straight-alpha store amplified
+    // edge RGB (and even left RGB residue in fully transparent texels), which
+    // that pipeline displayed as opaque ghosting/striping. Quantized premul
+    // bytes may exceed alpha by at most one rounding step.
+    let partial = 0;
+    let violations = 0;
+    let transparentRgbMax = 0;
+    for (let y = 0; y < H; y++) {
+      for (let x = 0; x < W; x++) {
+        const i = y * bytesPerRow + x * 4;
+        const rgb = Math.max(gpu[i], gpu[i + 1], gpu[i + 2]);
+        const a = gpu[i + 3];
+        if (a > 0 && a < 255) partial++;
+        if (a === 0 && rgb > transparentRgbMax) transparentRgbMax = rgb;
+        if (rgb > a + 1) violations++;
+      }
+    }
+    expect(partial).toBeGreaterThan(20);
+    expect(violations).toBe(0);
+    expect(transparentRgbMax).toBe(0);
+
+    doc!.destroy();
+  });
+
   it("keeps raster images resident across an image-free render", async () => {
     if (!OsrDoc.caps.velloGpu) {
       console.log("  (skip) OSR cdylib lacks dd_osr_frame_vello");

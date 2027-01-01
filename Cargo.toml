@@ -102,6 +102,14 @@ vello_cpu = { path = "vendor/vello_cpu" }
 # image-free panel frame interleaves with the chrome panel's icon repaint.
 vello_encoding = { path = "vendor/vello_encoding" }
 
+# Vendored vello_shaders 0.11.0 — upstream's fine rasterizer unpremultiplies
+# before storing rgba8unorm output. DownDraft's html-ui panel compositor (and
+# correct linear filtering of translucent panel textures) requires premultiplied
+# alpha; the vendored fine shader stores the already-premultiplied `fg` value
+# directly. Without this, GPU-vello text/translucent fills carry amplified RGB
+# in partial- and zero-alpha texels and composite as severe ghosting/striping.
+vello_shaders = { path = "vendor/vello_shaders" }
+
 # Blitz is consumed as a git dep pinned to rev 92b11f1 (0.3.0-beta.4) — the source key here
 # must be the bare repo URL. Only the crates we patch are vendored; every
 # other blitz-* package keeps resolving from upstream.

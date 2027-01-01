@@ -8,6 +8,13 @@
 //! encoding a viable cross-ABI transport — and shade it into a host-owned
 //! texture with a per-device cached `vello::Renderer`.
 //!
+//! Output alpha: the workspace patches vendored `vello_shaders` so the fine
+//! rasterizer stores premultiplied RGBA. That matches html-ui panel textures
+//! (CPU raster output and the compositor's premultiplied blend/filtering
+//! contract). Upstream vello's straight-alpha store is not interchangeable
+//! here: edge texels carry amplified RGB and transparent texels can retain
+//! nonzero color, which premul compositing turns into ghosting/striping.
+//!
 //! ABI: `enc` is an `*const vello_encoding::Encoding` produced by
 //! `dd_osr_frame_vello` in libdowndraft_blitz_osr. `abi` carries a nested
 //! layout fingerprint computed on that side and is checked against ours
@@ -120,10 +127,15 @@ pub extern "C" fn wgpu_shim_vello_render(
                             // thread already, and wgpu device submissions on
                             // this device serialize anyway.
                             num_init_threads: NonZeroUsize::new(1),
-                            // Reuse the host's persistent pipeline cache when
-                            // attached — vello's shader set then survives
-                            // restarts like every other pipeline.
-                            pipeline_cache: sd.pipeline_cache.lock().unwrap().clone(),
+                            // Do not reuse the host's persistent pipeline
+                            // cache. In the html-ui integration a cache-backed
+                            // vello pipeline creation can validate successfully
+                            // yet produce fine-raster storage writes that never
+                            // become visible (the worker then reports successful
+                            // frames while the panel texture stays stale). The
+                            // Renderer itself is cached per device, so compiling
+                            // vello's shaders uncached is a once-per-device cost.
+                            pipeline_cache: None,
                         },
                     ) {
                         Ok(r) => Arc::new(Mutex::new(r)),
