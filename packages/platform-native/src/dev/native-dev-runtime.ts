@@ -303,14 +303,19 @@ if (hot && !g[LISTENERS_FLAG]) {
   });
 
   // Tier 4: persistent-layer change → teardown + destroy host + reset globals.
-  hot.on(EV.hostRestart, async () => {
+  let hostRestartInFlight = false;
+  hot.on(EV.hostRestart, () => {
+    if (hostRestartInFlight) return;
+    hostRestartInFlight = true;
     logInfo("host restart (platform-native change)");
-    await saveAndTeardown();
-    // Workers are stopped — wait (bounded) for shared-device views to detach
-    // before host.destroy() frees the handles they call into.
-    try { await g.__ddRetireSharedDevices?.(1_500); } catch { /* bounded + best-effort */ }
-    destroyHostLayer();
-    sup?.hostRestartReady?.();
+    void (async () => {
+      await saveAndTeardown();
+      // Workers are stopped — wait (bounded) for shared-device views to detach
+      // before host.destroy() frees the handles they call into.
+      try { await g.__ddRetireSharedDevices?.(1_500); } catch { /* bounded + best-effort */ }
+      destroyHostLayer();
+      sup?.hostRestartReady?.();
+    })().finally(() => { hostRestartInFlight = false; });
   });
 
   // Update/transform failure → report only. Vite already rejected the

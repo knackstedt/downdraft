@@ -90,6 +90,23 @@ describe.skipIf(process.platform === "win32")("nativeHmrPlugin symlink create fi
     symlinkSync(target, link);
 
     expect(hotUpdate(plugin, link)).toEqual([]);
+    await sleep(300);
+
+    expect(events).toEqual(["host-restart"]);
+  });
+
+  test("coalesces a native-artifact copy burst into one host restart", async () => {
+    const { dir } = fixture();
+    const events: string[] = [];
+    const plugin = pluginFor(dir, events);
+    const nativeDir = join(dir, "packages/platform-native/native/linux-x64");
+
+    const names = ["libdowndraft_platform.so", "libdowndraft_blitz_osr.so", "libdowndraft_controller.so"];
+    for (let i = 0; i < names.length; i++) {
+      expect(hotUpdate(plugin, join(nativeDir, names[i]!))).toEqual([]);
+      await sleep(40);
+    }
+    await sleep(300);
 
     expect(events).toEqual(["host-restart"]);
   });

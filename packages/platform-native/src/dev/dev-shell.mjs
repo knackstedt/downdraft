@@ -427,6 +427,7 @@ function resetHostGlobals() {
 }
 
 function sendHostRestart(data) {
+  if (hostRestartPending) return;
   try {
     hostRestartPending = true;
     sendWhenReady(

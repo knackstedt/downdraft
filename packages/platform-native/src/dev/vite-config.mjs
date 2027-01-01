@@ -22,6 +22,11 @@ import {
 
 const DEV_DIR = dirname(fileURLToPath(import.meta.url));
 
+// Captured before the dev shell's session tracker wraps the global timers —
+// classifier debouncing is supervisor bookkeeping and must survive teardown.
+const rawSetTimeout = globalThis.setTimeout.bind(globalThis);
+const rawClearTimeout = globalThis.clearTimeout.bind(globalThis);
+
 /** Extensions a sim-update may carry — files a worker can actually import. */
 const SIM_UPDATE_EXTS = new Set([
   ".ts", ".tsx", ".js", ".jsx", ".mts", ".cts", ".mjs", ".cjs", ".json", ".wgsl",
@@ -244,6 +249,24 @@ export function nativeHmrPlugin(options) {
   const matches = (file, patterns) =>
     patterns.some((p) => file.includes(p));
 
+  // Native artifacts are copied as a set (platform/OSR/controller libraries),
+  // so one rebuild surfaces as a burst of distinct file events. Restarting on
+  // the first one can race the rest of the copy; collapse the burst and emit
+  // once it goes quiet.
+  let hostRestartTimer = null;
+  let hostRestartData = null;
+  const emitHostRestart = (data) => {
+    hostRestartData = data;
+    if (hostRestartTimer) rawClearTimeout(hostRestartTimer);
+    hostRestartTimer = rawSetTimeout(() => {
+      hostRestartTimer = null;
+      const pending = hostRestartData;
+      hostRestartData = null;
+      if (pending) onEvent("host-restart", pending);
+    }, 250);
+    hostRestartTimer.unref?.();
+  };
+
   let scanStartedAt = Date.now();
 
   // Sibling-app guard: the watcher can see files outside this app (repo
@@ -300,7 +323,7 @@ export function nativeHmrPlugin(options) {
           return [];
         }
         if (matches(file, hostRestartPaths)) {
-          onEvent("host-restart", { file });
+          emitHostRestart({ file });
           return [];
         }
         if (matches(file, simPaths)) {
