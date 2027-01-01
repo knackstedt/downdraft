@@ -221,3 +221,29 @@ describe("SessionTracker timer tracking", () => {
     expect(immediateCount(t)).toBe(0);
   });
 });
+
+describe("SessionTracker worker teardown", () => {
+  it("waits for pre-termination hooks before terminating tracked workers", async () => {
+    const t = new SessionTracker();
+    t.beginSession();
+    const events: string[] = [];
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const worker = {
+      __ddPrepareWorkerTerminate() {
+        events.push("prepare");
+        return gate;
+      },
+      terminate() {
+        events.push("terminate");
+      },
+    };
+    t.trackWorker(worker);
+    const done = t.teardown();
+    expect(events).toEqual(["prepare"]);
+    release();
+    await done;
+    expect(events).toEqual(["prepare", "terminate"]);
+    expect((worker as any).__ddPrepareWorkerTerminate).toBeUndefined();
+  });
+});

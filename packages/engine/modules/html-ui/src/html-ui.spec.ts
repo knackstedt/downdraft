@@ -431,6 +431,29 @@ describe.skipIf(!hasLib)("html-ui gpu-direct", () => {
     core.dispose();
   });
 
+  test("gpuDetach waits for an in-flight attach and detaches the late view", async () => {
+    const { msgs, emit } = collect();
+    const writes: unknown[][] = [];
+    const { view, alive } = fakeView(writes);
+    let releaseAttach!: () => void;
+    const gate = new Promise<void>((resolve) => { releaseAttach = resolve; });
+    const core = createDocCore(emit, {
+      attach: async () => {
+        await gate;
+        return { view, importTexture: () => ({}) };
+      },
+    });
+    core.handle({ type: "gpuAttach", gpu: GPU_HANDLE, cells: new SharedArrayBuffer(32) });
+    core.handle({ type: "gpuDetach" });
+    await flush();
+    expect(msgs.some((m) => m.type === "gpuDetached")).toBe(false);
+    releaseAttach();
+    await new Promise((r) => setTimeout(r, 0));
+    expect(alive.v).toBe(false);
+    expect(msgs.some((m) => m.type === "gpuDetached")).toBe(true);
+    core.dispose();
+  });
+
   test("gpuAttach failure reports gpuReady:false and keeps SAB delivery", async () => {
     const { msgs, emit } = collect();
     const core = createDocCore(emit, { attach: async () => null });
@@ -569,6 +592,74 @@ describe.skipIf(!hasLib)("html-ui gpu-direct", () => {
 });
 
 describe("html-ui host gpu-direct texture binding", () => {
+  test("dispose terminates a worker backend that never attached gpu", () => {
+    const oldNativeHost = (globalThis as { __nativeHost?: unknown }).__nativeHost;
+    delete (globalThis as { __nativeHost?: unknown }).__nativeHost;
+    let disposeCount = 0;
+    const backend: DocBackend = {
+      kind: "worker",
+      worker: {} as Worker,
+      post: () => {},
+      onMessage: () => {},
+      dispose: () => { disposeCount++; },
+    };
+    try {
+      const host = new HtmlUiHost(fakeGpuDevice(), "rgba8unorm", backend);
+      host.dispose();
+      expect(disposeCount).toBe(1);
+    } finally {
+      if (oldNativeHost !== undefined) (globalThis as { __nativeHost?: unknown }).__nativeHost = oldNativeHost;
+    }
+  });
+
+  test("worker pre-termination hook posts gpuDetach and disposes once acked", async () => {
+    const oldNativeHost = (globalThis as { __nativeHost?: unknown }).__nativeHost;
+    (globalThis as { __nativeHost?: unknown }).__nativeHost = {
+      gpuShare: {
+        payload: () => ({
+          gpu: { devicePtr: 1n, instancePtr: 1n, queuePtr: 1n, generation: 1 },
+          cells: new SharedArrayBuffer(32),
+        }),
+        cloneTextureForWorker: () => ({ destroy: () => {}, transfer: () => {} }),
+      },
+    };
+
+    const msgs: UiToWorker[] = [];
+    let sink: ((m: WorkerToUi) => void) | null = null;
+    let disposeCount = 0;
+    const worker = {} as Worker;
+    const backend: DocBackend = {
+      kind: "worker",
+      worker,
+      post: (m) => { msgs.push(m); },
+      onMessage: (fn) => { sink = fn; },
+      dispose: () => { disposeCount++; },
+    };
+
+    try {
+      const host = new HtmlUiHost(fakeGpuDevice(), "rgba8unorm", backend);
+      expect(msgs.some((m) => m.type === "gpuAttach")).toBe(true);
+      const prepare = (worker as Worker & { __ddPrepareWorkerTerminate?: () => Promise<void> | null }).__ddPrepareWorkerTerminate;
+      expect(typeof prepare).toBe("function");
+
+      const prepared = prepare!();
+      expect(msgs.some((m) => m.type === "gpuDetach")).toBe(true);
+      expect(disposeCount).toBe(0);
+      sink!({ type: "gpuDetached" });
+      await prepared;
+      expect(disposeCount).toBe(1);
+
+      host.dispose();
+      expect(disposeCount).toBe(1);
+    } finally {
+      if (oldNativeHost === undefined) {
+        delete (globalThis as { __nativeHost?: unknown }).__nativeHost;
+      } else {
+        (globalThis as { __nativeHost?: unknown }).__nativeHost = oldNativeHost;
+      }
+    }
+  });
+
   test("posts worker-owned aliases, replaces host textures immediately, and tolerates stale acks", () => {
     (globalThis as { GPUShaderStage?: unknown }).GPUShaderStage ??=
       { VERTEX: 1, FRAGMENT: 2, COMPUTE: 4 };

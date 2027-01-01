@@ -13,6 +13,7 @@ import type { UiToWorker, WorkerToUi } from "./protocol";
 export interface DocBackend {
   /** "worker" = docs + raster off the main thread; "local" = in-process. */
   readonly kind: "worker" | "local";
+  readonly worker?: Worker;
   post(msg: UiToWorker, transfer?: Transferable[]): void;
   onMessage(fn: (msg: WorkerToUi) => void): void;
   dispose(): void;
@@ -37,6 +38,7 @@ export function createLocalBackend(): DocBackend {
 export function createWorkerBackend(worker: Worker): DocBackend {
   return {
     kind: "worker",
+    worker,
     post(msg, transfer) { worker.postMessage(msg, transfer ?? []); },
     onMessage(fn) {
       worker.addEventListener("message", (e: MessageEvent) => fn(e.data as WorkerToUi));
@@ -202,6 +204,8 @@ export function createDocCore(emit: (m: WorkerToUi) => void, gpuHooks?: DocGpuHo
    *  Cleared permanently on the first non-zero render result: ABI drift
    *  and init failures don't heal within a session. */
   let velloRender: DocVelloRender | null = null;
+  let gpuAttachInFlight: Promise<void> | null = null;
+  let gpuDetachRequested = false;
 
   /** Accessibility extraction is opt-in from the host. Native hosts turn it
    *  on when a platform adapter exists; browser/test/local hosts leave it off
@@ -649,26 +653,41 @@ export function createDocCore(emit: (m: WorkerToUi) => void, gpuHooks?: DocGpuHo
                   }
                 : null;
             });
-          void Promise.resolve()
+          const pending = Promise.resolve()
             .then(attach)
             .then((res) => {
+              gpuAttachInFlight = null;
+              if (destroyed || gpuDetachRequested) {
+                try { res?.view.detach(); } catch { /* best-effort */ }
+                emit({ type: "gpuReady", ok: false });
+                return;
+              }
               gpuView = res?.view ?? null;
               gpuDevicePtr = res ? m.gpu.devicePtr : 0;
               importGpuTexture = res?.importTexture ?? null;
               velloRender = res?.velloRender ?? null;
               emit({ type: "gpuReady", ok: !!res });
             })
-            .catch(() => emit({ type: "gpuReady", ok: false }));
+            .catch(() => {
+              gpuAttachInFlight = null;
+              emit({ type: "gpuReady", ok: false });
+            });
+          gpuAttachInFlight = pending;
           break;
         }
         case "gpuDetach": {
-          for (const [id, s] of docs.entries()) dropGpuTexture(id, s);
-          gpuView?.detach();
-          gpuView = null;
-          importGpuTexture = null;
-          velloRender = null;
-          gpuDevicePtr = 0;
-          emit({ type: "gpuDetached" });
+          gpuDetachRequested = true;
+          const detach = () => {
+            for (const [id, s] of docs.entries()) dropGpuTexture(id, s);
+            gpuView?.detach();
+            gpuView = null;
+            importGpuTexture = null;
+            velloRender = null;
+            gpuDevicePtr = 0;
+            emit({ type: "gpuDetached" });
+          };
+          if (gpuAttachInFlight) void gpuAttachInFlight.then(detach);
+          else detach();
           break;
         }
         case "texBind": {
@@ -915,6 +934,7 @@ export function createDocCore(emit: (m: WorkerToUi) => void, gpuHooks?: DocGpuHo
     handle,
     dispose() {
       destroyed = true;
+      gpuDetachRequested = true;
       clearInterval(timer);
       if (memStatsTimer) clearInterval(memStatsTimer);
       for (const [id, s] of docs.entries()) {

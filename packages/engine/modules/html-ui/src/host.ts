@@ -646,6 +646,8 @@ export class HtmlUiHost {
     this.blit = new PanelBlitPass(device, format);
     this.backend = backend ?? HtmlUiHost.spawnWorker() ?? createLocalBackend();
     this.backend.onMessage((m) => this.handleMessage(m));
+    const backendWorker = this.backend.worker as (Worker & { __ddPrepareWorkerTerminate?: () => Promise<void> | null }) | undefined;
+    if (backendWorker) backendWorker.__ddPrepareWorkerTerminate = () => this.requestGpuDetach();
     this.profilingTag = opts?.profilingTag ?? "ui";
     this.gpuUpload = opts?.gpuUpload !== false
       && !(typeof process !== "undefined" && process.env?.DOWNDRAFT_NO_UI_GPU === "1");
@@ -683,6 +685,9 @@ export class HtmlUiHost {
   private gpuAttachSent = false;
   private gpuReady = false;
   private gpuDetachAcked = false;
+  private gpuDetachPromise: Promise<void> | null = null;
+  private gpuDetachResolve: (() => void) | null = null;
+  private backendDisposed = false;
   private terminating = false;
   private nextBindSerial = 1;
 
@@ -703,6 +708,29 @@ export class HtmlUiHost {
       gpu: payload.gpu as { devicePtr: number | bigint; instancePtr: number | bigint; queuePtr: number | bigint; generation: number },
       cells: payload.cells,
     });
+  }
+
+  private requestGpuDetach(): Promise<void> | null {
+    if (!this.gpuAttachSent || this.backend.kind !== "worker") return null;
+    if (this.gpuDetachAcked) return Promise.resolve();
+    if (!this.gpuDetachPromise) {
+      this.gpuDetachPromise = new Promise<void>((resolve) => { this.gpuDetachResolve = resolve; });
+      this.terminating = true;
+      this.send({ type: "gpuDetach" });
+      untrackedTimeout(() => {
+        if (!this.gpuDetachAcked) {
+          this.gpuDetachResolve?.();
+          this.disposeBackend();
+        }
+      }, 500);
+    }
+    return this.gpuDetachPromise;
+  }
+
+  private disposeBackend(): void {
+    if (this.backendDisposed) return;
+    this.backendDisposed = true;
+    this.backend.dispose();
   }
 
   /** Hand the engine ProfilingSAB to the ui worker so the devtools perf tab
@@ -1293,15 +1321,10 @@ export class HtmlUiHost {
       // retire() until timeout. The worker's texture aliases are worker-owned,
       // so even the unacked path only leaks those aliases; it cannot dangling-
       // reference the host textures destroyed above.
-      this.terminating = true;
-      this.send({ type: "gpuDetach" });
-      const backend = this.backend;
-      untrackedTimeout(() => {
-        if (!this.gpuDetachAcked) backend.dispose();
-      }, 150);
+      void this.requestGpuDetach();
       return;
     }
-    this.backend.dispose();
+    this.disposeBackend();
   }
 
   // ── Input coalescing ──
@@ -1561,7 +1584,8 @@ export class HtmlUiHost {
       }
       case "gpuDetached": {
         this.gpuDetachAcked = true;
-        if (this.terminating) this.backend.dispose();
+        this.gpuDetachResolve?.();
+        if (this.terminating) this.disposeBackend();
         break;
       }
       case "watched": {

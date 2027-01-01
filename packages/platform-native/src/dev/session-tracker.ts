@@ -446,6 +446,7 @@ export class SessionTracker {
     try { (w as any).onmessage = null; } catch { /* read-only */ }
     try { (w as any).onmessageerror = null; } catch { /* read-only */ }
     try { delete (w as any).__ddWorkerProxy; } catch { /* non-configurable */ }
+    try { delete (w as any).__ddPrepareWorkerTerminate; } catch { /* non-configurable */ }
     try { (w as any).removeAllListeners?.(); } catch { /* not an emitter */ }
   }
 
@@ -583,13 +584,35 @@ export class SessionTracker {
                 : (globalThis as any).setTimeout?.(() => resolve(), 3_000);
             }),
           ]);
-          try { clearTimeout(boundTimer); } catch {}
+          try { clearTimeout(boundTimer); } catch { /* already fired */ }
         }
       } catch { /* already stopped */ }
       this.sims.delete(sim);
       (sim as any).__ddSessionSnap = null;
     }
     s.sims.clear();
+
+    const preparations: Promise<unknown>[] = [];
+    for (const w of s.workers.values()) {
+      const prepare = (w as any).__ddPrepareWorkerTerminate;
+      if (typeof prepare !== "function") continue;
+      try {
+        const result = prepare.call(w);
+        if (result && typeof result.then === "function") preparations.push(Promise.resolve(result));
+      } catch { /* best-effort — termination below is the fallback */ }
+    }
+    if (preparations.length) {
+      let boundTimer: any;
+      await Promise.race([
+        Promise.allSettled(preparations),
+        new Promise<void>((resolve) => {
+          boundTimer = this.orig.setTimeout
+            ? this.orig.setTimeout(resolve, 750)
+            : (globalThis as any).setTimeout?.(() => resolve(), 750);
+        }),
+      ]);
+      try { clearTimeout(boundTimer); } catch { /* already fired */ }
+    }
 
     // 3. Tracked workers (belt — sims already stopped via step 2).
     for (const w of s.workers.values()) this.terminateTrackedWorker(w);
